@@ -109,8 +109,14 @@ case " $* " in *series-s*) d WINMAC_PRESENT_PLANE 0; d WINMAC_PRESENT_COMPOSITE 
 # Native Metal (WINMAC_GPU=metal). On Macs with 32 GB or less: empty Metal heaps go back once the device holds more
 # than 45% of the Mac's memory, and memory is logged every 5 s.
 if [ "${WINMAC_GPU:-}" = metal ]; then
-  # Wine can wake the spatial mixer before a full period fits in its buffer.
-  d WINMAC_AUDIO_STEADY 1
+  # Wine can wake the spatial mixer before a full period fits in its buffer. On native ARM64
+  # Wine 12, retry_full's raw Wine Sleep(1) stretches past the 10.67 ms CoreAudio period and
+  # latches the mixer at half speed, so default it off there (explicit WINMAC_AUDIO_STEADY=1 wins).
+  if [ "${WINMAC_WINE_ARM64:-0}" = 1 ] || { [ -n "${WINE:-}" ] && file "$WINE" 2>/dev/null | grep -q 'arm64'; }; then
+    d WINMAC_AUDIO_STEADY 0
+  else
+    d WINMAC_AUDIO_STEADY 1
+  fi
   # The title's mixer and the audio decoders ahead of other threads, and the process above other programs. With
   # other programs busy on every core (60 busy processes on a 15-core M5 Pro) the mixer made 90 to 150 of its
   # 187.5 blocks a second, heard as stutter, with either switch alone 95 to 165; with both it kept 186 to 188, and

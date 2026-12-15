@@ -120,12 +120,14 @@ When staging GPTK 4.0 beta 4 manually (preserving Apple code signatures with `di
 | `WINE_SIGNED_LOADER` | Path to a pre-signed/notarized ARM64 `wine.app` (or `.zip` containing `wine.app`) used by `setup-arm64.sh` and `build-wine-arm64.sh` without requiring a local Apple Developer account |
 | `LMISXH_AKMOCL_EFLAGS=0` | Auto-set for ARM64 Wine (required by FEX-darwin on upstream Wine 12) |
 | `FEX_MULTIBLOCK=1`, `FEX_DISKCACHE=1`, `FEX_DISABLEL2CACHE=1`, `FEX_DISKCACHEMAXFILESIZE=4294967296` | Auto-set for ARM64 Wine; disabling FEX's L2 cache prevents 2,048-page cap thrashing on large executables |
+| `WINMAC_AUDIO_STEADY=0` | Auto-set for ARM64 Wine 12 in `repro-native.sh` and `play-main-mac.sh` so `retry_full`'s raw 1 ms Wine sleep does not overshoot Wine 12's 10.67 ms CoreAudio timer period and halve the mixer rate; set `1` to override |
 
 ### Wine 12, FEX, and ARM64 Metal notes
 
 - **Wine 12 patches (`tools/macos/patches-wine12/`):**
   - `ntdll-skip-host-mappings.patch`: skips host-mapped regions (e.g. Metal allocations) when scanning for free Wine VA space.
   - `coreaudio-event-timer.patch`: CoreAudio event-driven timer fix.
+  - `mmdevapi-spatial-stream-release.patch`: stops a spatial audio stream's audio client and timer thread as soon as the client releases the stream, even if spatial audio objects are released later.
   - `winemac-metal-functions.patch`: exports `macdrv_functions` so `winmac_metal.so` can attach `CAMetalLayer` to a Wine `HWND` without CrossOver.
   - `wine-msync.patch`: CrossOver's LGPL 2.1+ Mach-semaphore `inproc_sync` backend for `WINEMSYNC=1`.
   - `wine-ntdll-macos-arm64-tso-cpuregs.patch`: enables per-thread Apple Silicon Hardware TSO via `thread_set_x86_64_compat(1)` and populates dynamic ARM64 CPU ID registers + synthesized `CTR_EL0` so FEX detects LSE/LSE2/AFP/RPRES.

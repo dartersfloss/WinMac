@@ -69,6 +69,10 @@ if [ "$WINE_IS_ARM64" = 1 ]; then
     d WINMAC_METAL_DLL "Z:$(echo "$REPO" | tr '/' '\\')\\target\\$BRIDGE_DIR\\$WIN_SUB\\winmac_metal.dll"
     export WINEDLLPATH="$bridge_root:${WINEDLLPATH:-}"
     d WINMAC_MSC_LIB /usr/local/lib/libmetalirconverter.dylib
+    # On Wine 12's event-driven CoreAudio timer (10.67 ms period), steady.rs retry_full's
+    # raw 1 ms Wine Sleep(1) stretches to 10-17 ms under load, phase-locking spatial audio
+    # into a 100%-full loop that halves the mixer rate. Explicit WINMAC_AUDIO_STEADY=1 still wins.
+    d WINMAC_AUDIO_STEADY 0
 else
     BRIDGE_DIR="${BRIDGE_DIR:-metal}"                       # a folder under target/ made by tools/macos/metal-bridge.sh
     d WINMAC_METAL_DLL "Z:$(echo "$REPO" | tr '/' '\\')\\target\\$BRIDGE_DIR\\x86_64-windows\\winmac_metal.dll"
