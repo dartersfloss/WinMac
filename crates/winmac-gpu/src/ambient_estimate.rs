@@ -524,7 +524,7 @@ impl Pass {
         list.keep(&self.points);
         list.keep(&self.views);
         let l = &list.list;
-        let constants = set::constants(&set::Pass { size, flat: depth.is_none(), ..*given });
+        let constants = set::constants(&set::Pass { size, flat: depth.is_none(), sky_size: [0, 0], ..*given });
         uav_barrier(l);
         // SAFETY: an open list; live textures the caller's list keeps, in
         // the states named.
@@ -921,6 +921,7 @@ pub(crate) fn hold(list: &HostList, image: This) -> bool {
 }
 
 static METAL_SKY: Mutex<Option<std::sync::Arc<crate::metal::texture::MetalTexture>>> = Mutex::new(None);
+static METAL_RADIANCE: Mutex<Option<std::sync::Arc<crate::metal::texture::MetalTexture>>> = Mutex::new(None);
 
 /// Metal equivalent of [`crate::ambient::sky_drawn`]: remembers the sky dome
 /// render target (`RGBA16_FLOAT`) for `WINMAC_AMBIENT=estimate`'s floor.
@@ -985,6 +986,12 @@ pub(crate) fn metal_keep(
     let bytes = constants_bytes(&given);
     stream.ambient(0, 0, rad_view.handle, 0, [set::CX / 8, set::CY / 4, 1], &bytes);
     stream.ambient(1, 0, 0, sky_handle, [1, 1, 1], &bytes);
+    {
+        let mut held = METAL_RADIANCE.lock().unwrap_or_else(|e| e.into_inner());
+        if !held.as_ref().is_some_and(|h| std::sync::Arc::ptr_eq(h, &t)) {
+            *held = Some(t.clone());
+        }
+    }
     keep.push(t);
     KEPT.store(true, Ordering::Relaxed);
     RECORDED[0].fetch_add(1, Ordering::Relaxed);
@@ -1024,7 +1031,19 @@ pub(crate) fn metal_raise(
     let bytes = constants_bytes(&given);
     let dh = depth_view.map_or(0, |v| v.handle);
     if dh != 0 && left_out() & set::NO_GATHER == 0 {
-        stream.ambient(2, 0, dh, 0, [set::CX / 8, set::CY / 4, 1], &bytes);
+        let rad_tex = METAL_RADIANCE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let rad_view = rad_tex
+            .as_ref()
+            .and_then(|rt| rt.view((mtl::RG11B10_FLOAT, kind::TWO, 0, 1, 0, 1, 0)));
+        let (rh, place_bytes) = match (&rad_tex, &rad_view) {
+            (Some(rt), Some(rv)) => {
+                keep.push(rt.clone());
+                let pg = set::Pass { sky_size: [rt.width, rt.height], ..given };
+                (rv.handle, constants_bytes(&pg))
+            }
+            _ => (0, bytes.clone()),
+        };
+        stream.ambient(2, 0, dh, rh, [set::CX / 8, set::CY / 4, 1], &place_bytes);
         stream.ambient(3, 0, dh, 0, [set::PX / 8, set::PY / 2, 1], &bytes);
     }
     stream.ambient(4, light_view.handle, dh, 0, [lt.width.div_ceil(8), lt.height.div_ceil(8), 1], &bytes);
