@@ -10717,10 +10717,11 @@ impl<'a> Lower<'a> {
             .s
             .op(c, "getDimensions", Attr::ReadOnly, dims_t, 72, &[h, level]);
         let offset = (a.len() == 4).then(|| a[0]);
+        let mut size = [zero; 2];
         let mut first = [zero; 2];
         for (k, at) in [(0, 26), (1, 18)] {
-            let size = self.s.m.extract(c, d, k as u32);
-            first[k] = self.gather_first(a[a.len() - 3 + k], size);
+            size[k] = self.s.m.extract(c, d, k as u32);
+            first[k] = self.gather_first(a[a.len() - 3 + k], size[k]);
             if let Some(o) = offset {
                 // Bits at..at+5 of the offset word sign-extended.
                 let left = self.s.m.i32(at);
@@ -10737,6 +10738,9 @@ impl<'a> Lower<'a> {
         let Operand::Vector { reg, .. } = *data else {
             return Err("an image result");
         };
+        // The level's size: a texel outside reads 0 (the border), and is clamped
+        // before the load because Metal leaves out-of-bounds texture reads undefined
+        // (causing screen-edge occlusion culling to vary frame to frame).
         for (k, (x, y)) in [
             (first[0], next[1]),
             (next[0], next[1]),
@@ -10746,6 +10750,12 @@ impl<'a> Lower<'a> {
         .into_iter()
         .enumerate()
         {
+            // Unsigned compare: negative coordinates are outside too.
+            let ix = self.s.m.cmp(c, pred::IULT, x, size[0]);
+            let iy = self.s.m.cmp(c, pred::IULT, y, size[1]);
+            let inside = self.s.m.bin(c, Bin::And, ix, iy);
+            let x = self.s.m.select(c, inside, x, zero);
+            let y = self.s.m.select(c, inside, y, zero);
             let args = [h, level, x, y, iu, iu, iu, iu];
             let r = self.s.op(
                 c,
@@ -10757,6 +10767,7 @@ impl<'a> Lower<'a> {
             );
             let v = self.s.m.extract(c, r, dmask.trailing_zeros());
             let v = self.as_int(v);
+            let v = self.s.m.select(c, inside, v, zero);
             self.write(inst, Reg::V(reg + k as u8), v, guard);
         }
         Ok(())
