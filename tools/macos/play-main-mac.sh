@@ -72,7 +72,8 @@ d WINMAC_ASYNC_SUBMIT 1;          d WINMAC_ASYNC_PREWARM 1
 d WINMAC_ASYNC_HEAP_SYNC 1;       d WINMAC_ASYNC_SIGNALS 1
 d WINMAC_ASYNC_SETTLE_ALL 1;      d WINMAC_ALIAS_BUFFERS 1
 d WINMAC_CENSUS_FAST 1;           d WINMAC_CENSUS_BATCH 1
-d WINMAC_SHADER_OPT 64;           d WINMAC_AMBIENT_FLOOR 0.1
+d WINMAC_SHADER_OPT 64;           d WINMAC_AMBIENT_FLOOR 0.22
+d WINMAC_AMBIENT_SETTLE 800,12
 d WINMAC_PLACED_TWIN 1;           d WINMAC_AMBIENT_REFLECT_FLOOR 0.15
 d WINMAC_SKIP_PIPELINES '';      d WINMAC_HALVES_WHOLE_WAVE 1
 d WINMAC_ALPHA_LIGHT 0;          d WINMAC_RAY_SKIP activate,shadow
@@ -221,6 +222,9 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # winmac.sh does; unsigned it falls back to MetalFX spatial. 0 gives the title's own upscaler back; spatial and
   # bilinear are the others.
   d WINMAC_FIDELITYFX_METALFX temporal
+  # Let MetalFX compute per-frame exposure from the HDR scene so bright noon skies do not clip and daytime shade keeps
+  # its contrast (safe now that ambient_keep and ambient_hold sanitize outlier radiance spikes). 0 restores fixed 1.0.
+  d WINMAC_METALFX_AUTO_EXPOSURE 1
   # MetalFX frame interpolation: a frame made between every two the title presents, from the temporal upscale's depth and
   # motion vectors (macOS 26 or later; needs WINMAC_FIDELITYFX_METALFX=temporal). A fast pan shows streaks at the edge of
   # made frames, and the real frame is shown half a frame later. 0 turns it off.
