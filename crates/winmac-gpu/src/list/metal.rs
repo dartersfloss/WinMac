@@ -1661,8 +1661,25 @@ impl Recording {
                 let depth = image(ResourceType::Srv, crate::ambient::DEPTH);
                 crate::ambient_estimate::metal_raise(s, k, light, depth);
             }
-        } else if let Some(reflections) = image(ResourceType::Uav, crate::ambient::REFLECTIONS) {
-            crate::ambient_estimate::metal_hold(s, k, reflections);
+            if let Some(cloth) = image(ResourceType::Uav, crate::ambient::CLOTH) {
+                crate::ambient_estimate::metal_hold_cloth(s, k, cloth);
+            }
+        } else if role & crate::ambient_estimate::MARKS_WATER_REFLECTIONS != 0 {
+            if let Some(reflections) = image(ResourceType::Uav, crate::ambient_estimate::REFLECT_FALLBACK) {
+                crate::ambient_estimate::mark_water_reflections(reflections);
+            }
+        } else if role & crate::ambient_estimate::MARKS_ALPHA_REFLECTIONS != 0 {
+            if let Some(reflections) = image(ResourceType::Uav, crate::ambient_estimate::REFLECT_FALLBACK) {
+                crate::ambient_estimate::mark_alpha_reflections(reflections);
+            }
+        } else if role & crate::ambient_estimate::HOLDS_FLOAT_REFLECTIONS != 0 {
+            if let Some(reflections) = image(ResourceType::Uav, crate::ambient_estimate::REFLECT_FILL) {
+                crate::ambient_estimate::metal_hold_float(s, k, reflections);
+            }
+        } else if role & crate::ambient::ENDS_REFLECTIONS != 0 {
+            if let Some(reflections) = image(ResourceType::Uav, crate::ambient::REFLECTIONS) {
+                crate::ambient_estimate::metal_hold(s, k, reflections);
+            }
         }
     }
 

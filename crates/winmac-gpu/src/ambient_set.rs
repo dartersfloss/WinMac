@@ -94,6 +94,7 @@ fn overlay(to: &mut [f32], value: Option<&str>) {
 /// programs of that name in the title's shader database have both places
 ///.
 pub(crate) const PROGRAM: &[u8] = b"CS_ScreenProbes_TemporalResolve";
+pub(crate) const CLOTH: (u8, u32) = (1, 160);
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
 

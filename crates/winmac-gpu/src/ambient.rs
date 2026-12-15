@@ -43,7 +43,7 @@ use crate::host::{Host, HostList, host};
 use crate::object::This;
 use crate::resource::HostTexture;
 
-pub(crate) use set::{DEPTH, DRAWS_SKY, ENDS_REFLECTIONS, LIGHT, REFLECTIONS, RESOLVES};
+pub(crate) use set::{CLOTH, DEPTH, DRAWS_SKY, ENDS_REFLECTIONS, LIGHT, REFLECTIONS, RESOLVES};
 
 /// Whether the stand-in is on: `WINMAC_AMBIENT=1` (off when unset, empty,
 /// `0` or `off`). Read once.

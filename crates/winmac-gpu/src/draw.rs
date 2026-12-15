@@ -1963,19 +1963,40 @@ impl State {
             } else if role & crate::ambient::RESOLVES != 0 {
                 let light = image(ResourceType::Uav, crate::ambient::LIGHT);
                 let depth = image(ResourceType::Srv, crate::ambient::DEPTH);
-                match &light {
+                let mut did = match &light {
                     Some((_, light)) => estimate::raise(list, *light, depth.as_ref().map(|d| d.1)),
                     None => {
                         once!("no ambient estimate: the resolve's light image is not at its place in the table");
                         false
                     }
+                };
+                if let Some((_, cloth)) = image(ResourceType::Uav, crate::ambient::CLOTH) {
+                    did |= estimate::hold_cloth(list, cloth);
                 }
-            } else {
+                did
+            } else if role & estimate::MARKS_WATER_REFLECTIONS != 0 {
+                if let Some((_, reflections)) = image(ResourceType::Uav, estimate::REFLECT_FALLBACK) {
+                    estimate::mark_water_reflections(reflections);
+                }
+                false
+            } else if role & estimate::MARKS_ALPHA_REFLECTIONS != 0 {
+                if let Some((_, reflections)) = image(ResourceType::Uav, estimate::REFLECT_FALLBACK) {
+                    estimate::mark_alpha_reflections(reflections);
+                }
+                false
+            } else if role & estimate::HOLDS_FLOAT_REFLECTIONS != 0 {
+                match &image(ResourceType::Uav, estimate::REFLECT_FILL) {
+                    Some((_, reflections)) => estimate::hold_float(list, *reflections),
+                    None => false,
+                }
+            } else if role & crate::ambient::ENDS_REFLECTIONS != 0 {
                 // The reflections, held to the light around.
                 match &image(ResourceType::Uav, crate::ambient::REFLECTIONS) {
                     Some((_, reflections)) => estimate::hold(list, *reflections),
                     None => false,
                 }
+            } else {
+                false
             }
         } else if role & crate::ambient::RESOLVES != 0 {
             let light = image(ResourceType::Uav, crate::ambient::LIGHT);

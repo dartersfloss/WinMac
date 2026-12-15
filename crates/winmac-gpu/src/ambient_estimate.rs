@@ -76,7 +76,7 @@
 //!   `WINMAC_AMBIENT_REFLECT_FLOOR` (off unless set) also holds them to
 //!   no less than a part of it, for metal, whose light comes all from them.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -87,7 +87,10 @@ use crate::host::{Host, HostList, host};
 use crate::object::This;
 use crate::resource::HostTexture;
 
-pub(crate) use set::{AIR, KEEPS, LIGHTS_AIR, RADIANCE, role_name};
+pub(crate) use set::{
+    AIR, HOLDS_FLOAT_REFLECTIONS, KEEPS, LIGHTS_AIR, MARKS_ALPHA_REFLECTIONS, MARKS_WATER_REFLECTIONS, RADIANCE,
+    REFLECT_FALLBACK, REFLECT_FILL, role_name,
+};
 
 fn var(name: &str) -> Option<String> {
     std::env::var(name).ok()
@@ -108,7 +111,11 @@ pub(crate) fn on() -> bool {
 /// The roles the estimate follows programs in beside the constant
 /// stand-in's (bits; 0 while it is off).
 pub(crate) fn roles() -> u8 {
-    if on() { KEEPS | LIGHTS_AIR } else { 0 }
+    if on() {
+        KEEPS | LIGHTS_AIR | HOLDS_FLOAT_REFLECTIONS | MARKS_WATER_REFLECTIONS | MARKS_ALPHA_REFLECTIONS
+    } else {
+        0
+    }
 }
 
 /// What the program of shader container `container` is to the estimate
@@ -255,6 +262,7 @@ struct Pass {
     raise: Stage,
     air: Stage,
     hold: Stage,
+    hold_f: Stage,
     /// The cells' light, the slow mean and the cells' places
     /// (`set::CELL_BYTES`), and where the CPU sees them.
     cells: ID3D12Resource,
@@ -298,6 +306,7 @@ fn make(host: &Host) -> windows::core::Result<Pass> {
     let raise = stage(set::RAISE, s!("ambient estimate: raise"))?;
     let air = stage(set::AIR_PASS, s!("ambient estimate: air"))?;
     let hold = stage(set::HOLD, s!("ambient estimate: hold"))?;
+    let hold_f = stage(set::HOLD_F, s!("ambient estimate: hold float"))?;
     // Buffers the CPU sees too (`log` reads them), all zero to begin with:
     // nothing kept, no light.
     let buffer = |bytes: u64, what: &'static str| {
@@ -329,6 +338,7 @@ fn make(host: &Host) -> windows::core::Result<Pass> {
             raise,
             air,
             hold,
+            hold_f,
             cells,
             cells_at,
             points,
@@ -568,13 +578,30 @@ impl Pass {
         list.keep(&self.points);
         list.keep(&self.views);
         let l = &list.list;
-        let constants = set::constants(&set::Pass { size, ..*given });
+        let constants = set::constants(&set::Pass { size, flat: true, sky_size: [0, 0], ..*given });
         uav_barrier(l);
         // SAFETY: an open list; a live texture the caller's list keeps, in
         // the unordered-access state.
         unsafe {
             let table = self.table(host, l, Some(image), None, None);
             self.run(list, "hold", &self.hold, &constants, table, [size[0].div_ceil(8), size[1].div_ceil(8), 1]);
+        }
+    }
+
+    /// Half-res float reflection cap: `image` (`R11G11B10_FLOAT` UAV) is
+    /// bounded to a part of the light around without touching zero texels.
+    fn hold_f(&self, host: &Host, list: &HostList, image: Image, size: [u32; 2], given: &set::Pass) {
+        list.keep(&self.cells);
+        list.keep(&self.points);
+        list.keep(&self.views);
+        let l = &list.list;
+        let constants = set::constants(&set::Pass { size, flat: true, sky_size: [0, 0], ..*given });
+        uav_barrier(l);
+        // SAFETY: an open list; a live texture the caller's list keeps, in
+        // the unordered-access state.
+        unsafe {
+            let table = self.table(host, l, Some(image), None, None);
+            self.run(list, "hold_f", &self.hold_f, &constants, table, [size[0].div_ceil(8), size[1].div_ceil(8), 1]);
         }
     }
 }
@@ -920,8 +947,95 @@ pub(crate) fn hold(list: &HostList, image: This) -> bool {
     true
 }
 
+/// After `CS_ScreenProbes_TemporalResolve`, sanitizes its cloth/sheen GI UAV
+/// (`(1, 160)`, `R9G9B9E5` as `R32_UINT`): preserves zero non-cloth texels and
+/// replaces exploded/neon spikes with clean local ambient light.
+pub(crate) fn hold_cloth(list: &HostList, image: This) -> bool {
+    let (Some(share), Some(host)) = (share(), host()) else {
+        return false;
+    };
+    if RAISED.load(Ordering::Relaxed) == 0 || left_out() & set::NO_RAISE != 0 {
+        return false;
+    }
+    let Some(copy) = crate::resource::host_copy(image) else {
+        return false;
+    };
+    // SAFETY: a live resource.
+    let d = unsafe { copy.texture.GetDesc() };
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || !(d.Format == DXGI_FORMAT_R32_TYPELESS || viewed_as(&copy, d.Format, DXGI_FORMAT_R32_UINT))
+    {
+        return false;
+    }
+    let Some(pass) = pass(host) else {
+        return false;
+    };
+    list.keep(&copy.texture);
+    let cloth = Image { image: &copy.texture, format: DXGI_FORMAT_R32_UINT, slices: 0 };
+    let given = set::Pass { held: 0.15, reflect_least: -1.0, ..settings(share) };
+    pass.hold(host, list, cloth, [d.Width as u32, d.Height], &given);
+    true
+}
+
+static WATER_REFLECT: AtomicUsize = AtomicUsize::new(0);
+
+/// Remembers the current half-res water reflection UAV written by
+/// `CS_DeferredFallbacksWater_SkyProbe` so `hold_float` / `metal_hold_float`
+/// leaves outdoor water sky reflections untouched.
+pub(crate) fn mark_water_reflections(image: This) {
+    if !image.is_null() {
+        WATER_REFLECT.store(image as usize, Ordering::Relaxed);
+    }
+}
+
+/// Clears `WATER_REFLECT` if `CS_DeferredFallbacksAlpha_SkyProbe` reuses
+/// the same texture address for alpha/glass reflections.
+pub(crate) fn mark_alpha_reflections(image: This) {
+    if !image.is_null() {
+        let _ = WATER_REFLECT.compare_exchange(image as usize, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
+fn is_water_reflections(image: This) -> bool {
+    let water = WATER_REFLECT.load(Ordering::Relaxed);
+    water != 0 && water == image as usize
+}
+
+/// After `CS_RayBudgeting_Fill` finishes a half-res `R11G11B10_FLOAT`
+/// reflection buffer, caps missed-ray sky radiance on alpha/glass while
+/// skipping outdoor water reflections.
+pub(crate) fn hold_float(list: &HostList, image: This) -> bool {
+    if is_water_reflections(image) {
+        return false;
+    }
+    let (Some(share), Some(host)) = (share(), host()) else {
+        return false;
+    };
+    if reflect_part() <= 0.0 || RAISED.load(Ordering::Relaxed) == 0 || left_out() & set::NO_HOLD != 0 {
+        return false;
+    }
+    let Some(copy) = crate::resource::host_copy(image) else {
+        return false;
+    };
+    // SAFETY: a live resource.
+    let d = unsafe { copy.texture.GetDesc() };
+    let format = DXGI_FORMAT_R11G11B10_FLOAT;
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !viewed_as(&copy, d.Format, format) {
+        return false;
+    }
+    let Some(pass) = pass(host) else {
+        return false;
+    };
+    list.keep(&copy.texture);
+    let reflections = Image { image: &copy.texture, format, slices: 0 };
+    pass.hold_f(host, list, reflections, [d.Width as u32, d.Height], &settings(share));
+    RECORDED[3].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
 static METAL_SKY: Mutex<Option<std::sync::Arc<crate::metal::texture::MetalTexture>>> = Mutex::new(None);
 static METAL_RADIANCE: Mutex<Option<std::sync::Arc<crate::metal::texture::MetalTexture>>> = Mutex::new(None);
+static METAL_DEPTH: Mutex<Option<std::sync::Arc<crate::metal::texture::MetalTexture>>> = Mutex::new(None);
 
 /// Metal equivalent of [`crate::ambient::sky_drawn`]: remembers the sky dome
 /// render target (`RGBA16_FLOAT`) for `WINMAC_AMBIENT=estimate`'s floor.
@@ -1049,6 +1163,12 @@ pub(crate) fn metal_raise(
     stream.ambient(4, light_view.handle, dh, 0, [lt.width.div_ceil(8), lt.height.div_ceil(8), 1], &bytes);
     keep.push(lt);
     if let Some(dt) = depth_tex {
+        {
+            let mut held = METAL_DEPTH.lock().unwrap_or_else(|e| e.into_inner());
+            if !held.as_ref().is_some_and(|h| std::sync::Arc::ptr_eq(h, &dt)) {
+                *held = Some(dt.clone());
+            }
+        }
         keep.push(dt);
         RAISED.fetch_add(1, Ordering::Relaxed);
     }
@@ -1099,10 +1219,117 @@ pub(crate) fn metal_hold(
         return false;
     }
     let Some(view) = t.view((mtl::R32_UINT, kind::TWO, 0, 1, 0, 1, 0)) else { return false };
-    let given = set::Pass { size: [t.width, t.height], ..settings(share) };
+    let depth_tex = METAL_DEPTH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .filter(|dt| (dt.width, dt.height) == (t.width, t.height));
+    let depth_view = depth_tex
+        .as_ref()
+        .and_then(|dt| dt.view((dt.format, kind::TWO, 0, 1, 0, 1, 0)));
+    let given = set::Pass {
+        size: [t.width, t.height],
+        flat: depth_view.is_none(),
+        ..settings(share)
+    };
     let bytes = constants_bytes(&given);
-    stream.ambient(6, view.handle, 0, 0, [t.width.div_ceil(8), t.height.div_ceil(8), 1], &bytes);
+    let dh = depth_view.map_or(0, |v| v.handle);
+    stream.ambient(6, view.handle, dh, 0, [t.width.div_ceil(8), t.height.div_ceil(8), 1], &bytes);
     keep.push(t);
+    if let Some(dt) = depth_tex {
+        keep.push(dt);
+    }
+    RECORDED[3].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Metal equivalent of [`hold_cloth`]: sanitizes `CS_ScreenProbes_TemporalResolve`'s
+/// cloth/sheen GI UAV (`(1, 160)`) against exploded spikes while leaving zero
+/// non-cloth texels untouched.
+pub(crate) fn metal_hold_cloth(
+    stream: &mut crate::metal::Stream,
+    keep: &mut Vec<std::sync::Arc<crate::metal::texture::MetalTexture>>,
+    image: This,
+) -> bool {
+    use crate::metal::format::{self, mtl};
+    use crate::metal::texture::kind;
+    let Some(share) = share() else { return false };
+    if RAISED.load(Ordering::Relaxed) == 0 || left_out() & set::NO_RAISE != 0 {
+        return false;
+    }
+    let Some(t) = crate::metal::texture::texture(image) else { return false };
+    if (t.kind != kind::TWO && t.kind != kind::TWO_ARRAY) || !format::view_compatible(t.format, mtl::R32_UINT) {
+        return false;
+    }
+    let Some(view) = t.view((mtl::R32_UINT, kind::TWO, 0, 1, 0, 1, 0)) else { return false };
+    let depth_tex = METAL_DEPTH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .filter(|dt| (dt.width, dt.height) == (t.width, t.height));
+    let depth_view = depth_tex
+        .as_ref()
+        .and_then(|dt| dt.view((dt.format, kind::TWO, 0, 1, 0, 1, 0)));
+    let given = set::Pass {
+        size: [t.width, t.height],
+        flat: depth_view.is_none(),
+        held: 0.15,
+        reflect_least: -1.0,
+        ..settings(share)
+    };
+    let bytes = constants_bytes(&given);
+    let dh = depth_view.map_or(0, |v| v.handle);
+    stream.ambient(6, view.handle, dh, 0, [t.width.div_ceil(8), t.height.div_ceil(8), 1], &bytes);
+    keep.push(t);
+    if let Some(dt) = depth_tex {
+        keep.push(dt);
+    }
+    true
+}
+
+/// Metal equivalent of [`hold_float`]: caps half-res `RG11B10_FLOAT`
+/// alpha/glass reflections against local light using depth-aware bilinear
+/// interpolation when scene depth is available, skipping outdoor water.
+pub(crate) fn metal_hold_float(
+    stream: &mut crate::metal::Stream,
+    keep: &mut Vec<std::sync::Arc<crate::metal::texture::MetalTexture>>,
+    image: This,
+) -> bool {
+    if is_water_reflections(image) {
+        return false;
+    }
+    use crate::metal::format::{self, mtl};
+    use crate::metal::texture::kind;
+    let Some(share) = share() else { return false };
+    if reflect_part() <= 0.0 || RAISED.load(Ordering::Relaxed) == 0 || left_out() & set::NO_HOLD != 0 {
+        return false;
+    }
+    let Some(t) = crate::metal::texture::texture(image) else { return false };
+    if (t.kind != kind::TWO && t.kind != kind::TWO_ARRAY) || !format::view_compatible(t.format, mtl::RG11B10_FLOAT) {
+        return false;
+    }
+    let Some(view) = t.view((mtl::RG11B10_FLOAT, kind::TWO, 0, 1, 0, 1, 0)) else { return false };
+    let depth_tex = METAL_DEPTH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .filter(|dt| dt.width > 0 && dt.height > 0);
+    let depth_view = depth_tex
+        .as_ref()
+        .and_then(|dt| dt.view((dt.format, kind::TWO, 0, 1, 0, 1, 0)));
+    let (dh, sky_size, flat) = match (&depth_tex, &depth_view) {
+        (Some(dt), Some(dv)) => (dv.handle, [dt.width, dt.height], false),
+        _ => (0, [0, 0], true),
+    };
+    let given = set::Pass { size: [t.width, t.height], flat, sky_size, ..settings(share) };
+    let bytes = constants_bytes(&given);
+    stream.ambient(7, view.handle, dh, 0, [t.width.div_ceil(8), t.height.div_ceil(8), 1], &bytes);
+    keep.push(t);
+    if dh != 0
+        && let Some(dt) = depth_tex
+    {
+        keep.push(dt);
+    }
     RECORDED[3].fetch_add(1, Ordering::Relaxed);
     true
 }

@@ -186,10 +186,28 @@ pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 pub(crate) const AIR_PROGRAM: &[u8] = b"CS_AccumulateLocalLightInscatteringVolume";
 pub(crate) const AIR: (u8, u32) = (1, 32);
 
+/// The program that finishes writing the half-res R11G11B10_FLOAT reflection
+/// buffers (alpha/glass and water) before their temporal resolves, by the start
+/// of its name, and where it writes the buffer (root parameter 1, offset 24
+/// dwords).
+pub(crate) const REFLECT_FILL_PROGRAM: &[u8] = b"CS_RayBudgeting_Fill";
+pub(crate) const REFLECT_FILL: (u8, u32) = (1, 24);
+
+/// The programs that write the half-res R11G11B10_FLOAT water and alpha/glass
+/// sky fallback reflections before `CS_RayBudgeting_Fill`, at UAV `(1, 48)`.
+/// Tracking which texture belongs to water lets `HOLD_F` cap indoor alpha/glass
+/// without crushing outdoor water sky reflections.
+pub(crate) const WATER_FALLBACK_PROGRAM: &[u8] = b"CS_DeferredFallbacksWater_SkyProbe";
+pub(crate) const ALPHA_FALLBACK_PROGRAM: &[u8] = b"CS_DeferredFallbacksAlpha_SkyProbe";
+pub(crate) const REFLECT_FALLBACK: (u8, u32) = (1, 48);
+
 /// What a program is to the estimate, beside `crate::ambient_set`'s bits
 /// (`RESOLVES` and its siblings).
 pub(crate) const KEEPS: u8 = 8;
 pub(crate) const LIGHTS_AIR: u8 = 16;
+pub(crate) const HOLDS_FLOAT_REFLECTIONS: u8 = 32;
+pub(crate) const MARKS_WATER_REFLECTIONS: u8 = 64;
+pub(crate) const MARKS_ALPHA_REFLECTIONS: u8 = 128;
 
 /// `WINMAC_AMBIENT_AIR=<multiple>`: the most the air scatters, as a
 /// multiple of the light around; unset or 0: what the title has.
@@ -214,6 +232,15 @@ pub(crate) fn role_of(container: &[u8]) -> u8 {
     if has(AIR_PROGRAM) {
         role |= LIGHTS_AIR;
     }
+    if has(REFLECT_FILL_PROGRAM) {
+        role |= HOLDS_FLOAT_REFLECTIONS;
+    }
+    if has(WATER_FALLBACK_PROGRAM) {
+        role |= MARKS_WATER_REFLECTIONS;
+    }
+    if has(ALPHA_FALLBACK_PROGRAM) {
+        role |= MARKS_ALPHA_REFLECTIONS;
+    }
     role
 }
 
@@ -222,6 +249,9 @@ pub(crate) fn role_name(role: u8) -> &'static str {
     match role {
         KEEPS => "keeps the light visible surfaces send out",
         LIGHTS_AIR => "adds the lamps' light to what the air scatters",
+        HOLDS_FLOAT_REFLECTIONS => "finishes half-res reflections",
+        MARKS_WATER_REFLECTIONS => "writes half-res water sky reflections",
+        MARKS_ALPHA_REFLECTIONS => "writes half-res alpha sky reflections",
         _ => "several",
     }
 }
@@ -716,26 +746,158 @@ void main(uint3 at : SV_DispatchThreadID) {
 
 #ifdef HOLD
 RWTexture2D<uint> light : register(u0);
-// Reflections: no brighter than a part of the light around the point seen
-// there (the slow mean's part of it as for the light itself), and, with
-// reflect_least, no darker than another part of it.
+float3 sample_points_bilinear(float2 uv) {
+    float2 g = uv * float2(PX, PY) - 0.5;
+    int2 g0 = (int2)floor(g);
+    float2 f = g - (float2)g0;
+    float3 acc = 0.0;
+    for (int k = 0; k < 4; k++) {
+        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX - 1, PY - 1));
+        float bx = (k & 1) != 0 ? f.x : 1.0 - f.x;
+        float by = (k >> 1) != 0 ? f.y : 1.0 - f.y;
+        uint at0 = (uint)(q.y * PX + q.x) * 3;
+        acc += (bx * by) * float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    }
+    return acc;
+}
+// Reflections (reflect_least >= 0) and cloth/sheen GI (reflect_least < 0):
+// capped and desaturated against exploded un-traced ScreenProbes spikes.
 [numthreads(8, 8, 1)]
 void main(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
-    uint2 q = min((uint2)(((float2)at.xy + 0.5) / float2(width, height) * float2(PX, PY)), uint2(PX - 1, PY - 1));
-    uint at0 = (q.y * PX + q.x) * 3;
-    float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
-    float cap = max(luma(lerp(seen_there, cells[CELLS].rgb, mean_part)) * level, luma(cells[FLOOR_AT].rgb)) * held;
-    float3 there = unpack(light[at.xy]);
-    float has = luma(there);
-    if (has > cap) {
-        light[at.xy] = pack(there * (cap / has));
-    } else if (reflect_least > 0.0) {
-        float3 around = lerp(seen_there, cells[CELLS].rgb, mean_part) * level;
-        if (luma(around) < luma(cells[FLOOR_AT].rgb)) around = cells[FLOOR_AT].rgb;
-        float3 least = around * reflect_least;
-        if (has < luma(least)) light[at.xy] = pack(least);
+    uint raw = light[at.xy];
+    if (reflect_least < 0.0 && raw == 0u) return;
+    float2 size = float2(width, height);
+    float2 uv = ((float2)at.xy + 0.5) / size;
+    float3 seen_there;
+    if (flat != 0) {
+        seen_there = sample_points_bilinear(uv);
+    } else {
+        float3 c = seen((int2)at.xy, size);
+        float2 g = uv * float2(PX, PY) - 0.5;
+        int2 g0 = (int2)floor(g);
+        float2 f = g - (float2)g0;
+        float3 acc = 0.0;
+        float sum = 0.0, best_err = 1e9;
+        for (int k = 0; k < 4; k++) {
+            int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX - 1, PY - 1));
+            float z = seen((int2)(((float2)q + 0.5) * size / float2(PX, PY)), size).z;
+            float bx = (k & 1) != 0 ? f.x : 1.0 - f.x;
+            float by = (k >> 1) != 0 ? f.y : 1.0 - f.y;
+            float err = abs(z - c.z) / max(c.z, 1e-4);
+            best_err = min(best_err, abs(z - c.z) / max(min(z, c.z), 1e-4));
+            float w = (bx * by + 1e-3) / (0.02 + err);
+            uint at0 = (uint)(q.y * PX + q.x) * 3;
+            acc += w * float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+            sum += w;
+        }
+        seen_there = acc / sum;
+        if (best_err > 0.15) {
+            float r2 = 0.25 + 0.0025 * c.z * c.z;
+            float whole = 0.0;
+            float3 ls = 0.0;
+            for (uint ci = 0u; ci < CCELLS; ci++) {
+                float4 cp = cells[COARSE_P + ci];
+                float3 dv = cp.xyz - c;
+                float cw = cp.w / (dot(dv, dv) + r2);
+                whole += cw;
+                ls += cw * cells[COARSE_L + ci].rgb;
+            }
+            float blend = saturate((best_err - 0.15) / 0.15);
+            seen_there = lerp(seen_there, ls / max(whole, 1e-6), blend * blend * (3.0 - 2.0 * blend));
+        }
     }
+    float3 around = lerp(seen_there, cells[CELLS].rgb, mean_part) * level;
+    if (luma(around) < luma(cells[FLOOR_AT].rgb)) around = cells[FLOOR_AT].rgb;
+    float around_luma = max(luma(around), 1e-6);
+    float cap = around_luma * held;
+    float3 there = unpack(raw);
+    float has = luma(there);
+    float max_c = max(there.r, max(there.g, there.b));
+    float min_c = min(there.r, min(there.g, there.b));
+    if (reflect_least < 0.0) {
+        if (has > cap) {
+            light[at.xy] = pack(around * held);
+        } else if (has > 1e-4 && (max_c > has * 2.2 || min_c < 0.05 * max_c)) {
+            light[at.xy] = pack(around * (has / around_luma));
+        }
+        return;
+    }
+    if (has > cap) {
+        float3 scaled = there * (cap / has);
+        float over = saturate((has / max(cap, 1e-6) - 32.0) / 64.0);
+        float neon = saturate((max_c / max(has, 1e-6) - 2.4) / 0.8);
+        float pure_cg = (min_c < 0.02 * max_c && has > cap * 4.0) ? 1.0 : 0.0;
+        float desat = max(over, max(neon, pure_cg));
+        light[at.xy] = pack(lerp(scaled, around * held, desat));
+    } else if (reflect_least > 0.0 && has < around_luma * reflect_least) {
+        light[at.xy] = pack(around * reflect_least);
+    } else if (has > 1e-4 && (max_c > has * 2.4 || (min_c < 0.02 * max_c && has > cap * 0.4))) {
+        float neon = saturate((max_c / max(has, 1e-6) - 2.4) / 0.8);
+        float desat = (min_c < 0.02 * max_c && has > cap * 0.4) ? max(neon, 0.85) : neon;
+        light[at.xy] = pack(lerp(there, around * (has / around_luma), desat));
+    }
+}
+#endif
+
+#ifdef HOLD_F
+RWTexture2D<float3> light : register(u0);
+// Half-res float reflections (alpha/glass and water): smooth bilinear /
+// depth-bilateral cap of missed-ray sky radiance while leaving zero texels alone.
+[numthreads(8, 8, 1)]
+void main(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    float2 uv = ((float2)at.xy + 0.5) / float2(width, height);
+    float2 g = uv * float2(PX, PY) - 0.5;
+    int2 g0 = (int2)floor(g);
+    float2 f = g - (float2)g0;
+    float3 seen_there = 0.0;
+    if (flat != 0 || sky_width == 0 || sky_height == 0) {
+        for (int k = 0; k < 4; k++) {
+            int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX - 1, PY - 1));
+            float bx = (k & 1) != 0 ? f.x : 1.0 - f.x;
+            float by = (k >> 1) != 0 ? f.y : 1.0 - f.y;
+            uint at0 = (uint)(q.y * PX + q.x) * 3;
+            seen_there += (bx * by) * float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+        }
+    } else {
+        float2 dsize = float2(sky_width, sky_height);
+        float3 c = seen((int2)(uv * dsize), dsize);
+        float3 acc = 0.0;
+        float sum = 0.0, best_err = 1e9;
+        for (int k = 0; k < 4; k++) {
+            int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX - 1, PY - 1));
+            float z = seen((int2)(((float2)q + 0.5) * dsize / float2(PX, PY)), dsize).z;
+            float bx = (k & 1) != 0 ? f.x : 1.0 - f.x;
+            float by = (k >> 1) != 0 ? f.y : 1.0 - f.y;
+            float err = abs(z - c.z) / max(c.z, 1e-4);
+            best_err = min(best_err, abs(z - c.z) / max(min(z, c.z), 1e-4));
+            float w = (bx * by + 1e-3) / (0.02 + err);
+            uint at0 = (uint)(q.y * PX + q.x) * 3;
+            acc += w * float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+            sum += w;
+        }
+        seen_there = acc / sum;
+        if (best_err > 0.15) {
+            float r2 = 0.25 + 0.0025 * c.z * c.z;
+            float whole = 0.0;
+            float3 ls = 0.0;
+            for (uint ci = 0u; ci < CCELLS; ci++) {
+                float4 cp = cells[COARSE_P + ci];
+                float3 dv = cp.xyz - c;
+                float cw = cp.w / (dot(dv, dv) + r2);
+                whole += cw;
+                ls += cw * cells[COARSE_L + ci].rgb;
+            }
+            float blend = saturate((best_err - 0.15) / 0.15);
+            seen_there = lerp(seen_there, ls / max(whole, 1e-6), blend * blend * (3.0 - 2.0 * blend));
+        }
+    }
+    float cap = max(luma(lerp(seen_there, cells[CELLS].rgb, mean_part)) * level, luma(cells[FLOOR_AT].rgb)) * held;
+    float3 there = light[at.xy];
+    float has = luma(there);
+    if (!(has >= 0.0 && has < 65100.0)) light[at.xy] = float3(0.0, 0.0, 0.0);
+    else if (has > cap) light[at.xy] = there * (cap / has);
 }
 #endif
 "#;
@@ -748,14 +910,14 @@ pub(crate) const GATHER: &str = "GATHER";
 pub(crate) const RAISE: &str = "RAISE";
 pub(crate) const AIR_PASS: &str = "AIR";
 pub(crate) const HOLD: &str = "HOLD";
+pub(crate) const HOLD_F: &str = "HOLD_F";
 
 /// The source of pass `pass`: [`SOURCE`] after the `#define`s that choose
 /// its `main` and the helpers it uses.
 pub(crate) fn part(pass: &str) -> String {
     let helpers = match pass {
-        PLACE | GATHER => "#define SEES\n",
-        RAISE => "#define SEES\n#define PACKS\n",
-        HOLD => "#define PACKS\n",
+        PLACE | GATHER | HOLD_F => "#define SEES\n",
+        RAISE | HOLD => "#define SEES\n#define PACKS\n",
         _ => "",
     };
     format!("#define {pass}\n{helpers}{SOURCE}")
@@ -1338,18 +1500,42 @@ pub(crate) mod reference {
     /// the cap and darker than that part of the light around is that part
     /// of it, in its colour.
     pub(crate) fn hold_over(there: V3, set: &super::Pass, around: V3, seen_there: V3, least: V3) -> V3 {
-        let light = [0, 1, 2].map(|k| (seen_there[k] + (around[k] - seen_there[k]) * set.mix[0]) * set.level);
-        let cap = luma(light).max(luma(least)) * set.held;
-        let has = luma(there);
-        if has > cap {
-            return there.map(|v| v * (cap / has));
+        if set.reflect_least < 0.0 && there == [0.0; 3] {
+            return [0.0; 3];
         }
-        if set.reflect_least > 0.0 {
-            let around = if luma(light) < luma(least) { least } else { light };
-            let floor = around.map(|v| v * set.reflect_least);
-            if has < luma(floor) {
-                return floor;
+        let light = [0, 1, 2].map(|k| (seen_there[k] + (around[k] - seen_there[k]) * set.mix[0]) * set.level);
+        let local = if luma(light) < luma(least) { least } else { light };
+        let around_luma = luma(local).max(1e-6);
+        let cap = around_luma * set.held;
+        let has = luma(there);
+        let max_c = there[0].max(there[1]).max(there[2]);
+        let min_c = there[0].min(there[1]).min(there[2]);
+        if set.reflect_least < 0.0 {
+            if has > cap {
+                return local.map(|v| v * set.held);
             }
+            if has > 1e-4 && (max_c > has * 2.2 || min_c < 0.05 * max_c) {
+                return local.map(|v| v * (has / around_luma));
+            }
+            return there;
+        }
+        if has > cap {
+            let scaled = there.map(|v| v * (cap / has));
+            let over = ((has / cap.max(1e-6) - 32.0) / 64.0).clamp(0.0, 1.0);
+            let neon = ((max_c / has.max(1e-6) - 2.4) / 0.8).clamp(0.0, 1.0);
+            let pure_cg = if min_c < 0.02 * max_c && has > cap * 4.0 { 1.0 } else { 0.0 };
+            let desat = over.max(neon.max(pure_cg));
+            let neutral = local.map(|v| v * set.held);
+            return [0, 1, 2].map(|k| scaled[k] + (neutral[k] - scaled[k]) * desat);
+        }
+        if set.reflect_least > 0.0 && has < around_luma * set.reflect_least {
+            return local.map(|v| v * set.reflect_least);
+        }
+        if has > 1e-4 && (max_c > has * 2.4 || (min_c < 0.02 * max_c && has > cap * 0.4)) {
+            let neon = ((max_c / has.max(1e-6) - 2.4) / 0.8).clamp(0.0, 1.0);
+            let desat = if min_c < 0.02 * max_c && has > cap * 0.4 { neon.max(0.85) } else { neon };
+            let neutral = local.map(|v| v * (has / around_luma));
+            return [0, 1, 2].map(|k| there[k] + (neutral[k] - there[k]) * desat);
         }
         there
     }
@@ -1629,11 +1815,22 @@ mod tests {
         assert_eq!(role_of(b"..tiled_lighting:CS_CacheScreenSpaceRadiance_eed2fc35_Wrapped.."), KEEPS);
         assert_eq!(role_of(b"CS_CacheScreenSpaceRadianc"), 0);
         assert_eq!(role_of(b"scattering_transmittance_system:CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), LIGHTS_AIR);
+        assert_eq!(role_of(b"CS_RayBudgeting_Fill_53b5f1b9"), HOLDS_FLOAT_REFLECTIONS);
+        assert_eq!(role_of(b"CS_DeferredFallbacksWater_SkyProbe_05c8acba"), MARKS_WATER_REFLECTIONS);
+        assert_eq!(role_of(b"CS_DeferredFallbacksAlpha_SkyProbe_99ec4412"), MARKS_ALPHA_REFLECTIONS);
         assert_eq!(role_of(b"CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped"), 0);
         assert_eq!(role_of(b""), 0);
         use crate::ambient_set as constant;
-        assert_eq!(constant::role_of(RADIANCE_PROGRAM) | constant::role_of(AIR_PROGRAM), 0);
-        assert_eq!((KEEPS | LIGHTS_AIR) & (constant::RESOLVES | constant::ENDS_REFLECTIONS | constant::DRAWS_SKY), 0);
+        assert_eq!(
+            constant::role_of(RADIANCE_PROGRAM)
+                | constant::role_of(AIR_PROGRAM)
+                | constant::role_of(REFLECT_FILL_PROGRAM)
+                | constant::role_of(WATER_FALLBACK_PROGRAM)
+                | constant::role_of(ALPHA_FALLBACK_PROGRAM),
+            0
+        );
+        let est = KEEPS | LIGHTS_AIR | HOLDS_FLOAT_REFLECTIONS | MARKS_WATER_REFLECTIONS | MARKS_ALPHA_REFLECTIONS;
+        assert_eq!(est & (constant::RESOLVES | constant::ENDS_REFLECTIONS | constant::DRAWS_SKY), 0);
         assert_eq!(KEEPS & LIGHTS_AIR, 0);
         assert_eq!(role_of(constant::PROGRAM) | role_of(constant::REFLECTED) | role_of(constant::SKY), 0);
     }
@@ -1720,8 +1917,8 @@ mod tests {
             }
         }
         assert!(SOURCE.is_ascii());
-        assert_eq!(SOURCE.matches("void main(").count(), 7);
-        for pass in [KEEP, MEAN, PLACE, GATHER, RAISE, AIR_PASS, HOLD] {
+        assert_eq!(SOURCE.matches("void main(").count(), 8);
+        for pass in [KEEP, MEAN, PLACE, GATHER, RAISE, AIR_PASS, HOLD, HOLD_F] {
             let source = part(pass);
             assert!(source.starts_with(&format!("#define {pass}\n")), "{pass}");
             assert!(SOURCE.contains(&format!("#ifdef {pass}\n")), "{pass}");
@@ -2090,5 +2287,32 @@ mod tests {
         }
         assert_eq!(pack([0.0; 3]) & 0x07ff_ffff, 0);
         assert_eq!(unpack(pack([1.0; 3])), [1.0; 3]);
+    }
+
+    #[test]
+    fn exploded_neon_reflection_is_desaturated() {
+        use super::reference::hold_over;
+        let (around, seen, least) = ([0.8f32, 0.7, 0.6], [1.0f32, 0.9, 0.8], [0.1f32; 3]);
+        let mag = hold_over([65000.0, 50.0, 65000.0], &SET, around, seen, least);
+        assert!(mag[1] > 0.3 && mag[0] / mag[1] < 1.3, "magenta survived: {mag:?}");
+        let cyn = hold_over([50.0, 65000.0, 65000.0], &SET, around, seen, least);
+        assert!(cyn[0] > 0.3 && cyn[2] / cyn[0] < 1.3, "cyan survived: {cyn:?}");
+        let gold = hold_over([6.0, 4.0, 2.0], &SET, around, seen, least);
+        assert!(near(gold[0] / gold[2], 3.0, 1e-4), "golden hue altered: {gold:?}");
+        let sky = hold_over([0.7, 1.1, 2.0], &SET, around, seen, least);
+        assert!(near(sky[2] / sky[0], 2.0 / 0.7, 1e-4), "sky hue altered: {sky:?}");
+    }
+
+    #[test]
+    fn cloth_hold_preserves_zero_and_sanitizes_neon_spikes() {
+        use super::reference::hold_over;
+        let cloth_set = Pass { held: 0.15, reflect_least: -1.0, ..SET };
+        let (around, seen, least) = ([0.8f32, 0.7, 0.6], [1.0f32, 0.9, 0.8], [0.1f32; 3]);
+        assert_eq!(hold_over([0.0; 3], &cloth_set, around, seen, least), [0.0; 3]);
+        assert_eq!(hold_over([0.04, 0.045, 0.06], &cloth_set, around, seen, least), [0.04, 0.045, 0.06]);
+        let spike = hold_over([59867.0, 50.0, 59867.0], &cloth_set, around, seen, least);
+        assert!(near(spike[0], 0.96 * 0.15, 1e-4) && spike[1] > 0.1, "spike not sanitized: {spike:?}");
+        let fringe = hold_over([0.001, 0.08, 0.08], &cloth_set, around, seen, least);
+        assert!(fringe[0] > 0.05 && near(luma(fringe), luma([0.001, 0.08, 0.08]), 1e-4), "fringe not sanitized: {fringe:?}");
     }
 }
