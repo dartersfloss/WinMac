@@ -1779,6 +1779,14 @@ fn forget_uses(wrap_id: u64) {
                 let null_view = h.slot_nulls[slot].load(Ordering::Relaxed);
                 let view = if null_view != 0 { null_view } else { default_stand };
                 h.set(slot as u32, Entry { view, ..Entry::default() }, false, None);
+                if let Some((_, addresses, _)) = &h.memory {
+                    // SAFETY: view addresses hold 16 bytes per slot (`slot < h.count`).
+                    unsafe { addresses.at.cast::<[u32; 4]>().add(slot).write([0; 4]) };
+                }
+                if let Some(strides) = &h.strides {
+                    // SAFETY: stride table holds a dword per slot (`slot < h.count`).
+                    unsafe { strides.at.cast::<u32>().add(slot).write(0) };
+                }
                 added.push(slot as u32);
             }
         }
@@ -2813,7 +2821,7 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
                 // Cut short: the slot is made again when the rest arrives.
                 meta.missed_va = cut_waits_on(at + offset, size);
             }
-            Entry { gpu: p.gpu, view: 0, metadata: size.min(p.left as u64) & 0xffff_ffff }
+            Entry { gpu: p.gpu, view: 0, metadata: size.min(p.left as u64).min(u64::from(u32::MAX)) }
         }
         None => {
             if at + offset != 0 {
@@ -3806,7 +3814,7 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
                 // Cut short: the slot is made again when the rest arrives.
                 meta.missed_va = cut_waits_on(address, size);
             }
-            Entry { gpu: p.gpu, view, metadata: size.min(p.left as u64) & 0xffff_ffff }
+            Entry { gpu: p.gpu, view, metadata: size.min(p.left as u64).min(u64::from(u32::MAX)) }
         }
         None => {
             if address != 0 {

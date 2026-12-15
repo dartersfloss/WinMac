@@ -701,6 +701,40 @@ impl Recording {
         self.pending_clears = keep;
     }
 
+    /// Flushes prior pending clears in order if any existing clear overlaps
+    /// `(backing, level, slice..slice+slice_count)` without being the exact
+    /// same subresource view that will be replaced or merged.
+    fn flush_overlapping_clears(
+        &mut self,
+        backing: Handle,
+        level: u16,
+        slice: u16,
+        slice_count: u32,
+        is_depth: bool,
+        exact_tex: Handle,
+    ) {
+        let start = u32::from(slice);
+        let end = start.saturating_add(slice_count.max(1));
+        let overlaps = self.pending_clears.iter().any(|c| {
+            if c.tex.handle != backing || c.a.level != level {
+                return false;
+            }
+            if c.depth == is_depth
+                && c.a.texture == exact_tex
+                && c.a.slice == slice
+                && c.slice_count == slice_count
+            {
+                return false;
+            }
+            let cs = u32::from(c.a.slice);
+            let ce = cs.saturating_add(c.slice_count.max(1));
+            cs < end && start < ce
+        });
+        if overlaps {
+            self.flush_pending_clears("overlapping clear");
+        }
+    }
+
     fn close_with(&mut self, uploads: Vec<Arc<super::Upload>>) {
         self.flush_pending_clears("close_with");
         self.end_pass();
@@ -2879,6 +2913,7 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                 return;
             }
             // Defer full-target clear so the next render pass can merge it into MTLLoadActionClear.
+            r.flush_overlapping_clears(t.handle, a.level, a.slice, slice_count, false, a.texture);
             r.pending_clears.retain(|c| {
                 !(!c.depth && c.a.texture == a.texture && c.a.level == a.level && c.a.slice == a.slice && c.slice_count == slice_count)
             });
@@ -2917,6 +2952,7 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
                 SAID.call_once(|| tracing::warn!(count = rects.len(), ?size, "metal: partial-rect clear_dsv cleared whole target"));
             }
             r.use_depth_twin(&t, crate::metal::texture::DEPTH, true);
+            r.flush_overlapping_clears(t.handle, a.level, a.slice, slice_count, true, a.texture);
             // Merge with an existing pending clear on the exact same DSV subresource
             // (e.g. separate depth clear followed by stencil clear).
             if let Some(prev) = r.pending_clears.iter_mut().find(|c| {
@@ -3983,7 +4019,7 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
 fn wait(this: This, wait: ValueWait) {
     let uploads = list_uploads(this);
     with_state(this, |r| {
-        if !r.current.stream.is_empty() || !r.current.after.is_empty() {
+        if !r.current.stream.is_empty() || !r.current.after.is_empty() || !r.pending_clears.is_empty() {
             r.close_with(uploads);
         }
         r.current.waits.push(wait);
