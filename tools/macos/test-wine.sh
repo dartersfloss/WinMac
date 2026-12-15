@@ -35,7 +35,7 @@ case "$WINE" in
 esac
 [ -x "$WINE" ] || { echo "set WINE to a wine binary" >&2; exit 1; }
 WINE_IS_ARM64=0
-if file "$WINE" 2>/dev/null | grep -q 'arm64'; then
+if file -bL "$WINE" 2>/dev/null | head -n 1 | grep -q 'arm64'; then
     WINE_IS_ARM64=1
 fi
 TARGET=x86_64-pc-windows-gnullvm

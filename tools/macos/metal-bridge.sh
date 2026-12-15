@@ -825,27 +825,55 @@ static CGFloat window_scale(void)
     return scale >= 1 ? scale : layer.contentsScale;
 }
 
+#if defined(__aarch64__)
+// Upstream Wine 12's client_surface view is created with NSViewNotSizable and can be
+// hidden by macdrv_surface_flush() on GDI repaints (e.g. entering fullscreen). Auto-size
+// it to the window's contentView, keep it visible, and match metal_view's frame so
+// layer.bounds reflects fullscreen/window resizes immediately. Must run on the main thread.
+static void sync_arm64_metal_view(void)
+{
+    NSView *mv = (__bridge NSView *)metal_view;
+    NSView *sv = [mv isKindOfClass:[NSView class]] ? mv.superview : nil;
+    NSView *cv = sv ? sv.window.contentView : nil;
+    if (sv && cv && sv != cv) {
+        [cv setAutoresizesSubviews:YES];
+        [sv setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
+        if (sv.hidden) [sv setHidden:NO];
+        if (!NSEqualRects(sv.frame, cv.bounds)) [sv setFrame:cv.bounds];
+        if (!NSEqualRects(mv.frame, sv.bounds)) [mv setFrame:sv.bounds];
+    }
+}
+#endif
+
 // The layer's size in pixels from its bounds and its window's scale, on the main thread; set as its drawable size when
 // it differs (the window was resized, or moved to a screen of another scale).
+static CGSize fit_layer_main(void)
+{
+    // Frame interpolation holds two drawables at a time.
+    if (mfx_fg_enabled && layer.maximumDrawableCount < 3)
+        layer.maximumDrawableCount = 3;
+#if defined(__aarch64__)
+    sync_arm64_metal_view();
+#endif
+    CGSize points = layer.bounds.size;
+    CGFloat scale = window_scale();
+    if (layer.contentsScale != scale) layer.contentsScale = scale;
+    CGSize pixels = CGSizeMake(points.width * scale, points.height * scale);
+    // WINMAC_METAL_DRAWABLE=<W>x<H>: a probe that forces the drawable size (the window system scales it to the window), to
+    // measure the cost of the present filters at the size of a bigger display.
+    static int forced_w = -1, forced_h;
+    if (forced_w < 0) { forced_w = 0; const char *e = getenv("WINMAC_METAL_DRAWABLE"); int w, h; if (e && sscanf(e, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) { forced_w = w; forced_h = h; } }
+    if (forced_w > 0) pixels = CGSizeMake(forced_w, forced_h);
+    if (pixels.width >= 1 && pixels.height >= 1 && !CGSizeEqualToSize(pixels, layer.drawableSize))
+        layer.drawableSize = pixels;
+    return layer.drawableSize;
+}
+
 static CGSize fit_layer(void)
 {
     __block CGSize size;
     macdrv->on_main_thread(^{
-        // Frame interpolation holds two drawables at a time.
-        if (mfx_fg_enabled && layer.maximumDrawableCount < 3)
-            layer.maximumDrawableCount = 3;
-        CGSize points = layer.bounds.size;
-        CGFloat scale = window_scale();
-        if (layer.contentsScale != scale) layer.contentsScale = scale;
-        CGSize pixels = CGSizeMake(points.width * scale, points.height * scale);
-        // WINMAC_METAL_DRAWABLE=<W>x<H>: a probe that forces the drawable size (the window system scales it to the window), to
-        // measure the cost of the present filters at the size of a bigger display.
-        static int forced_w = -1, forced_h;
-        if (forced_w < 0) { forced_w = 0; const char *e = getenv("WINMAC_METAL_DRAWABLE"); int w, h; if (e && sscanf(e, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) { forced_w = w; forced_h = h; } }
-        if (forced_w > 0) pixels = CGSizeMake(forced_w, forced_h);
-        if (pixels.width >= 1 && pixels.height >= 1 && !CGSizeEqualToSize(pixels, layer.drawableSize))
-            layer.drawableSize = pixels;
-        size = layer.drawableSize;
+        size = fit_layer_main();
     });
     return size;
 }
@@ -1161,6 +1189,21 @@ static NTSTATUS make_layer(void *p)
                 const char *ds = getenv("WINMAC_METAL_DISPLAY_SYNC");
                 if (ds && strcmp(ds, "0") == 0) layer.displaySyncEnabled = NO;
                 install_mouse_monitor_main();
+#if defined(__aarch64__)
+                sync_arm64_metal_view();
+                NSView *mv = (__bridge NSView *)metal_view;
+                NSWindow *gw = [mv isKindOfClass:[NSView class]] ? mv.window : nil;
+                if (gw) {
+                    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+                    for (NSNotificationName name in @[NSWindowDidEnterFullScreenNotification,
+                                                      NSWindowDidExitFullScreenNotification]) {
+                        [nc addObserverForName:name
+                                        object:gw
+                                         queue:[NSOperationQueue mainQueue]
+                                    usingBlock:^(NSNotification *n) { (void)n; fit_layer_main(); }];
+                    }
+                }
+#endif
             });
         }
         CGSize size = fit_layer();

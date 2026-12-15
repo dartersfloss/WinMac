@@ -33,7 +33,7 @@ if [ -z "${WINE:-}" ]; then
 fi
 [ -x "$WINE" ] || { echo "no Wine at $WINE: run tools/macos/build-crossover-wine.sh (or tools/macos/build-wine-arm64.sh for ARM64) first" >&2; exit 1; }
 WINE_IS_ARM64=0
-if file "$WINE" 2>/dev/null | grep -q 'arm64'; then
+if file -bL "$WINE" 2>/dev/null | head -n 1 | grep -q 'arm64'; then
     WINE_IS_ARM64=1
 fi
 SDK_DIR="${WINMAC_ARM64EC_SDK:-$HOME/Library/Caches/winmac-macos-arm64/arm64ec-sdk}"

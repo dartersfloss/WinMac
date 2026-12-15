@@ -44,7 +44,7 @@ validate_signed_loader() {
         return 1
     fi
     [[ -x $app/Contents/MacOS/wine ]] || { echo "invalid wine.app (missing Contents/MacOS/wine): $app" >&2; return 1; }
-    file "$app/Contents/MacOS/wine" 2>/dev/null | grep -q 'arm64' || {
+    file -bL "$app/Contents/MacOS/wine" 2>/dev/null | head -n 1 | grep -q 'arm64' || {
         echo "wine.app is not an arm64 binary: $app" >&2
         return 1
     }
@@ -80,9 +80,10 @@ if hardened and not has_true("com.apple.security.cs.disable-library-validation")
     print(f"hardened-runtime wine.app must include com.apple.security.cs.disable-library-validation so it can load local ntdll.so and winmac_metal.so: {app}", file=sys.stderr)
     sys.exit(1)
 if hardened:
-    for opt in ("com.apple.security.cs.allow-jit", "com.apple.security.cs.allow-unsigned-executable-memory"):
-        if not has_true(opt):
-            print(f"warning: hardened-runtime wine.app does not set {opt} (FEX JIT may require it)", file=sys.stderr)
+    if not (has_true("com.apple.security.cs.allow-jit") or has_true("com.apple.security.cs.disable-executable-page-protection")):
+        print(f"warning: hardened-runtime wine.app does not set com.apple.security.cs.allow-jit or disable-executable-page-protection (FEX JIT may require one)", file=sys.stderr)
+    if not has_true("com.apple.security.cs.allow-unsigned-executable-memory"):
+        print(f"warning: hardened-runtime wine.app does not set com.apple.security.cs.allow-unsigned-executable-memory (FEX JIT may require it)", file=sys.stderr)
 PY
     SIGNED_LOADER_APP="$app"
 }

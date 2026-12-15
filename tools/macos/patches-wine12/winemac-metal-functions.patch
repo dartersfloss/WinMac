@@ -19,7 +19,7 @@ Like Wine, this patch is under the LGPL 2.1 or later.
  	surface.c \
 --- /dev/null
 +++ b/dlls/winemac.drv/metal_bridge.c
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,121 @@
 +/*
 + * Mac graphics driver Metal-view hooks for WinMac's Metal bridge
 + *
@@ -100,6 +100,11 @@ Like Wine, this patch is under the LGPL 2.1 or later.
 +    out->cocoa_window = data->cocoa_window;
 +    out->cocoa_view = data->client_view;
 +    out->client_cocoa_view = surface->cocoa_view;
++    /* Detach from data->client_view so macdrv_surface_flush() does not hide our
++     * Metal view on GDI WM_ERASEBKGND/WM_PAINT flushes (e.g. entering fullscreen),
++     * since winmac_metal.so presents directly to CAMetalLayer without calling
++     * client_surface_present(). */
++    data->client_view = NULL;
 +    out->orig = data;
 +    return out;
 +}

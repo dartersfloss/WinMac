@@ -41,7 +41,8 @@ int main() {
         CHECK(q);
         constexpr int W=1280, H=720, OW=1920, OH=1080;
         const std::string mode = getenv("WINMAC_FSR4");
-        fprintf(stderr, "Testing %s on %s\n", mode.c_str(), d.name.UTF8String);
+        const char *fsr_mode = getenv("WINMAC_FSR4_MODE");
+        fprintf(stderr, "Testing %s on %s\n", (fsr_mode && *fsr_mode) ? fsr_mode : mode.c_str(), d.name.UTF8String);
         id<MTLTexture> color = tex(d, MTLPixelFormatRGBA16Float, W, H);
         id<MTLTexture> depth = tex(d, MTLPixelFormatR32Float, W, H);
         id<MTLTexture> motion = tex(d, MTLPixelFormatRG16Float, W, H);

@@ -10,7 +10,7 @@ REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 WINE_IS_ARM64=0
 if [ "${WINMAC_WINE_ARM64:-0}" = 1 ]; then
     WINE_IS_ARM64=1
-elif [ -n "${WINE:-}" ] && file "$WINE" 2>/dev/null | grep -q 'arm64'; then
+elif [ -n "${WINE:-}" ] && file -bL "$WINE" 2>/dev/null | head -n 1 | grep -q 'arm64'; then
     WINE_IS_ARM64=1
 fi
 # WINMAC_FSR4=1 (or 412): FSR 4.1.2 INT8 Lite upscales in MetalFX temporal's place (tools/macos/fsr4/README.md). It
@@ -69,10 +69,6 @@ if [ "$WINE_IS_ARM64" = 1 ]; then
     d WINMAC_METAL_DLL "Z:$(echo "$REPO" | tr '/' '\\')\\target\\$BRIDGE_DIR\\$WIN_SUB\\winmac_metal.dll"
     export WINEDLLPATH="$bridge_root:${WINEDLLPATH:-}"
     d WINMAC_MSC_LIB /usr/local/lib/libmetalirconverter.dylib
-    # On Wine 12's event-driven CoreAudio timer (10.67 ms period), steady.rs retry_full's
-    # raw 1 ms Wine Sleep(1) stretches to 10-17 ms under load, phase-locking spatial audio
-    # into a 100%-full loop that halves the mixer rate. Explicit WINMAC_AUDIO_STEADY=1 still wins.
-    d WINMAC_AUDIO_STEADY 0
 else
     BRIDGE_DIR="${BRIDGE_DIR:-metal}"                       # a folder under target/ made by tools/macos/metal-bridge.sh
     d WINMAC_METAL_DLL "Z:$(echo "$REPO" | tr '/' '\\')\\target\\$BRIDGE_DIR\\x86_64-windows\\winmac_metal.dll"

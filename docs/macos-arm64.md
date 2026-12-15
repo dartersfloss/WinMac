@@ -32,10 +32,10 @@ Whenever an Apple sign-in step is missing, the script stops with exact numbered 
 
 1. **Standalone Apple Metal Shader Converter (universal `arm64`)**
    - Open [developer.apple.com/metal/shader-converter/](https://developer.apple.com/metal/shader-converter/), sign in with any Apple account, download the macOS installer, and double-click it so `/usr/local/lib/libmetalirconverter.dylib` is installed.
-   - *(D3DMetal's bundled `libmetalirconverter.dylib` is `x86_64`-only and cannot load inside a native `arm64` process.)*
+   - *(D3DMetal 3.x / `apple_gptk3`'s bundled `libmetalirconverter.dylib` is `x86_64`-only and cannot load inside a native `arm64` process. If you already have CrossOver Preview installed, its GPTK 4.0b4 copy under `lib/apple_gptk/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib` is a fat `x86_64`+`arm64` binary and can be passed via `WINMAC_MSC_LIB`.)*
 2. **Signed ~70 KB `wine.app` loader** *(macOS 27 AMFI requires `com.apple.developer.cross-architecture-support` on the `wine.app` process stub — none of WinMac's Wine 12 patches touch `loader/main.c`, so only this tiny stub needs an Apple signature)*:
    - **Option A — Drop-in pre-signed / notarized `wine.app` (no \$99/yr Apple Developer account needed):**
-     If you have a notarized ARM64 `wine.app` loader (e.g. from a companion release `wine-arm64-loader.zip` or an existing signed Wine 12 / Hadron install), either place it at `~/.config/winmac-macos/wine.app`, drop `wine-arm64-loader.zip` in `~/Downloads`, or pass it directly:
+     If you have a notarized ARM64 `wine.app` loader (e.g. from a companion release `wine-arm64-loader.zip`, a local CrossOver Preview install's `lib/wine/aarch64-unix/wine.app`, or an existing signed Wine 12 / Hadron install), either place it at `~/.config/winmac-macos/wine.app`, drop `wine-arm64-loader.zip` in `~/Downloads`, or pass it directly:
      ```sh
      WINE_SIGNED_LOADER="/path/to/wine.app" tools/macos/setup-arm64.sh
      ```
@@ -81,6 +81,20 @@ Run Windows unit tests under native ARM64 Wine:
 WINMAC_WINE_ARM64=1 tools/macos/test-wine.sh -p winmac-gpu --lib
 ```
 
+### Sharing caches with an existing Rosetta prefix
+
+By default, WinMac stores its shader translation cache (`shaders/`) and Metal pipeline archive (`metal/`) under `%LOCALAPPDATA%\winmac\cache` inside `WINEPREFIX`, so a new ARM64 prefix (`target/wineprefix-arm64-play-crossarch` or `target/wineprefix-arm64-play`) starts with a cold cache. In addition, the Metal bridge buckets compiled IR and `MTLBinaryArchive` batches under `metal-cache-v2-f<gpu_family>-c<converter_id>` keyed on `WINMAC_MSC_LIB`'s file size and mtime (Rosetta defaults to CrossOver's `x86_64`-only copy while ARM64 defaults to `/usr/local/lib/libmetalirconverter.dylib`).
+
+To avoid cold-cache compilation stutters when switching from Rosetta:
+
+- **Reuse the arch-independent DXIL `shaders/` cache:** point `WINMAC_CACHE_DIR` at a shared folder outside the repository (or at your existing Rosetta prefix's `drive_c/users/<user>/AppData/Local/winmac/cache`), for example:
+  ```sh
+  WINMAC_WINE_ARM64=1 WINMAC_CACHE_DIR="$HOME/Library/Caches/winmac-shared-cache" \
+    tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+  ```
+- **Share compiled Metal `MTLBinaryArchive` batches too:** point both Rosetta and ARM64 at the same universal (`x86_64`+`arm64`) `WINMAC_MSC_LIB=/usr/local/lib/libmetalirconverter.dylib` along with the same `WINMAC_CACHE_DIR`.
+- **Prewarm pipelines offline:** run `WINMAC_WINE_ARM64=1 tools/macos/winmac.sh prebuild` (or **System → Prepare recent pipelines** in `WinMac.app`).
+
 ---
 
 ## Manual & advanced reference
@@ -120,7 +134,7 @@ When staging GPTK 4.0 beta 4 manually (preserving Apple code signatures with `di
 | `WINE_SIGNED_LOADER` | Path to a pre-signed/notarized ARM64 `wine.app` (or `.zip` containing `wine.app`) used by `setup-arm64.sh` and `build-wine-arm64.sh` without requiring a local Apple Developer account |
 | `LMISXH_AKMOCL_EFLAGS=0` | Auto-set for ARM64 Wine (required by FEX-darwin on upstream Wine 12) |
 | `FEX_MULTIBLOCK=1`, `FEX_DISKCACHE=1`, `FEX_DISABLEL2CACHE=1`, `FEX_DISKCACHEMAXFILESIZE=4294967296` | Auto-set for ARM64 Wine; disabling FEX's L2 cache prevents 2,048-page cap thrashing on large executables |
-| `WINMAC_AUDIO_STEADY=0` | Auto-set for ARM64 Wine 12 in `repro-native.sh` and `play-main-mac.sh` so `retry_full`'s raw 1 ms Wine sleep does not overshoot Wine 12's 10.67 ms CoreAudio timer period and halve the mixer rate; set `1` to override |
+| `WINMAC_CACHE_DIR` | Override `%LOCALAPPDATA%\winmac\cache` to share the arch-independent DXIL shader cache (and, with a matching fat `WINMAC_MSC_LIB`, the `metal-cache-v2-*` pipeline archive) across Rosetta and ARM64 prefixes |
 
 ### Wine 12, FEX, and ARM64 Metal notes
 
@@ -128,16 +142,21 @@ When staging GPTK 4.0 beta 4 manually (preserving Apple code signatures with `di
   - `ntdll-skip-host-mappings.patch`: skips host-mapped regions (e.g. Metal allocations) when scanning for free Wine VA space.
   - `coreaudio-event-timer.patch`: CoreAudio event-driven timer fix.
   - `mmdevapi-spatial-stream-release.patch`: stops a spatial audio stream's audio client and timer thread as soon as the client releases the stream, even if spatial audio objects are released later.
-  - `winemac-metal-functions.patch`: exports `macdrv_functions` so `winmac_metal.so` can attach `CAMetalLayer` to a Wine `HWND` without CrossOver.
+  - `winemac-metal-functions.patch`: exports `macdrv_functions` so `winmac_metal.so` can attach `CAMetalLayer` to a Wine `HWND` without CrossOver, and detaches `data->client_view` so GDI flushes during fullscreen transitions do not hide the Metal view (`tools/macos/metal-bridge.sh` also auto-resizes and syncs the view on fullscreen enter/exit).
   - `wine-msync.patch`: CrossOver's LGPL 2.1+ Mach-semaphore `inproc_sync` backend for `WINEMSYNC=1`.
   - `wine-ntdll-macos-arm64-tso-cpuregs.patch`: enables per-thread Apple Silicon Hardware TSO via `thread_set_x86_64_compat(1)` and populates dynamic ARM64 CPU ID registers + synthesized `CTR_EL0` so FEX detects LSE/LSE2/AFP/RPRES.
   - `wine-ntdll-macos-map-jit.patch`: backs `MEM_EXTENDED_PARAMETER_WINE_UNIX_JIT` with `MAP_JIT`, eliminating software W^X `mprotect` TLB shootdowns on FEX JIT buffers.
   - `wine-ntdll-arm64ec-reset-insimulation.patch`: clears stale `InSimulation` after `ResetToConsistentState` for `libcrossarchitecture.dll` exceptions without affecting FEX.
   - `wine-ntdll-arm64ec-crossarch-protect-lock.patch`: avoids holding `libcrossarchitecture.dll`'s global `NotifyMemoryProtect` spinlock across `PAGE_READONLY`/`PAGE_READWRITE` `NtProtectVirtualMemory` syscalls.
 - **FEX build & patches (`tools/macos/build-fex-arm64.sh`, `tools/macos/patches-fex/`):**
+  - Pulls the macOS patch queue from `https://github.com/dbc-hbin/FEX-darwin.git` (pinned to `FEX_DARWIN_COMMIT=08348006f2362249d5d4957c955bfc3a9e76e0fd`) against upstream `FEX-2611` (`FEX_UPSTREAM_COMMIT=e3b30dda25342362588ed1096494bea019cde4cd`). To update, bump those two commits in `tools/macos/build-fex-arm64.sh` and re-verify the filtered patch list and `tools/macos/patches-fex/` apply cleanly.
   - Applies the 5 `hadron/` macOS patches + 14 verified non-codegen `FEX-darwin` `local/` patches, initializes all required submodules (including `Source/Common/cpp-optparse`), and passes macOS-safe CMake tuning flags (`-DTUNE_ARCH=generic -DTUNE_CPU=none -DRANGES_NATIVE=OFF -DENABLE_JEMALLOC_GLIBC_ALLOC=OFF` + host page alignment) so fresh builds succeed cleanly on macOS.
   - `0001-macos-arm64-perf-codebuffer-readfile-diskcache.patch`: raises `SharedCodeBuffer` to 512 MiB initial / 1024 MiB max, short-circuits `BTCpu64NotifyReadFile` on non-executable ranges, and guards concurrent `DiskCache::Lookup` races.
   - `0002-fexcore-flush-avx-high-before-side-effects.patch`: flushes dirty `AVXHigh`/`DF`/`MM` lanes to `CPUState` before faulting instructions so `PAGE_READONLY` VEH fault-resume preserves upper 128-bit `YMM` lanes (`DiskCache::FormatVersion` `44 -> 4401`).
+- **`WINMAC_SUBRENDER_WORKERS` on ARM64EC:**
+  - `apps/winmac/src/subrender.rs` patches x86-64 code/data tables and is `x86_64`-only. Under ARM64EC, WinMac keeps the title's 5 recording threads with async compute enabled (whereas Rosetta's `WINMAC_SUBRENDER_WORKERS=8` disables async compute), which is why ARM64 logs ~60% more GPU submits per 5 s than Rosetta for the same frames.
+- **Spatial audio steady retry on Wine 12 (`crates/winmac-hle/src/modules/audio/steady.rs`):**
+  - `retry_full` uses `sleep_direct::sleep(1)` (yield-free wait when `WINMAC_SLEEP_DIRECT` is active) and `EndUpdatingAudioObjects` clears any stale Wine 12 timer wake (`ResetEvent`) fired while waiting for CoreAudio to drain a full buffer, so `WINMAC_AUDIO_STEADY=1` runs cleanly on ARM64 Wine 12 without phase-locking the mixer.
 - **Native ARM64 Metal in-pass render barriers (`tools/macos/metal-bridge.sh`):**
   - On native `arm64` Metal, `memoryBarrierWithScope:afterStages:beforeStages:` with `MTLRenderStageFragment` in `afterStages` fails Metal validation and drops fragment UAV ordering. On `__aarch64__`, `K_BARRIER` inside an open render pass splits the pass across `fence` (promoting intermediate `DontCare` store actions to `Store` and replaying bound render state onto the reopened encoder).
 

@@ -96,7 +96,7 @@ say "checking Microsoft ARM64EC SDK import libraries"
 
 # 5. Standalone Apple Metal Shader Converter (arm64/universal).
 MSC_LIB="${WINMAC_MSC_LIB:-/usr/local/lib/libmetalirconverter.dylib}"
-if [[ ! -f $MSC_LIB ]] || ! file "$MSC_LIB" 2>/dev/null | grep -q 'arm64'; then
+if [[ ! -f $MSC_LIB ]] || ! file -bL "$MSC_LIB" 2>/dev/null | head -n 1 | grep -q 'arm64'; then
   print
   print -P "%F{yellow}Manual step required (Apple sign-in):%f Standalone Apple Metal Shader Converter (arm64)"
   print "  D3DMetal's copy of libmetalirconverter.dylib is x86_64-only and cannot load in an arm64 Wine process."
@@ -404,3 +404,6 @@ else
 fi
 print "Start the title on Native ARM64 Wine + Native Metal with:"
 print "  WINMAC_WINE_ARM64=1 tools/macos/repro-native.sh \"/path/to/<the game's executable>.exe\""
+if [[ -d $ROOT/target/wineprefix-play ]]; then
+  print "Tip: to reuse an existing Rosetta shader cache instead of starting cold, pass WINMAC_CACHE_DIR (see docs/macos-arm64.md)."
+fi
