@@ -102,6 +102,34 @@ else
     : "${WINE_BUNDLE_ID:?set WINE_SIGNED_LOADER or WINE_BUNDLE_ID (Explicit Bundle ID matching your provisioning profile)}"
     : "${WINE_PROVISIONING_PROFILE:?set WINE_SIGNED_LOADER or WINE_PROVISIONING_PROFILE (path to .provisionprofile)}"
     [[ -f $WINE_PROVISIONING_PROFILE ]] || { echo "provisioning profile not found: $WINE_PROVISIONING_PROFILE" >&2; exit 1; }
+    python3 - "$WINE_SIGNING_IDENTITY" "$WINE_PROVISIONING_PROFILE" <<'PY'
+import hashlib, plistlib, re, subprocess, sys
+
+wanted, prof = sys.argv[1].strip(), sys.argv[2].strip()
+id_out = subprocess.check_output(
+    ["security", "find-identity", "-v", "-p", "codesigning"],
+    stderr=subprocess.DEVNULL,
+    text=True,
+)
+sha1s = []
+for line in id_out.splitlines():
+    m = re.match(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"]+)"', line)
+    if m and (wanted in (m.group(1), m.group(2)) or wanted.upper() == m.group(1).upper()):
+        sha1s.append(m.group(1).upper())
+if not sha1s:
+    print(f"signing identity not found in Keychain: {wanted}", file=sys.stderr)
+    sys.exit(1)
+raw = subprocess.check_output(["security", "cms", "-D", "-i", prof], stderr=subprocess.DEVNULL)
+pl = plistlib.loads(raw)
+prof_sha1s = {hashlib.sha1(c).hexdigest().upper() for c in pl.get("DeveloperCertificates", [])}
+if not any(s in prof_sha1s for s in sha1s):
+    print(
+        f"signing identity {wanted!r} does not match the certificates in {prof} "
+        "(macOS AMFI will SIGKILL wine.app at launch)",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
 fi
 
 ALIAS="$HOME/Library/Caches/winmac-macos-arm64"
@@ -132,22 +160,33 @@ if [[ ${SKIP_FEX_BUILD:-0} != 1 ]] && {
     "${0:A:h}/build-fex-arm64.sh"
 fi
 
-# Apply patches idempotently.
-for p in $PATCHES; do
-    patch -d "$SRC" -p1 -R -f -s --dry-run < "$p" > /dev/null 2>&1 && continue
-    patch -d "$SRC" -p1 -f -s --dry-run < "$p" > /dev/null 2>&1 || {
-        echo "${p:t} does not apply to $SRC" >&2
-        exit 1
-    }
-    echo "applying ${p:t}"
-    patch -d "$SRC" -p1 -f -s < "$p"
-done
-
-# Match wine.app's CFBundleIdentifier to the provisioning profile's App ID (self-signing mode only).
-if [[ -z $SIGNED_LOADER_APP ]]; then
-    PLIST="$SRC/loader/wine_info.plist.in"
-    if grep -q '<string>org\.winehq\.wine</string>' "$PLIST"; then
-        sed -i '' "s|<string>org\.winehq\.wine</string>|<string>${WINE_BUNDLE_ID}</string>|" "$PLIST"
+# Apply patches idempotently. Earlier patches share hunks with later ones
+# (e.g. ntdll/unix/loader.c), so skip the loop once the exact patch set is
+# stamped on $SRC (or the final patch already reverse-applies).
+if (( ${#PATCHES} )); then
+    PATCHES_SHA="$(cat "${PATCHES[@]}" | shasum -a 256 | awk '{print $1}')"
+    LAST_PATCH="${PATCHES[-1]}"
+    if [[ -f $SRC/.winmac-patches-sha && $(<"$SRC/.winmac-patches-sha") == "$PATCHES_SHA" ]]; then
+        :
+    elif [[ ! -f $SRC/.winmac-patches-sha ]] &&
+         patch -d "$SRC" -p1 -R -f -s --dry-run < "$LAST_PATCH" > /dev/null 2>&1; then
+        print -r -- "$PATCHES_SHA" > "$SRC/.winmac-patches-sha"
+    else
+        if [[ -f $SRC/.winmac-patches-sha && -d $SRC/.git ]]; then
+            echo "patch set changed; resetting $SRC before re-applying"
+            git -C "$SRC" reset --hard -q
+            git -C "$SRC" clean -fdq
+        fi
+        for p in "${PATCHES[@]}"; do
+            patch -d "$SRC" -p1 -R -f -s --dry-run < "$p" > /dev/null 2>&1 && continue
+            patch -d "$SRC" -p1 -f -s --dry-run < "$p" > /dev/null 2>&1 || {
+                echo "${p:t} does not apply to $SRC" >&2
+                exit 1
+            }
+            echo "applying ${p:t}"
+            patch -d "$SRC" -p1 -f -s < "$p"
+        done
+        print -r -- "$PATCHES_SHA" > "$SRC/.winmac-patches-sha"
     fi
 fi
 
@@ -157,18 +196,12 @@ cd "$OBJ"
 
 if [[ ! -f Makefile ]]; then
     echo "configuring native ARM64 Wine"
-    SIGN_ARGS=()
-    if [[ -n $SIGNED_LOADER_APP ]]; then
-        SIGN_ARGS=(CODESIGN_IDENTITY="-")
-    else
-        SIGN_ARGS=(CODESIGN_IDENTITY="$WINE_SIGNING_IDENTITY" PROVISIONING_PROFILE="$WINE_PROVISIONING_PROFILE")
-    fi
     CONFIG_SITE=/dev/null "$SRC/configure" \
         ac_cv_func_pipe2=no \
         --prefix="$PREFIX" \
         --enable-archs=arm64ec,aarch64,i386 \
         --with-mingw=clang \
-        "${SIGN_ARGS[@]}" \
+        CODESIGN_IDENTITY="-" \
         CC="/usr/bin/clang -arch arm64" CXX="/usr/bin/clang++ -arch arm64" \
         x86_64_CC="$LLVM_MINGW/bin/x86_64-w64-mingw32-clang" \
         i386_CC="$LLVM_MINGW/bin/i686-w64-mingw32-clang" \
@@ -215,11 +248,18 @@ if [[ -n $SIGNED_LOADER_APP ]]; then
     ditto --norsrc "$SIGNED_LOADER_APP" "$WINE_APP"
     codesign --verify --deep --strict "$WINE_APP"
 elif [[ -d $WINE_APP ]]; then
+    chmod u+w "$WINE_APP/Contents/Info.plist"
+    /usr/bin/plutil -replace CFBundleIdentifier -string "$WINE_BUNDLE_ID" "$WINE_APP/Contents/Info.plist"
     cp "$WINE_PROVISIONING_PROFILE" "$WINE_APP/Contents/embedded.provisionprofile"
     codesign --force --sign "$WINE_SIGNING_IDENTITY" \
         --entitlements "$SRC/loader/wine_arm64_entitlements.plist" \
         "$WINE_APP"
     codesign --verify --deep --strict "$WINE_APP"
+fi
+
+if ! WINEDEBUG=-all "$WINE_APP/Contents/MacOS/wine" --version > /dev/null 2>&1; then
+    echo "error: signed wine.app failed to launch (macOS AMFI may have rejected the signature/provisioning profile)" >&2
+    exit 1
 fi
 
 echo "native ARM64 Wine installed in $PREFIX"

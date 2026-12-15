@@ -117,8 +117,9 @@ say "standalone Metal Shader Converter (arm64) ready at $MSC_LIB"
 # 6. Build and sign native ARM64 Wine 12 + FEX (using a drop-in signed wine.app loader if
 # available, else auto-detecting your Apple Development identity & provisioning profile).
 WINE_APP="$WINE_DIR/lib/wine/aarch64-unix/wine.app"
-if [[ ${WINMAC_REBUILD_WINE:-0} != 1 && -x $WINE_DIR/bin/wine && -d $WINE_APP ]] &&
-   codesign --verify --deep "$WINE_APP" > /dev/null 2>&1; then
+if [[ ${WINMAC_REBUILD_WINE:-0} != 1 && -x $WINE_DIR/bin/wine && -x $WINE_APP/Contents/MacOS/wine ]] &&
+   codesign --verify --deep "$WINE_APP" > /dev/null 2>&1 &&
+   WINEDEBUG=-all "$WINE_APP/Contents/MacOS/wine" --version > /dev/null 2>&1; then
   say "native ARM64 Wine 12 already built and signed at $WINE_DIR"
 else
   # 6a. Check for a drop-in pre-signed/notarized wine.app loader (no Apple Developer account needed).
@@ -145,54 +146,42 @@ else
   else
     UDID="$(system_profiler SPHardwareDataType 2>/dev/null | awk '/Provisioning UDID/{print $3; exit}')"
 
-    # 6b. Discover Apple Development signing identity.
-    if [[ -z ${WINE_SIGNING_IDENTITY:-} ]]; then
-      ids=("${(@f)$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p')}")
-      ids=(${ids:#})
-      if (( ${#ids} == 0 )); then
-        print
-        print -P "%F{yellow}Manual step required:%f Signed ARM64 wine.app loader"
-        print "  macOS 27 requires the ~70 KB wine.app loader to carry an Apple-signed cross-architecture-support entitlement."
-        print "  Choose either option:"
-        print
-        print -P "  %F{cyan}Option 1 (no Apple Developer account needed):%f Drop-in pre-signed/notarized wine.app"
-        print "    Place a notarized ARM64 wine.app at ~/.config/winmac-macos/wine.app (or wine-arm64-loader.zip in ~/Downloads),"
-        print "    or re-run with:  WINE_SIGNED_LOADER=/path/to/wine.app tools/macos/setup-arm64.sh"
-        print
-        print -P "  %F{cyan}Option 2 (self-sign with your own Apple Developer account):%f"
-        print "    1. Open Xcode -> Settings -> Accounts -> sign in with your Apple Developer account"
-        print "    2. Click 'Manage Certificates...' -> '+' -> 'Apple Development'"
-        print "    3. Run tools/macos/setup-arm64.sh again"
-        exit 1
-      elif (( ${#ids} == 1 )); then
-        WINE_SIGNING_IDENTITY="${ids[1]}"
-        say "using signing identity: $WINE_SIGNING_IDENTITY"
-      else
-        if [[ -t 0 ]]; then
-          print "Multiple Apple Development signing identities found:"
-          local idx=1
-          for id in "${ids[@]}"; do print "  $idx) $id"; idx=$((idx + 1)); done
-          printf "Pick a number [1-%d]: " "${#ids}"
-          read -r choice
-          [[ $choice == <-> ]] && (( choice >= 1 && choice <= ${#ids} )) || die "invalid selection: $choice"
-          WINE_SIGNING_IDENTITY="${ids[$choice]}"
-        else
-          print "Multiple Apple Development signing identities found. Re-run with WINE_SIGNING_IDENTITY set to one of:" >&2
-          for id in "${ids[@]}"; do print "  $id" >&2; done
-          exit 1
-        fi
-      fi
-    fi
+    # 6b. Jointly match a valid code-signing identity (Apple Development or Developer ID
+    # Application) with a non-expired cross-architecture-support provisioning profile whose
+    # DeveloperCertificates actually contain that identity's certificate SHA-1.
+    match_info="$(python3 - "$UDID" "${WINE_SIGNING_IDENTITY:-}" "${WINE_PROVISIONING_PROFILE:-}" <<'PY'
+import datetime, glob, hashlib, os, plistlib, re, subprocess, sys
 
-    # 6c. Auto-discover a valid provisioning profile with cross-architecture-support for THIS Mac's UDID.
-    profile_info="$(python3 - "$UDID" "${WINE_PROVISIONING_PROFILE:-}" <<'PY'
-import datetime, glob, os, plistlib, subprocess, sys
+udid, explicit_id, explicit_prof = (a.strip() for a in sys.argv[1:4])
 
-udid = sys.argv[1].strip()
-explicit = sys.argv[2].strip()
+try:
+    id_out = subprocess.check_output(
+        ["security", "find-identity", "-v", "-p", "codesigning"],
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+except Exception:
+    id_out = ""
+
+identities = []
+for line in id_out.splitlines():
+    m = re.match(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"]+)"', line)
+    if not m:
+        continue
+    sha1, name = m.group(1).upper(), m.group(2)
+    if not (name.startswith("Apple Development:") or name.startswith("Developer ID Application:")):
+        continue
+    if explicit_id and explicit_id not in (name, sha1) and explicit_id.upper() != sha1:
+        continue
+    identities.append((sha1, name))
+
+if not identities:
+    print("NO_IDENTITIES")
+    sys.exit(0)
+
 cands = []
-if explicit:
-    cands.append(explicit)
+if explicit_prof:
+    cands.append(explicit_prof)
 else:
     for pat in (
         os.path.expanduser("~/.config/winmac-macos/*.provisionprofile"),
@@ -204,6 +193,7 @@ else:
 
 now = datetime.datetime.now(datetime.timezone.utc)
 wrong_udid = []
+cert_mismatch = []
 for path in cands:
     if not os.path.isfile(path):
         continue
@@ -221,49 +211,75 @@ for path in cands:
             exp = exp.replace(tzinfo=datetime.timezone.utc)
         if exp < now:
             continue
+    app_id = ent.get("com.apple.application-identifier", "")
+    bundle_id = app_id.split(".", 1)[1] if "." in app_id else app_id
+    if not bundle_id or "*" in bundle_id:
+        continue
     devices = pl.get("ProvisionedDevices", [])
     if udid and devices and udid not in devices:
         wrong_udid.append(path)
         continue
-    app_id = ent.get("com.apple.application-identifier", "")
-    bundle_id = app_id.split(".", 1)[1] if "." in app_id else app_id
-    if bundle_id and "*" not in bundle_id:
-        print(f"OK\t{path}\t{bundle_id}")
-        sys.exit(0)
+    profile_sha1s = {hashlib.sha1(c).hexdigest().upper() for c in pl.get("DeveloperCertificates", [])}
+    matched = next((name for sha1, name in identities if sha1 in profile_sha1s), None)
+    if matched is None:
+        cert_mismatch.append(path)
+        continue
+    print(f"OK\t{path}\t{bundle_id}\t{matched}")
+    sys.exit(0)
 
-if wrong_udid:
+if cert_mismatch:
+    print(f"CERT_MISMATCH\t{cert_mismatch[0]}")
+elif wrong_udid:
     print(f"WRONG_UDID\t{wrong_udid[0]}")
 else:
     print("MISSING")
 PY
 )"
 
-    case "$profile_info" in
+    case "$match_info" in
       OK$'\t'*)
-        WINE_PROVISIONING_PROFILE="${${profile_info#OK	}%%	*}"
-        detected_bundle="${profile_info##*	}"
+        rest="${match_info#OK	}"
+        WINE_PROVISIONING_PROFILE="${rest%%	*}"
+        rest="${rest#*	}"
+        detected_bundle="${rest%%	*}"
+        WINE_SIGNING_IDENTITY="${rest#*	}"
         WINE_BUNDLE_ID="${WINE_BUNDLE_ID:-$detected_bundle}"
+        say "using signing identity: $WINE_SIGNING_IDENTITY"
         say "using provisioning profile: ${WINE_PROVISIONING_PROFILE:t} (bundle ID: $WINE_BUNDLE_ID)"
         ;;
       *)
         print
         print -P "%F{yellow}Manual step required:%f Signed ARM64 wine.app loader or macOS Provisioning Profile"
-        if [[ $profile_info == WRONG_UDID$'\t'* ]]; then
-          print "  Found ${profile_info#WRONG_UDID	}, but it does NOT include this Mac's Provisioning UDID."
-          print "  (Make sure you register the Provisioning UDID below, not the Hardware UUID.)"
-        fi
+        case "$match_info" in
+          NO_IDENTITIES)
+            if [[ -n ${WINE_SIGNING_IDENTITY:-} ]]; then
+              print "  Signing identity not found in Keychain: $WINE_SIGNING_IDENTITY"
+            else
+              print "  No Apple Development or Developer ID Application signing certificate found in Keychain."
+            fi
+            ;;
+          CERT_MISMATCH$'\t'*)
+            print "  Found ${match_info#CERT_MISMATCH	}, but its embedded certificate does NOT match your Keychain signing identity."
+            print "  (Make sure the provisioning profile was created with your Apple Development or Developer ID Application cert.)"
+            ;;
+          WRONG_UDID$'\t'*)
+            print "  Found ${match_info#WRONG_UDID	}, but it does NOT include this Mac's Provisioning UDID."
+            print "  (Make sure you register the Provisioning UDID below, not the Hardware UUID.)"
+            ;;
+        esac
         print
         print -P "  %F{cyan}Option 1 (no Apple Developer account needed):%f Drop-in pre-signed/notarized wine.app"
         print "    Place a notarized ARM64 wine.app at ~/.config/winmac-macos/wine.app (or wine-arm64-loader.zip in ~/Downloads),"
         print "    or re-run with:  WINE_SIGNED_LOADER=/path/to/wine.app tools/macos/setup-arm64.sh"
         print
         print -P "  %F{cyan}Option 2 (self-sign with your own Apple Developer account):%f"
-        print "    1. Open https://developer.apple.com/account/resources/devices/list -> '+' -> register this Mac:"
+        print "    1. In Xcode -> Settings -> Accounts -> Manage Certificates, ensure an 'Apple Development' cert is installed"
+        print "    2. Open https://developer.apple.com/account/resources/devices/list -> '+' -> register this Mac:"
         print "         Provisioning UDID: ${UDID:-<run: system_profiler SPHardwareDataType | grep 'Provisioning UDID'>}"
-        print "    2. Open Identifiers -> '+' -> App IDs -> App -> enter an Explicit Bundle ID (e.g. com.yourname.winmac.wine)"
+        print "    3. Open Identifiers -> '+' -> App IDs -> App -> enter an Explicit Bundle ID (e.g. com.yourname.winmac.wine)"
         print "       and tick 'Cross-Architecture Support' under Additional Capabilities -> Continue -> Register"
-        print "    3. Open Profiles -> '+' -> macOS App Development -> pick that App ID, your Apple Development cert, and this Mac"
-        print "    4. Download the .provisionprofile into ~/Downloads (or ~/.config/winmac-macos/) and run tools/macos/setup-arm64.sh again"
+        print "    4. Open Profiles -> '+' -> macOS App Development -> pick that App ID, your Apple Development cert, and this Mac"
+        print "    5. Download the .provisionprofile into ~/Downloads (or ~/.config/winmac-macos/) and run tools/macos/setup-arm64.sh again"
         exit 1
         ;;
     esac
@@ -324,12 +340,22 @@ fi
 # 8. Initialize ARM64 Wine prefix (CrossArch if staged, else FEX) + enable SDL controller input.
 configure_prefix() {
   local pfx="$1" emulator="$2"
+  WINEDEBUG=-all "$WINE_APP/Contents/MacOS/wine" --version > /dev/null 2>&1 \
+    || die "native ARM64 wine.app failed to start (macOS AMFI rejects mismatched signing cert/provisioning profile; re-run with WINMAC_REBUILD_WINE=1)"
   mkdir -p "$pfx"
+  local wine_env=(
+    WINEPREFIX="$pfx"
+    WINEDEBUG=-all
+    WINEMSYNC=1
+    LMISXH_AKMOCL_EFLAGS=0
+    WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d"
+  )
   if [[ -n $emulator ]]; then
-    WINEPREFIX="$pfx" WINEDEBUG=-all WINEMSYNC=1 LMISXH_AKMOCL_EFLAGS=0 \
-      "$WINE_DIR/bin/wine" reg add 'HKLM\Software\Microsoft\Wow64\amd64' /ve /t REG_SZ /d "$emulator" /f > /dev/null 2>&1 || true
+    env "${wine_env[@]}" \
+      "$WINE_DIR/bin/wine" reg add 'HKLM\Software\Microsoft\Wow64\amd64' /ve /t REG_SZ /d "$emulator" /f > /dev/null 2>&1 \
+      || die "failed to configure ARM64EC emulator ($emulator) in $pfx"
   fi
-  WINEPREFIX="$pfx" WINEDEBUG=-all WINEMSYNC=1 LMISXH_AKMOCL_EFLAGS=0 \
+  env "${wine_env[@]}" \
     "$WINE_DIR/bin/wine" reg add 'HKLM\System\CurrentControlSet\Services\winebus' /v DisableHidraw /t REG_DWORD /d 1 /f > /dev/null 2>&1 || true
 }
 
