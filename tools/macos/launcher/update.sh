@@ -80,6 +80,25 @@ if [[ ! -L target && ! -L target/metal-fsr4 &&
         echo "The FSR 4 bridge was not rebuilt. Install FSR 4 again from System." >&2
     fi
 fi
+# The optional Native ARM64 Metal bridge, where it is installed: rebuilt from the new sources if llvm-mingw is present.
+if [[ -s target/metal-arm64/aarch64-windows/winmac_metal.dll && ! -L target/metal-arm64 &&
+      ! -L target/metal-arm64/aarch64-unix && ! -L target/metal-arm64/aarch64-windows ]]; then
+    arm64_cc=""
+    for cand in target/llvm-mingw/bin/arm64ec-w64-mingw32-clang \
+                "$HOME/Library/Caches/winmac-macos-arm64/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang"; do
+        [[ -x $cand ]] && { arm64_cc="$cand"; break; }
+    done
+    if [[ -n $arm64_cc ]]; then
+        mkdir -p "$stage/target"
+        if (cd "$stage" && WINMAC_BRIDGE_ARCH=arm64 sh tools/macos/metal-bridge.sh target/metal-arm64 "$arm64_cc") >/dev/null 2>&1; then
+            mkdir -p "$backup/target/metal-arm64/aarch64-unix" "$backup/target/metal-arm64/aarch64-windows" \
+                     target/metal-arm64/aarch64-unix target/metal-arm64/aarch64-windows
+            paths+=(target/metal-arm64/aarch64-unix/winmac_metal.so target/metal-arm64/aarch64-windows/winmac_metal.dll)
+        else
+            echo "The ARM64 Metal bridge was not rebuilt. Re-run ARM64 setup from System." >&2
+        fi
+    fi
+fi
 for path in "${paths[@]}"; do
     if [[ -e $path || -L $path ]]; then
         mv "$path" "$backup/$path"

@@ -16,7 +16,9 @@ If you are on **macOS 27 or newer** and want WinMac's own runtime, GPU command t
 
 ## Quick start (guided setup)
 
-Run the guided setup script from the top of the repository:
+If you use `WinMac.app`, open **System → Native ARM64 Wine** for the guided checklist and one-click installer, then switch **Performance → Wine runtime** once installed.
+
+From the command line, run the guided setup script from the top of the repository:
 
 ```sh
 tools/macos/setup-arm64.sh

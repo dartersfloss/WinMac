@@ -18,6 +18,9 @@ final class Session: ObservableObject {
     @Published var running = false
     @Published var settingUp = false
     @Published var dmg: URL?
+    @Published var arm64Dmg: URL?
+    @Published var arm64Loader: URL?
+    @Published var arm64Profile: URL?
     @Published var status = "Idle"
     @Published var output = ""
     @Published var error: String?
@@ -50,16 +53,28 @@ final class Session: ObservableObject {
         return list.map { ($0.0, fm.fileExists(atPath: root.appendingPathComponent($0.1).path)) }
     }
 
-    var needsSetup: Bool { checks.contains { !$0.1 } }
+    var arm64Installed: Bool { Settings.arm64Installed(root: root) }
+    var arm64CrossArch: Bool { Settings.arm64CrossArchInstalled(root: root) }
+
+    var needsSetup: Bool { settings.wineArm64 ? !arm64Installed : checks.contains { !$0.1 } }
 
     func choose(_ kind: String) {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = kind == "folder"
         panel.canChooseFiles = !panel.canChooseDirectories
-        if panel.canChooseFiles { panel.allowedContentTypes = [UTType(filenameExtension: kind) ?? .data] }
+        if kind == "loader" {
+            panel.allowedContentTypes = [.applicationBundle, .zip]
+            panel.treatsFilePackagesAsDirectories = false
+        } else if panel.canChooseFiles {
+            let ext = kind == "arm64dmg" ? "dmg" : kind
+            panel.allowedContentTypes = [UTType(filenameExtension: ext) ?? .data]
+        }
         guard panel.runModal() == .OK, let url = panel.url?.resolvingSymlinksInPath() else { return }
         switch kind {
         case "dmg": dmg = url
+        case "arm64dmg": arm64Dmg = url
+        case "loader": arm64Loader = url
+        case "provisionprofile": arm64Profile = url
         case "folder": settings.folder = url.path
         case "toml": settings.profile = url.path
         default:
@@ -85,7 +100,7 @@ final class Session: ObservableObject {
     func start(prepareRecent: Bool = false) {
         guard !running else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
-        if checks.contains(where: { !$0.1 }) { error = "Missing components. See System for setup instructions."; return }
+        if needsSetup { error = "Missing components. See System for setup instructions."; return }
         run(settings.process(root: root, prepareRecent: prepareRecent), setup: false)
     }
 
@@ -100,6 +115,12 @@ final class Session: ObservableObject {
     func installFSR() {
         guard !running else { return }
         run(Settings.fsrProcess(root: root), setup: true)
+    }
+
+    /// The optional Native ARM64 Wine runtime, from the System page. Its log is kept in bench-logs like setup's.
+    func installARM64() {
+        guard !running else { return }
+        run(Settings.arm64SetupProcess(root: root, dmg: arm64Dmg ?? dmg, signedLoader: arm64Loader, profile: arm64Profile), setup: true)
     }
 
     private func run(_ p: Process, setup: Bool) {
