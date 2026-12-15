@@ -153,6 +153,12 @@ pub(crate) struct Lowered {
     /// typed size query with `Options::typed_gap` takes the view's gap off.
     #[cfg(test)]
     pub size_queries: [usize; 2],
+    /// Whether cross-threadgroup device synchronization was detected.
+    #[cfg(test)]
+    pub device_sync: bool,
+    /// Mode arguments of written `dx.op.barrier` calls.
+    #[cfg(test)]
+    pub barrier_modes: Vec<Option<i64>>,
     /// What the written module holds, for structural tests.
     #[cfg(test)]
     pub shape: Shape,
@@ -434,6 +440,7 @@ struct Lower<'a> {
     root_srv_reads: BTreeMap<u8, Option<u32>>,
     samplers: Vec<[u32; 4]>,
     descriptors: Map<(Site, bool), &'a Source>,
+    uav_image_loads: Set<(Site, u8)>,
     scalar: Map<Site, Address>,
     exports: Map<Site, &'a Export>,
     interps: Map<Site, &'a Interp>,
@@ -872,26 +879,7 @@ impl<'a> Lower<'a> {
                 Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. }
             ) && (i.name().contains("store") || i.name().contains("atomic"))
         });
-        let device_sync = {
-            let has_glc_mem = insts().any(|i| {
-                let n = i.name();
-                !n.contains("atomic")
-                    && match &i.fields {
-                        Fields::Buffer { cache, .. }
-                        | Fields::Flat { cache, .. }
-                        | Fields::Smem { cache, .. } => cache.glc,
-                        _ => false,
-                    }
-            });
-            let has_cache_inv =
-                insts().any(|i| matches!(i.name(), "buffer_gl0_inv" | "buffer_gl1_inv"));
-            let has_vscnt = insts().any(|i| i.name() == "s_waitcnt_vscnt");
-            let has_mem_atomic = insts().any(|i| {
-                let n = i.name();
-                n.starts_with("buffer_atomic_") || n.starts_with("global_atomic_")
-            });
-            has_glc_mem || has_cache_inv || (has_vscnt && has_mem_atomic)
-        };
+        let device_sync = barriers::needs_device_sync(p, writes_uavs);
         let root_memory = x.res.scalar.iter().any(|s| matches!(s.1.param, MEMORY | USER_DATA))
             || insts().any(|i| i.name().starts_with("image_bvh"))
             || x.res.scalar.iter().any(|s| x.mac.root_as_memory(&x.native.layout, s.1.param));
@@ -1112,6 +1100,7 @@ impl<'a> Lower<'a> {
                 .iter()
                 .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
                 .collect(),
+            uav_image_loads: barriers::uav_image_loads(p, &x.res.descriptors),
             scalar: x.res.scalar.iter().copied().collect(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: x.io.interps.iter().map(|(s, i)| (*s, i)).collect(),
@@ -2029,6 +2018,10 @@ impl<'a> Lower<'a> {
                 self.s.m.written_calls("dx.op.getDimensions"),
                 self.s.m.written_bins(Bin::Sub),
             ],
+            #[cfg(test)]
+            device_sync: self.device_sync,
+            #[cfg(test)]
+            barrier_modes: self.s.m.int_call_args("dx.op.barrier", 1),
             #[cfg(test)]
             shape: {
                 let (blocks, instructions, branches) = self.s.m.written_shape();
@@ -9834,6 +9827,7 @@ impl<'a> Lower<'a> {
             d16,
             tfe,
             lwe,
+            cache,
             ..
         } = &inst.fields
         else {
@@ -9907,11 +9901,16 @@ impl<'a> Lower<'a> {
             .copied()
             .ok_or("an untracked image")?;
         let store = name.starts_with("image_store");
+        let is_atomic = name.starts_with("image_atomic_");
         let uav = store
+            || is_atomic
+            || (name != "image_load_mip" && barriers::has_source_load_key(src, &self.uav_image_loads))
             || self
                 .used_kind(src)
                 .is_some_and(|u| u.kind == ResourceType::Uav);
-        let props = (kind | if uav { 0x1000 } else { 0 }, 0x409);
+        let coherent = (!is_atomic && uav && cache.glc) || (self.device_sync && uav);
+        let coh_bit = if coherent { 0x4000 } else { 0 };
+        let props = (kind | if uav { 0x1000 } else { 0 } | coh_bit, 0x409);
         if let Some(op) = name.strip_prefix("image_atomic_") {
             // DXIL's atomic operations on a 32-bit integer texture UAV; the
             // old value returns with glc. Sub is the add of the negation.
@@ -9927,9 +9926,6 @@ impl<'a> Lower<'a> {
                 "swap" => 8,
                 "cmpswap" => u32::MAX,
                 _ => return Err(name),
-            };
-            let Fields::Image { cache, .. } = &inst.fields else {
-                unreachable!()
             };
             // 16-bit coordinates (a16) are read as `addr_val` reads them.
             if *d16 {
@@ -10004,8 +10000,14 @@ impl<'a> Lower<'a> {
                     (value, self.s.m.bool(false))
                 };
                 let at = self.begin_guarded(guard);
+                if self.device_sync && cache.glc {
+                    self.barrier_with(self.cur, 2);
+                }
                 let (lo, hi) = self
                     .atomic64_of_writers(h, &cs, coords, op, value, compare, cache.glc, not_rep);
+                if self.device_sync && cache.glc {
+                    self.barrier_with(self.cur, 2);
+                }
                 let r = self.end_guarded(at, &[(lo, old[0]), (hi, old[1])]);
                 if cache.glc {
                     for (k, x) in (0..).zip(r) {
@@ -10019,8 +10021,11 @@ impl<'a> Lower<'a> {
                 // host device must support both (D3D12 options 9 and 11).
                 self.s.flags |= flags::INT64 | flags::ATOMIC64_TYPED | flags::ATOMIC64_HEAP;
             }
-            let h = self.handle(site, src, false, (kind | 0x1000, 0x105))?;
+            let h = self.handle(site, src, false, (kind | 0x1000 | coh_bit, 0x105))?;
             let at = self.begin_guarded(guard);
+            if self.device_sync && cache.glc {
+                self.barrier_with(self.cur, 2);
+            }
             let (ty, suffix) = if wide {
                 (i64t, "i64")
             } else {
@@ -10053,6 +10058,9 @@ impl<'a> Lower<'a> {
                     &args,
                 )
             };
+            if self.device_sync && cache.glc {
+                self.barrier_with(self.cur, 2);
+            }
             let r = if wide {
                 let (lo, hi) = self.split64(r);
                 vec![lo, hi]

@@ -260,3 +260,99 @@ pub(crate) fn once_per_lane(p: &Program) -> Vec<bool> {
         })
         .collect()
 }
+
+pub(crate) fn collect_source_load_keys(src: &Source, out: &mut Set<(Site, u8)>) {
+    match src {
+        Source::Loaded { load, first } | Source::Fetched { load, first } => {
+            out.insert((*load, *first));
+        }
+        Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
+            for a in args {
+                collect_source_load_keys(a, out);
+            }
+        }
+        Source::LanePhi { args, .. } => {
+            for a in args.iter().flatten() {
+                collect_source_load_keys(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn has_source_load_key(src: &Source, set: &Set<(Site, u8)>) -> bool {
+    if set.is_empty() {
+        return false;
+    }
+    match src {
+        Source::Loaded { load, first } | Source::Fetched { load, first } => {
+            set.contains(&(*load, *first))
+        }
+        Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
+            args.iter().any(|a| has_source_load_key(a, set))
+        }
+        Source::LanePhi { args, .. } => {
+            args.iter().flatten().any(|a| has_source_load_key(a, set))
+        }
+        _ => false,
+    }
+}
+
+/// Detects cross-threadgroup device synchronization (globally coherent
+/// buffer/flat/SMEM ops, `image_store` `glc`, cache invalidations,
+/// `s_waitcnt_vscnt` with atomics, or returning atomics with UAV writes +
+/// `s_barrier`).
+pub(crate) fn needs_device_sync(p: &Program, writes_uavs: bool) -> bool {
+    let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+    let has_glc_mem = insts().any(|i| {
+        let n = i.name();
+        !n.contains("atomic")
+            && match &i.fields {
+                Fields::Buffer { cache, .. }
+                | Fields::Flat { cache, .. }
+                | Fields::Smem { cache, .. } => cache.glc,
+                Fields::Image { cache, .. } => cache.glc && n.starts_with("image_store"),
+                _ => false,
+            }
+    });
+    let has_cache_inv = insts().any(|i| matches!(i.name(), "buffer_gl0_inv" | "buffer_gl1_inv"));
+    let has_vscnt = insts().any(|i| i.name() == "s_waitcnt_vscnt");
+    let has_mem_atomic = insts().any(|i| {
+        let n = i.name();
+        n.starts_with("buffer_atomic_")
+            || n.starts_with("global_atomic_")
+            || n.starts_with("image_atomic_")
+    });
+    let has_returning_atomic = insts().any(|i| {
+        let n = i.name();
+        (n.starts_with("buffer_atomic_")
+            || n.starts_with("global_atomic_")
+            || n.starts_with("image_atomic_"))
+            && match &i.fields {
+                Fields::Buffer { cache, .. }
+                | Fields::Flat { cache, .. }
+                | Fields::Image { cache, .. } => cache.glc,
+                _ => false,
+            }
+    });
+    let has_barrier = insts().any(|i| i.name() == "s_barrier");
+    has_glc_mem
+        || has_cache_inv
+        || (has_vscnt && has_mem_atomic)
+        || (has_returning_atomic && writes_uavs && has_barrier)
+}
+
+/// Collects descriptor load keys used by `image_store*` or `image_atomic_*`
+/// so non-mip `image_load`s sharing the same handle inherit UAV classification.
+pub(crate) fn uav_image_loads(p: &Program, descriptors: &[crate::resource::Descriptor]) -> Set<(Site, u8)> {
+    let mut set = Set::default();
+    for d in descriptors {
+        if d.role != Role::Sampler
+            && let Some(inst) = p.blocks.get(d.site.0).and_then(|b| b.insts.get(d.site.1))
+            && (inst.name().starts_with("image_store") || inst.name().starts_with("image_atomic_"))
+        {
+            collect_source_load_keys(&d.source, &mut set);
+        }
+    }
+    set
+}
