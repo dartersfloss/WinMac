@@ -1960,15 +1960,36 @@ fn of_old_pool(t: &MetalTexture) -> bool {
 /// Textures replaced by one with more usage (heap slots may still name them).
 static REMADE: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
 
+/// Returns `MTLTextureUsageShaderAtomic` (`0x20`) when `usage` includes shader
+/// writes (`0x2`), `samples == 1`, and the texture's native (pre-aliasing)
+/// Metal pixel format supports texture atomics (`R32Uint`/`R32Sint`, plus
+/// `RG32Uint`/`RG32Sint` which the bridge guards by Apple 9+).
+///
+/// Inspects `raw_format` rather than the `RGB9E5_FLOAT -> R32_UINT` backing
+/// format so `RGB9E5_FLOAT` textures (which require `RGB9E5Float` pixel-format
+/// views) and `R32_TYPELESS` (`R32_FLOAT`) textures do not inherit
+/// incompatible `ShaderAtomic` usage.
+fn atomic_usage(raw_format: u64, samples: u32, usage: u64) -> u64 {
+    if (usage & 2) != 0
+        && samples == 1
+        && matches!(raw_format, mtl::R32_UINT | mtl::R32_SINT | mtl::RG32_UINT | mtl::RG32_SINT)
+    {
+        0x20
+    } else {
+        0
+    }
+}
+
 /// `MTLTextureUsage` for a resource: shader read and pixel-format views,
-/// render target for render targets and depth, shader write for unordered
-/// access.
+/// render target for render targets and depth, shader write (and shader atomic
+/// for 32/64-bit integer formats) for unordered access.
 fn usage_for(desc: &ResourceDesc) -> u64 {
     let raw = pixel(desc);
     let writable = format::shader_writable(raw) || (raw == mtl::RGB9E5_FLOAT && desc.sample_count.max(1) == 1);
-    1 | 0x10
+    let base = 1 | 0x10
         | if desc.flags & (RENDER_TARGET | DEPTH_FLAG) != 0 { 4 } else { 0 }
-        | if desc.flags & UNORDERED != 0 && writable { 2 } else { 0 }
+        | if desc.flags & UNORDERED != 0 && writable { 2 } else { 0 };
+    base | atomic_usage(raw, desc.sample_count.max(1), base)
 }
 
 /// What [`make`] asks Metal for, for a title texture of `desc` with `more`
@@ -2036,7 +2057,9 @@ pub(super) fn described(desc: &ResourceDesc, more: u64) -> Option<Described> {
     };
     let mut usage = usage_for(desc) | more | upfront_write;
     if !format::shader_writable(format) {
-        usage &= !2;
+        usage &= !(2 | 0x20);
+    } else {
+        usage |= atomic_usage(raw_format, samples, usage);
     }
     Some(Described { format, samples, layers, kind, target, usage })
 }
@@ -4407,5 +4430,28 @@ mod tests {
         assert_eq!(inner.by_memory[&0x2000_0000].len(), 1);
         inner.remove_by_memory(0x2000_0000, &key);
         assert!(!inner.by_memory.contains_key(&0x2000_0000));
+    }
+    #[test]
+    fn usage_for_sets_shader_atomic_only_on_single_sample_integer_uavs() {
+        let mk = |dxgi: u32, flags: u32, samples: u32| {
+            // SAFETY: `ResourceDesc` is a `#[repr(C)]` struct of plain integer fields.
+            let mut desc: ResourceDesc = unsafe { std::mem::zeroed() };
+            desc.dimension = TEXTURE_2D;
+            desc.width = 64;
+            desc.height = 64;
+            desc.depth_or_array_size = 1;
+            desc.mip_levels = 1;
+            desc.format = dxgi;
+            desc.sample_count = samples;
+            desc.flags = flags;
+            desc
+        };
+        assert_ne!(usage_for(&mk(42, UNORDERED, 1)) & 0x20, 0, "R32_UINT UAV");
+        assert_ne!(usage_for(&mk(43, UNORDERED, 1)) & 0x20, 0, "R32_SINT UAV");
+        assert_ne!(usage_for(&mk(17, UNORDERED, 1)) & 0x20, 0, "R32G32_UINT UAV");
+        assert_eq!(usage_for(&mk(42, UNORDERED, 4)) & 0x20, 0, "MSAA R32_UINT");
+        assert_eq!(usage_for(&mk(42, 0, 1)) & 0x20, 0, "non-UAV R32_UINT");
+        assert_eq!(usage_for(&mk(67, UNORDERED, 1)) & 0x20, 0, "RGB9E5 UAV");
+        assert_eq!(usage_for(&mk(41, UNORDERED, 1)) & 0x20, 0, "R32_FLOAT UAV");
     }
 }

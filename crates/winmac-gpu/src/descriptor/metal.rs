@@ -2628,6 +2628,10 @@ fn texture_entry_of(
             let kind = match dimension {
                 2 => 2,
                 3 => 3,
+                // 16-bit depth-map compute copies write via RWTexture2DArray (`write_texture_2d_array`),
+                // which silently drops writes on Apple GPUs when bound to `MTLTextureType2D`
+                // even when the title passes `D3D12_UAV_DIMENSION_TEXTURE2D` for 1-slice targets.
+                4 if plane == 0 && matches!(t.console_format, 53 | 55) => 3,
                 4 => 2,
                 5 => 3,
                 _ => pt.kind,
