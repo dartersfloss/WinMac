@@ -17,9 +17,33 @@ set -e
 out="$1"
 cc="$2"
 [ -n "$out" ] && [ -n "$cc" ] || { echo "usage: $0 OUTPUT_DIR WINDOWS_CC" >&2; exit 2; }
-mkdir -p "$out/x86_64-unix" "$out/x86_64-windows"
-so="$out/x86_64-unix/winmac_metal.so"
-dll="$out/x86_64-windows/winmac_metal.dll"
+bridge_arch="${WINMAC_BRIDGE_ARCH:-x86_64}"
+case "$bridge_arch" in
+    arm64|aarch64)
+        clang_arch="arm64"
+        unix_dir="aarch64-unix"
+        win_dir="aarch64-windows"
+        ;;
+    x86_64)
+        clang_arch="x86_64"
+        unix_dir="x86_64-unix"
+        win_dir="x86_64-windows"
+        ;;
+    *)
+        echo "unsupported WINMAC_BRIDGE_ARCH: $bridge_arch (expected x86_64 or arm64)" >&2
+        exit 2
+        ;;
+esac
+mkdir -p "$out/$unix_dir" "$out/$win_dir"
+so="$out/$unix_dir/winmac_metal.so"
+dll="$out/$win_dir/winmac_metal.dll"
+# Keep final basenames inside a temp directory so PE export tables (emitted
+# on ARM64EC) record `winmac_metal.dll` rather than a temp suffix, which
+# Wine 12's find_builtin_dll matches when binding the Unix library.
+tmp_dir=$(mktemp -d "$out/bridge.tmp.XXXXXX")
+so_tmp="$tmp_dir/winmac_metal.so"
+dll_tmp="$tmp_dir/winmac_metal.dll"
+trap 'rm -rf "$tmp_dir"' EXIT
 
 # The optional native FSR 4 adapter (WINMAC_BUILD_FSR4=1, tools/macos/fsr4) targets macOS 26. The standard build
 # does not require that SDK, a model or the C++ runtime.
@@ -52,10 +76,10 @@ int main(void) {
 }
 PROBE
 
-/usr/bin/clang -include "$out/winmac-family.h" -arch x86_64 "$@" -O2 -g -fobjc-arc -fvisibility=hidden \
+/usr/bin/clang -include "$out/winmac-family.h" -arch "$clang_arch" "$@" -O2 -g -fobjc-arc -fvisibility=hidden \
     -iquote "$(dirname "$0")/../metal/frame-replay" \
     -iquote "$(dirname "$0")/../metal/bridge" \
-    -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.so -o "$so" \
+    -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.so -o "$so_tmp" \
     -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit <<'OBJC'
 // The unix side of WinMac's Metal backend. Wine calls these entries from
 // winmac.exe through ntdll's __wine_unix_call with one argument pointer, on
@@ -93,7 +117,9 @@ PROBE
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 #include <dirent.h>
 
@@ -101,7 +127,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 32
+#define ABI 33
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -694,7 +720,7 @@ static void make_resident(id<MTLAllocation> allocation)
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
 // `cache`: the folder for the shader cache (a POSIX path; empty: none unless the environment names one).
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char name[64]; char err[128]; char cache[512]; };
+struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers, host_flags; char name[64]; char err[128]; char cache[512]; };
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -741,6 +767,15 @@ static NTSTATUS init(void *p)
         a->working_set = device.recommendedMaxWorkingSetSize;
         a->unified = device.hasUnifiedMemory;
         a->max_samplers = device.maxArgumentBufferSamplerCount;
+        u64 hflags = 0;
+#if defined(__aarch64__)
+        hflags |= 1ull;
+#endif
+        int translated = 0;
+        size_t tlen = sizeof(translated);
+        if (sysctlbyname("sysctl.proc_translated", &translated, &tlen, NULL, 0) == 0 && translated == 1)
+            hflags |= 2ull;
+        a->host_flags = hflags;
         strncpy(a->name, device.name.UTF8String, sizeof(a->name) - 1);
         a->ok = 1;
     }
@@ -8546,6 +8581,74 @@ static NTSTATUS flush_archive(void *p)
     return 0;
 }
 
+// 25: alias `[src, src + size)` onto `[target, target + size)` in this task via mach_vm_remap.
+struct vm_remap_args { u64 target, src, size, flags, ok, kr, out_addr; };
+static NTSTATUS bridge_vm_remap(void *p)
+{
+    struct vm_remap_args *a = p;
+    mach_vm_address_t dst = (mach_vm_address_t)a->target;
+    vm_prot_t cur_prot = 0, max_prot = 0;
+    kern_return_t kr = mach_vm_remap(
+        mach_task_self(), &dst, (mach_vm_size_t)a->size, 0, (int)a->flags,
+        mach_task_self(), (mach_vm_address_t)a->src, FALSE,
+        &cur_prot, &max_prot, VM_INHERIT_COPY);
+    a->kr = (u64)(uint32_t)kr;
+    a->out_addr = (u64)dst;
+    a->ok = (kr == KERN_SUCCESS && dst == (mach_vm_address_t)a->target) ? 1 : 0;
+    return 0;
+}
+
+// 26: replace `[target, target + size)` with fresh private zeroed anonymous pages.
+struct vm_detach_args { u64 target, size, ok; };
+static NTSTATUS vm_detach(void *p)
+{
+    struct vm_detach_args *a = p;
+    void *res = mmap((void *)(uintptr_t)a->target, (size_t)a->size,
+                     PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_ANON, -1, 0);
+    a->ok = (res != MAP_FAILED && (uintptr_t)res == (uintptr_t)a->target) ? 1 : 0;
+    return 0;
+}
+
+// 27: macOS host memory counters via sysctlbyname (hw.memsize, kern.memorystatus_level,
+// vm.compressor_bytes_used, vm.swapusage).
+struct host_memory_args { u64 ok, total, level, has_compressor, compressor, has_swap, swap; };
+static NTSTATUS host_memory(void *p)
+{
+    struct host_memory_args *a = p;
+    u64 total = 0, comp = 0;
+    uint32_t level = 0;
+    struct xsw_usage xsu;
+    memset(&xsu, 0, sizeof(xsu));
+    size_t sz = sizeof(total);
+    int got_total = sysctlbyname("hw.memsize", &total, &sz, NULL, 0) == 0 && sz == sizeof(total) && total > 0;
+    sz = sizeof(level);
+    int got_level = sysctlbyname("kern.memorystatus_level", &level, &sz, NULL, 0) == 0 && sz == sizeof(level);
+    if (!got_total || !got_level) {
+        a->ok = 0;
+        return 0;
+    }
+    a->total = total;
+    a->level = level > 100 ? 100 : (u64)level;
+    sz = sizeof(comp);
+    if (sysctlbyname("vm.compressor_bytes_used", &comp, &sz, NULL, 0) == 0 && sz == sizeof(comp)) {
+        a->has_compressor = 1;
+        a->compressor = comp;
+    } else {
+        a->has_compressor = 0;
+        a->compressor = 0;
+    }
+    sz = sizeof(xsu);
+    if (sysctlbyname("vm.swapusage", &xsu, &sz, NULL, 0) == 0 && sz == sizeof(xsu)) {
+        a->has_swap = 1;
+        a->swap = (u64)xsu.xsu_used;
+    } else {
+        a->has_swap = 0;
+        a->swap = 0;
+    }
+    a->ok = 1;
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init_ct,
     nop_ct,
@@ -8572,11 +8675,17 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     structure,
     poll_mouse,
     flush_archive,
+    bridge_vm_remap,
+    vm_detach,
+    host_memory,
 };
 OBJC
-codesign -s - -f "$so" 2>/dev/null
+codesign -s "${WINE_SIGNING_IDENTITY:--}" -f "$so_tmp" 2>/dev/null || codesign -s - -f "$so_tmp" 2>/dev/null
+nm -gU "$so_tmp" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_unix_call_funcs" >&2; exit 1; }
+mv -f "$so_tmp" "$so"
+[ "$cc" = none ] && exit 0
 
-"$cc" -O2 -shared -o "$dll" -x c - <<'C'
+"$cc" -O2 -shared -o "$dll_tmp" -x c - <<'C'
 /* The PE side of the Metal bridge: nothing but a module for Wine to bind
    winmac_metal.so to. WinMac finds the library's calls through ntdll. */
 #include <windows.h>
@@ -8590,7 +8699,7 @@ C
 # offset 0x40 (server/mapping.c). That is in the DOS stub, before the PE
 # header (its offset is the 32-bit word at 0x3c), which must start at 0x60
 # or later for the 32 bytes to fit.
-pe=$(od -An -t u4 -j 60 -N 4 "$dll" | tr -d ' ')
+pe=$(od -An -t u4 -j 60 -N 4 "$dll_tmp" | tr -d ' ')
 [ "$pe" -ge 96 ] || { echo "$dll: PE header at $pe, inside the builtin mark" >&2; exit 1; }
-{ printf 'Wine builtin DLL'; head -c 16 /dev/zero; } | dd of="$dll" bs=1 seek=64 conv=notrunc 2>/dev/null
-nm -gU "$so" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_unix_call_funcs" >&2; exit 1; }
+{ printf 'Wine builtin DLL'; head -c 16 /dev/zero; } | dd of="$dll_tmp" bs=1 seek=64 conv=notrunc 2>/dev/null
+mv -f "$dll_tmp" "$dll"
