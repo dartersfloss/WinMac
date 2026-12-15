@@ -6,8 +6,15 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export WINMAC_FSR4_ROOT="${WINMAC_FSR4_ROOT:-$HOME/Library/Application Support/fsr4-native-macos}"
 export WINMAC_FSR4="${WINMAC_FSR4:-1}"
+arch="${WINMAC_BRIDGE_ARCH:-x86_64}"
+case "$arch" in
+    arm64|aarch64) arch=arm64 ;;
+    x86_64) ;;
+    *) echo "unsupported WINMAC_BRIDGE_ARCH: $arch" >&2; exit 2 ;;
+esac
+export WINMAC_BRIDGE_ARCH="$arch"
 sh "$here/build.sh" "$WINMAC_FSR4_ROOT" "$tmp/adapter.o"
-/usr/bin/clang++ -arch x86_64 -std=c++17 -fobjc-arc -mmacosx-version-min=26.0 -O2 \
+/usr/bin/clang++ -arch "$arch" -std=c++17 -fobjc-arc -mmacosx-version-min=26.0 -O2 \
     -I"$tmp" -framework Foundation -framework Metal -framework MetalFX \
     "$tmp/adapter.o" -x objective-c++ - -o "$tmp/probe" <<'PROBE'
 #include "winmac_fsr4.h"

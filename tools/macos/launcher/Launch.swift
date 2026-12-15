@@ -129,8 +129,7 @@ struct Settings: Codable {
     /// The Upscaler menu says what will run: without the optional FSR 4 component, MetalFX temporal upscales
     /// whatever FSR 4 choice is saved, so the default is named for it and the FSR 4 choices cannot be picked.
     func upscalerDefault(fsrInstalled: Bool) -> String {
-        if wineArm64 { return "MetalFX temporal (default)" }
-        return fsrInstalled && Self.fsrNative ? upscaler.defaultLabel : "MetalFX temporal (default)"
+        fsrInstalled && Self.fsrNative ? upscaler.defaultLabel : "MetalFX temporal (default)"
     }
 
     func upscalerLabel(_ value: String, _ label: String, fsrInstalled: Bool) -> String {
@@ -139,9 +138,6 @@ struct Settings: Codable {
     }
 
     func upscalerHint(fsrInstalled: Bool) -> String {
-        if wineArm64 {
-            return "MetalFX temporal upscales under Native ARM64 Wine (the optional FSR 4 bridge is x86_64-only)."
-        }
         let saved = values[upscaler.id]?.hasPrefix("fsr4-") == true
         if fsrInstalled {
             if Self.fsrNative { return upscaler.hint }
@@ -181,7 +177,7 @@ struct Settings: Codable {
 
     func runtimeHint(arm64Installed: Bool, crossArch: Bool) -> String {
         if arm64Installed && crossArch {
-            return "Rosetta 2 is the default. Native ARM64 is installed with Apple CrossArchitecture.framework and FEX-darwin (MetalFX temporal upscales under Native ARM64)."
+            return "Rosetta 2 is the default. Native ARM64 is installed with Apple CrossArchitecture.framework and FEX-darwin."
         }
         if arm64Installed {
             return "Rosetta 2 is the default. Native ARM64 is installed with FEX-darwin. To enable CrossArchitecture, add GPTK 4.0 beta 4+ on System → Native ARM64 Wine."
@@ -262,9 +258,7 @@ struct Settings: Codable {
             result["WINMAC_ARM64_TRANSLATOR"] = translator
         }
         // FSR 4 takes MetalFX temporal's place on the same inputs, and frame generation works from them as before.
-        if wineArm64 {
-            if result[upscaler.id]?.hasPrefix("fsr4-") == true { result[upscaler.id] = "temporal" }
-        } else if let mode = fsrMode {
+        if let mode = fsrMode {
             result[upscaler.id] = "temporal"
             result["WINMAC_FSR4"] = "412"
             result["WINMAC_FSR4_MODE"] = mode
@@ -388,10 +382,13 @@ struct Settings: Codable {
         .appendingPathComponent("Library/Application Support/fsr4-native-macos")
 
     /// Whether the optional FSR 4 upscaler is ready: its bridge in the checkout and its runtime folder.
-    static func fsrInstalled(root: URL, runtime: URL = fsrRuntime) -> Bool {
+    static func fsrInstalled(root: URL, runtime: URL = fsrRuntime, arm64: Bool = false) -> Bool {
         let fm = FileManager.default
+        let dir = arm64 ? "target/metal-arm64-fsr4" : "target/metal-fsr4"
+        let win = arm64 ? "aarch64-windows" : "x86_64-windows"
+        let unix = arm64 ? "aarch64-unix" : "x86_64-unix"
         // A bridge older than its sources is refused by repro-native.sh, so it does not count as installed.
-        let dll = root.appendingPathComponent("target/metal-fsr4/x86_64-windows/winmac_metal.dll")
+        let dll = root.appendingPathComponent("\(dir)/\(win)/winmac_metal.dll")
         func modified(_ url: URL) -> Date? { (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date }
         if let built = modified(dll) {
             for source in ["tools/macos/metal-bridge.sh", "tools/macos/fsr4/build.sh"] {
@@ -399,7 +396,7 @@ struct Settings: Codable {
             }
         }
         return fm.fileExists(atPath: dll.path)
-            && fm.fileExists(atPath: root.appendingPathComponent("target/metal-fsr4/x86_64-unix/winmac_metal.so").path)
+            && fm.fileExists(atPath: root.appendingPathComponent("\(dir)/\(unix)/winmac_metal.so").path)
             && fm.fileExists(atPath: runtime.appendingPathComponent("build/fsr412_native_1080").path)
     }
 

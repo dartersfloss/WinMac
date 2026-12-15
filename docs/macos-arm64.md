@@ -57,7 +57,7 @@ Whenever an Apple sign-in step is missing, the script stops with exact numbered 
 
 ## Playing and testing
 
-Launch with Native ARM64 Wine + ARM64EC + native MetalFX temporal upscaling:
+Launch with Native ARM64 Wine + ARM64EC + native Metal (MetalFX temporal or optional FSR 4 — `sh tools/macos/fsr4/install.sh` and `WinMac.app` **System → FSR 4 upscaler** automatically build `target/metal-arm64-fsr4` alongside the `x86_64` bridge):
 
 ```sh
 WINMAC_WINE_ARM64=1 tools/macos/repro-native.sh "/path/to/<title executable>.exe"

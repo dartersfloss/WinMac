@@ -378,6 +378,15 @@ if [[ ! -f $bridge_dll || ! -f $bridge_so || tools/macos/metal-bridge.sh -nt $br
 else
   say "native ARM64 Metal bridge already up to date"
 fi
+fsr_root="${WINMAC_FSR4_ROOT:-$HOME/Library/Application Support/fsr4-native-macos}"
+fsr_arm64_dll="$ROOT/target/metal-arm64-fsr4/aarch64-windows/winmac_metal.dll"
+if [[ -d $fsr_root/src && -d $fsr_root/build/fsr412_native_1080 ]] &&
+   [[ ! -f $fsr_arm64_dll || tools/macos/metal-bridge.sh -nt $fsr_arm64_dll || tools/macos/fsr4/build.sh -nt $fsr_arm64_dll ]]; then
+  say "building the native ARM64 FSR 4 Metal bridge"
+  WINMAC_BRIDGE_ARCH=arm64 WINMAC_FSR4_ROOT="$fsr_root" WINMAC_BUILD_FSR4=1 \
+    sh tools/macos/metal-bridge.sh "$ROOT/target/metal-arm64-fsr4" "$LLVM_MINGW/bin/arm64ec-w64-mingw32-clang" \
+    || warn "the ARM64 FSR 4 bridge failed to build; MetalFX temporal upscales until sh tools/macos/fsr4/install.sh succeeds"
+fi
 
 say "building and smoke-testing WinMac (arm64ec-pc-windows-msvc)"
 [[ -f winmac.toml ]] || cp winmac.example.toml winmac.toml

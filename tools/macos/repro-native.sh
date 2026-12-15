@@ -19,16 +19,23 @@ fi
 # WINMAC_METAL_DLL still wins.
 case "${WINMAC_FSR4:-0}" in
     1|412)
-        if [ "$WINE_IS_ARM64" = 1 ]; then
-            echo "repro-native: FSR 4 bridge is x86_64-only; MetalFX temporal upscales under native ARM64 Wine" >&2
-        elif [ -z "${BRIDGE_DIR:-}" ] && [ -z "${WINMAC_METAL_DLL:-}" ]; then
-            fsr_dll="$REPO/target/metal-fsr4/x86_64-windows/winmac_metal.dll"
+        if [ -z "${BRIDGE_DIR:-}" ] && [ -z "${WINMAC_METAL_DLL:-}" ]; then
+            if [ "$WINE_IS_ARM64" = 1 ]; then
+                fsr_dir=metal-arm64-fsr4
+                fsr_win=aarch64-windows
+                fsr_unix=aarch64-unix
+            else
+                fsr_dir=metal-fsr4
+                fsr_win=x86_64-windows
+                fsr_unix=x86_64-unix
+            fi
+            fsr_dll="$REPO/target/$fsr_dir/$fsr_win/winmac_metal.dll"
             if [ -s "$fsr_dll" ] && { [ "$REPO/tools/macos/metal-bridge.sh" -nt "$fsr_dll" ] ||
                                       [ "$REPO/tools/macos/fsr4/build.sh" -nt "$fsr_dll" ]; }; then
                 # A bridge older than the program reads the wrong fields (docs/tuning.md, "When something is wrong").
                 echo "repro-native: the FSR 4 bridge is older than its source (sh tools/macos/fsr4/install.sh builds it again); MetalFX temporal upscales" >&2
-            elif [ -s "$REPO/target/metal-fsr4/x86_64-unix/winmac_metal.so" ] && [ -s "$fsr_dll" ]; then
-                BRIDGE_DIR=metal-fsr4
+            elif [ -s "$REPO/target/$fsr_dir/$fsr_unix/winmac_metal.so" ] && [ -s "$fsr_dll" ]; then
+                BRIDGE_DIR="$fsr_dir"
             else
                 echo "repro-native: FSR 4 is not installed (WinMac.app: System, FSR 4 upscaler; or sh tools/macos/fsr4/install.sh); MetalFX temporal upscales" >&2
             fi
@@ -43,9 +50,9 @@ if [ "$WINE_IS_ARM64" = 1 ]; then
     WIN_SUB=aarch64-windows
     UNIX_SUB=aarch64-unix
     bridge_root="$REPO/target/$BRIDGE_DIR"
-    if [ ! -f "$bridge_root/$WIN_SUB/winmac_metal.dll" ] ||
+    if [ "$BRIDGE_DIR" = metal-arm64 ] && { [ ! -f "$bridge_root/$WIN_SUB/winmac_metal.dll" ] ||
        [ ! -f "$bridge_root/$UNIX_SUB/winmac_metal.so" ] ||
-       [ "$REPO/tools/macos/metal-bridge.sh" -nt "$bridge_root/$UNIX_SUB/winmac_metal.so" ]; then
+       [ "$REPO/tools/macos/metal-bridge.sh" -nt "$bridge_root/$UNIX_SUB/winmac_metal.so" ]; }; then
         if [ -n "${WINMAC_METAL_CC:-}" ]; then
             CC_WIN="$WINMAC_METAL_CC"
         elif [ -n "${WINMAC_LLVM_MINGW:-}" ] && [ -x "$WINMAC_LLVM_MINGW/bin/arm64ec-w64-mingw32-clang" ]; then

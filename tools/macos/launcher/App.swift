@@ -217,7 +217,7 @@ struct Launcher: View {
                             }
                         }
                     )) {
-                        let fsr = opt.id != upscaler.id || (s.fsrInstalled && !s.settings.wineArm64)
+                        let fsr = opt.id != upscaler.id || s.fsrInstalled
                         Text(opt.id == upscaler.id ? s.settings.upscalerDefault(fsrInstalled: fsr) : opt.defaultLabel).tag(nil as String?)
                         ForEach(opt.id == upscaler.id ? s.settings.upscalerChoices : opt.choices, id: \.0) { value, label in
                             let itemLabel = opt.id == wineRuntime.id

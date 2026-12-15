@@ -304,7 +304,7 @@ struct LauncherTests {
 
         // Optional Native ARM64 Wine runtime (macOS 27+): hidden and ignored on older macOS,
         // Rosetta 2 stays the default on macOS 27+, and selecting CrossArch or FEX translates
-        // into WINMAC_WINE_ARM64 + WINMAC_ARM64_TRANSLATOR without emitting WINMAC_FSR4.
+        // into WINMAC_WINE_ARM64 + WINMAC_ARM64_TRANSLATOR while preserving FSR 4 support.
         settings = Settings(exe: exe.path, folder: temp.path)
         Settings.arm64Supported = false
         settings.values[wineRuntime.id] = "arm64-crossarch"
@@ -314,16 +314,15 @@ struct LauncherTests {
         precondition(settings.environment[wineRuntime.id] == nil)
 
         Settings.arm64Supported = true
+        Settings.fsrNative = true
         precondition(settings.active.contains { $0.id == wineRuntime.id })
         precondition(settings.wineArm64 && settings.arm64Translator == "crossarch")
         precondition(settings.environment["WINMAC_WINE_ARM64"] == "1")
         precondition(settings.environment["WINMAC_ARM64_TRANSLATOR"] == "crossarch")
         precondition(settings.environment[wineRuntime.id] == nil)
-        precondition(settings.environment["WINMAC_FSR4"] == nil)
-        precondition(settings.upscalerDefault(fsrInstalled: true) == "MetalFX temporal (default)")
-        precondition(settings.upscalerHint(fsrInstalled: true).contains("x86_64-only"))
-        settings.values[upscaler.id] = "fsr4-lite"
-        precondition(settings.environment["WINMAC_FSR4"] == nil && settings.environment[upscaler.id] == "temporal")
+        precondition(settings.environment["WINMAC_FSR4"] == "412" && settings.environment["WINMAC_FSR4_MODE"] == "lite")
+        precondition(settings.environment[upscaler.id] == "temporal")
+        precondition(settings.upscalerDefault(fsrInstalled: true) == "FSR 4 Lite (default)")
 
         settings.values[wineRuntime.id] = "arm64-fex"
         precondition(settings.arm64Translator == "fex")
@@ -370,6 +369,19 @@ struct LauncherTests {
         try Data().write(to: bridgeSource)
         try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: bridgeSource.path)
         precondition(!Settings.arm64Installed(root: repo, cache: arm64Cache, msc: fakeMsc))
+        try fm.removeItem(at: bridgeSource)
+
+        // Native ARM64 FSR 4 bridge detection (target/metal-arm64-fsr4).
+        precondition(!Settings.fsrInstalled(root: repo, runtime: runtime, arm64: true))
+        for part in ["aarch64-windows/winmac_metal.dll", "aarch64-unix/winmac_metal.so"] {
+            let f = repo.appendingPathComponent("target/metal-arm64-fsr4/" + part)
+            try fm.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: f)
+        }
+        precondition(Settings.fsrInstalled(root: repo, runtime: runtime, arm64: true))
+        try Data().write(to: bridgeSource)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: bridgeSource.path)
+        precondition(!Settings.fsrInstalled(root: repo, runtime: runtime, arm64: true))
         try fm.removeItem(at: bridgeSource)
 
         let arm64Setup = scripts.appendingPathComponent("setup-arm64.sh")

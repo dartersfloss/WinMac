@@ -98,6 +98,19 @@ if [[ -s target/metal-arm64/aarch64-windows/winmac_metal.dll && ! -L target/meta
             echo "The ARM64 Metal bridge was not rebuilt. Re-run ARM64 setup from System." >&2
         fi
     fi
+    if [[ -s target/metal-arm64-fsr4/aarch64-windows/winmac_metal.dll && -d $fsr/src && -n $arm64_cc &&
+          ! -L target/metal-arm64-fsr4 && ! -L target/metal-arm64-fsr4/aarch64-unix &&
+          ! -L target/metal-arm64-fsr4/aarch64-windows ]]; then
+        mkdir -p "$stage/target"
+        if (cd "$stage" && WINMAC_BRIDGE_ARCH=arm64 WINMAC_FSR4_ROOT="$fsr" WINMAC_BUILD_FSR4=1 \
+                sh tools/macos/metal-bridge.sh target/metal-arm64-fsr4 "$arm64_cc") >/dev/null 2>&1; then
+            mkdir -p "$backup/target/metal-arm64-fsr4/aarch64-unix" "$backup/target/metal-arm64-fsr4/aarch64-windows" \
+                     target/metal-arm64-fsr4/aarch64-unix target/metal-arm64-fsr4/aarch64-windows
+            paths+=(target/metal-arm64-fsr4/aarch64-unix/winmac_metal.so target/metal-arm64-fsr4/aarch64-windows/winmac_metal.dll)
+        else
+            echo "The ARM64 FSR 4 bridge was not rebuilt. Install FSR 4 again from System." >&2
+        fi
+    fi
 fi
 for path in "${paths[@]}"; do
     if [[ -e $path || -L $path ]]; then
