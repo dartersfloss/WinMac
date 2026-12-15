@@ -31,14 +31,21 @@ Whenever an Apple sign-in step is missing, the script stops with exact numbered 
 1. **Standalone Apple Metal Shader Converter (universal `arm64`)**
    - Open [developer.apple.com/metal/shader-converter/](https://developer.apple.com/metal/shader-converter/), sign in with any Apple account, download the macOS installer, and double-click it so `/usr/local/lib/libmetalirconverter.dylib` is installed.
    - *(D3DMetal's bundled `libmetalirconverter.dylib` is `x86_64`-only and cannot load inside a native `arm64` process.)*
-2. **Apple Development signing certificate + macOS Provisioning Profile** *(requires an Apple Developer account — macOS 27 AMFI rejects ad-hoc signing for the `cross-architecture-support` entitlement)*:
-   - **Certificate (once):** Open **Xcode → Settings → Accounts**, sign in with your Apple Developer account, click **Manage Certificates… → `+` → Apple Development**.
-   - **Provisioning Profile (once):**
-     1. Run `tools/macos/setup-arm64.sh` once — it prints **your Mac's exact Provisioning UDID** (use this value, *not* the Hardware UUID).
-     2. Open [Apple Developer → Devices](https://developer.apple.com/account/resources/devices/list), click **`+`**, and register your Mac using that Provisioning UDID.
-     3. Open **Identifiers → `+` → App IDs → App**, enter any Explicit Bundle ID (for example `com.yourname.winmac.wine`), tick **Cross-Architecture Support** under Additional Capabilities, and register it.
-     4. Open **Profiles → `+` → macOS App Development**, choose that App ID, your Apple Development certificate, and your Mac, then download the `.provisionprofile` file into `~/Downloads` (or `~/.config/winmac-macos/`).
-     5. Run `tools/macos/setup-arm64.sh` again — it automatically detects the profile, verifies that your Mac's Provisioning UDID is included, and reads the Bundle ID from the profile.
+2. **Signed ~70 KB `wine.app` loader** *(macOS 27 AMFI requires `com.apple.developer.cross-architecture-support` on the `wine.app` process stub — none of WinMac's Wine 12 patches touch `loader/main.c`, so only this tiny stub needs an Apple signature)*:
+   - **Option A — Drop-in pre-signed / notarized `wine.app` (no \$99/yr Apple Developer account needed):**
+     If you have a notarized ARM64 `wine.app` loader (e.g. from a companion release `wine-arm64-loader.zip` or an existing signed Wine 12 / Hadron install), either place it at `~/.config/winmac-macos/wine.app`, drop `wine-arm64-loader.zip` in `~/Downloads`, or pass it directly:
+     ```sh
+     WINE_SIGNED_LOADER="/path/to/wine.app" tools/macos/setup-arm64.sh
+     ```
+     `build-wine-arm64.sh` still compiles all of Wine 12 + WinMac's 8 patches + FEX from source, validates the loader's signature and entitlements, and swaps it into `target/wine-arm64/lib/wine/aarch64-unix/wine.app` with `ditto` (preserving its signature). Because a notarized loader with `disable-library-validation` loads locally built `ntdll.so`, `winmac_metal.so`, `libarm64ecfex.so`, `/usr/local/lib/libmetalirconverter.dylib`, and `libcrossarchitecture.so`, it never needs re-notarization when WinMac updates its patches.
+   - **Option B — Self-sign with your own Apple Developer account:**
+     - **Certificate (once):** Open **Xcode → Settings → Accounts**, sign in with your Apple Developer account, click **Manage Certificates… → `+` → Apple Development**.
+     - **Provisioning Profile (once):**
+       1. Run `tools/macos/setup-arm64.sh` once — it prints **your Mac's exact Provisioning UDID** (use this value, *not* the Hardware UUID).
+       2. Open [Apple Developer → Devices](https://developer.apple.com/account/resources/devices/list), click **`+`**, and register your Mac using that Provisioning UDID.
+       3. Open **Identifiers → `+` → App IDs → App**, enter any Explicit Bundle ID (for example `com.yourname.winmac.wine`), tick **Cross-Architecture Support** under Additional Capabilities, and register it.
+       4. Open **Profiles → `+` → macOS App Development**, choose that App ID, your Apple Development certificate, and your Mac, then download the `.provisionprofile` file into `~/Downloads` (or `~/.config/winmac-macos/`).
+       5. Run `tools/macos/setup-arm64.sh` again — it automatically detects the profile, verifies that your Mac's Provisioning UDID is included, and reads the Bundle ID from the profile.
 3. **Optional (recommended): Apple Game Porting Toolkit 4.0 beta 4+ `.dmg`**
    - Leave the unopened `Game_Porting_Toolkit*.dmg` in `~/Downloads` before running `tools/macos/setup-arm64.sh`.
    - The script automatically extracts `CrossArchitecture.framework`, `libcrossarchitecture.so`, and `libcrossarchitecture.dll` into `target/wine-arm64/` and configures `target/wineprefix-arm64-play-crossarch`.
@@ -108,6 +115,7 @@ When staging GPTK 4.0 beta 4 manually (preserving Apple code signatures with `di
 | `WINMAC_ARM64EC_SDK` | Override cached ARM64EC SDK path (default `~/Library/Caches/winmac-macos-arm64/arm64ec-sdk`) |
 | `WINMAC_LLVM_MINGW` | Override `llvm-mingw` root (default `target/llvm-mingw`) |
 | `WINMAC_MSC_LIB` | Override Metal Shader Converter dylib (defaults to `/usr/local/lib/libmetalirconverter.dylib` on ARM64) |
+| `WINE_SIGNED_LOADER` | Path to a pre-signed/notarized ARM64 `wine.app` (or `.zip` containing `wine.app`) used by `setup-arm64.sh` and `build-wine-arm64.sh` without requiring a local Apple Developer account |
 | `LMISXH_AKMOCL_EFLAGS=0` | Auto-set for ARM64 Wine (required by FEX-darwin on upstream Wine 12) |
 | `FEX_MULTIBLOCK=1`, `FEX_DISKCACHE=1`, `FEX_DISABLEL2CACHE=1`, `FEX_DISKCACHEMAXFILESIZE=4294967296` | Auto-set for ARM64 Wine; disabling FEX's L2 cache prevents 2,048-page cap thrashing on large executables |
 
@@ -128,6 +136,21 @@ When staging GPTK 4.0 beta 4 manually (preserving Apple code signatures with `di
   - `0002-fexcore-flush-avx-high-before-side-effects.patch`: flushes dirty `AVXHigh`/`DF`/`MM` lanes to `CPUState` before faulting instructions so `PAGE_READONLY` VEH fault-resume preserves upper 128-bit `YMM` lanes (`DiskCache::FormatVersion` `44 -> 4401`).
 - **Native ARM64 Metal in-pass render barriers (`tools/macos/metal-bridge.sh`):**
   - On native `arm64` Metal, `memoryBarrierWithScope:afterStages:beforeStages:` with `MTLRenderStageFragment` in `afterStages` fails Metal validation and drops fragment UAV ordering. On `__aarch64__`, `K_BARRIER` inside an open render pass splits the pass across `fence` (promoting intermediate `DontCare` store actions to `Store` and replaying bound render state onto the reopened encoder).
+
+### Maintainer note: signing & notarizing a redistributable 70 KB `wine.app` stub
+
+To host a tiny one-time `wine-arm64-loader.zip` so end users do not need a paid Apple Developer account:
+
+1. Embed a Developer ID provisioning profile (with `Cross-Architecture Support` enabled) at `wine.app/Contents/embedded.provisionprofile`.
+2. Sign `wine.app` with your `Developer ID Application` identity, Hardened Runtime (`--options runtime --timestamp`), and an entitlements plist granting:
+   - `com.apple.developer.cross-architecture-support` = `true`
+   - `com.apple.security.cs.disable-library-validation` = `true` *(required so Hardened Runtime allows `dlopen()` of locally built `ntdll.so`, `winmac_metal.so`, `libarm64ecfex.so`, `/usr/local/lib/libmetalirconverter.dylib`, and `libcrossarchitecture.so`)*
+   - `com.apple.security.cs.allow-jit` = `true`
+   - `com.apple.security.cs.allow-unsigned-executable-memory` = `true`
+3. Notarize and staple `wine.app`, archive with `ditto -c -k --keepParent wine.app wine-arm64-loader.zip`, and validate locally with:
+   ```sh
+   tools/macos/build-wine-arm64.sh --check-loader wine-arm64-loader.zip
+   ```
 
 ---
 

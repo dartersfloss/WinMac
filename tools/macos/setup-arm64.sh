@@ -114,48 +114,78 @@ if [[ ! -f $MSC_LIB ]] || ! file "$MSC_LIB" 2>/dev/null | grep -q 'arm64'; then
 fi
 say "standalone Metal Shader Converter (arm64) ready at $MSC_LIB"
 
-# 6. Build and sign native ARM64 Wine 12 + FEX (auto-detecting signing identity & provisioning profile).
+# 6. Build and sign native ARM64 Wine 12 + FEX (using a drop-in signed wine.app loader if
+# available, else auto-detecting your Apple Development identity & provisioning profile).
 WINE_APP="$WINE_DIR/lib/wine/aarch64-unix/wine.app"
 if [[ ${WINMAC_REBUILD_WINE:-0} != 1 && -x $WINE_DIR/bin/wine && -d $WINE_APP ]] &&
-   codesign --verify --deep --strict "$WINE_APP" > /dev/null 2>&1; then
+   codesign --verify --deep "$WINE_APP" > /dev/null 2>&1; then
   say "native ARM64 Wine 12 already built and signed at $WINE_DIR"
 else
-  UDID="$(system_profiler SPHardwareDataType 2>/dev/null | awk '/Provisioning UDID/{print $3; exit}')"
-
-  # 6a. Discover Apple Development signing identity.
-  if [[ -z ${WINE_SIGNING_IDENTITY:-} ]]; then
-    ids=("${(@f)$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p')}")
-    ids=(${ids:#})
-    if (( ${#ids} == 0 )); then
-      print
-      print -P "%F{yellow}Manual step required:%f Apple Development signing certificate"
-      print "  macOS 27 requires native ARM64 Wine to be signed with an Apple Development certificate."
-      print "  1. Open Xcode -> Settings -> Accounts -> sign in with your Apple Developer account"
-      print "  2. Click 'Manage Certificates...' -> '+' -> 'Apple Development'"
-      print "  3. Run tools/macos/setup-arm64.sh again"
-      exit 1
-    elif (( ${#ids} == 1 )); then
-      WINE_SIGNING_IDENTITY="${ids[1]}"
-      say "using signing identity: $WINE_SIGNING_IDENTITY"
+  # 6a. Check for a drop-in pre-signed/notarized wine.app loader (no Apple Developer account needed).
+  signed_loader="${WINE_SIGNED_LOADER:-}"
+  if [[ -z $signed_loader ]]; then
+    if [[ -d "$HOME/.config/winmac-macos/wine.app" ]]; then
+      signed_loader="$HOME/.config/winmac-macos/wine.app"
     else
-      if [[ -t 0 ]]; then
-        print "Multiple Apple Development signing identities found:"
-        local idx=1
-        for id in "${ids[@]}"; do print "  $idx) $id"; idx=$((idx + 1)); done
-        printf "Pick a number [1-%d]: " "${#ids}"
-        read -r choice
-        [[ $choice == <-> ]] && (( choice >= 1 && choice <= ${#ids} )) || die "invalid selection: $choice"
-        WINE_SIGNING_IDENTITY="${ids[$choice]}"
-      else
-        print "Multiple Apple Development signing identities found. Re-run with WINE_SIGNING_IDENTITY set to one of:" >&2
-        for id in "${ids[@]}"; do print "  $id" >&2; done
-        exit 1
-      fi
+      loader_zips=("$HOME"/Downloads/wine-arm64-loader*.zip(Nom))
+      (( ${#loader_zips} )) && signed_loader="${loader_zips[1]}"
     fi
   fi
 
-  # 6b. Auto-discover a valid provisioning profile with cross-architecture-support for THIS Mac's UDID.
-  profile_info="$(python3 - "$UDID" "${WINE_PROVISIONING_PROFILE:-}" <<'PY'
+  if [[ -n $signed_loader ]]; then
+    if "$ROOT/tools/macos/build-wine-arm64.sh" --check-loader "$signed_loader"; then
+      say "using pre-signed wine.app loader: $signed_loader"
+      say "building native ARM64 Wine 12 + FEX (about 20 minutes the first time)"
+      WINE_SIGNED_LOADER="$signed_loader" \
+      LLVM_MINGW="$LLVM_MINGW" \
+        "$ROOT/tools/macos/build-wine-arm64.sh"
+    else
+      die "pre-signed loader check failed for $signed_loader (fix it or unset WINE_SIGNED_LOADER to self-sign)"
+    fi
+  else
+    UDID="$(system_profiler SPHardwareDataType 2>/dev/null | awk '/Provisioning UDID/{print $3; exit}')"
+
+    # 6b. Discover Apple Development signing identity.
+    if [[ -z ${WINE_SIGNING_IDENTITY:-} ]]; then
+      ids=("${(@f)$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p')}")
+      ids=(${ids:#})
+      if (( ${#ids} == 0 )); then
+        print
+        print -P "%F{yellow}Manual step required:%f Signed ARM64 wine.app loader"
+        print "  macOS 27 requires the ~70 KB wine.app loader to carry an Apple-signed cross-architecture-support entitlement."
+        print "  Choose either option:"
+        print
+        print -P "  %F{cyan}Option 1 (no Apple Developer account needed):%f Drop-in pre-signed/notarized wine.app"
+        print "    Place a notarized ARM64 wine.app at ~/.config/winmac-macos/wine.app (or wine-arm64-loader.zip in ~/Downloads),"
+        print "    or re-run with:  WINE_SIGNED_LOADER=/path/to/wine.app tools/macos/setup-arm64.sh"
+        print
+        print -P "  %F{cyan}Option 2 (self-sign with your own Apple Developer account):%f"
+        print "    1. Open Xcode -> Settings -> Accounts -> sign in with your Apple Developer account"
+        print "    2. Click 'Manage Certificates...' -> '+' -> 'Apple Development'"
+        print "    3. Run tools/macos/setup-arm64.sh again"
+        exit 1
+      elif (( ${#ids} == 1 )); then
+        WINE_SIGNING_IDENTITY="${ids[1]}"
+        say "using signing identity: $WINE_SIGNING_IDENTITY"
+      else
+        if [[ -t 0 ]]; then
+          print "Multiple Apple Development signing identities found:"
+          local idx=1
+          for id in "${ids[@]}"; do print "  $idx) $id"; idx=$((idx + 1)); done
+          printf "Pick a number [1-%d]: " "${#ids}"
+          read -r choice
+          [[ $choice == <-> ]] && (( choice >= 1 && choice <= ${#ids} )) || die "invalid selection: $choice"
+          WINE_SIGNING_IDENTITY="${ids[$choice]}"
+        else
+          print "Multiple Apple Development signing identities found. Re-run with WINE_SIGNING_IDENTITY set to one of:" >&2
+          for id in "${ids[@]}"; do print "  $id" >&2; done
+          exit 1
+        fi
+      fi
+    fi
+
+    # 6c. Auto-discover a valid provisioning profile with cross-architecture-support for THIS Mac's UDID.
+    profile_info="$(python3 - "$UDID" "${WINE_PROVISIONING_PROFILE:-}" <<'PY'
 import datetime, glob, os, plistlib, subprocess, sys
 
 udid = sys.argv[1].strip()
@@ -208,36 +238,43 @@ else:
 PY
 )"
 
-  case "$profile_info" in
-    OK$'\t'*)
-      WINE_PROVISIONING_PROFILE="${${profile_info#OK	}%%	*}"
-      detected_bundle="${profile_info##*	}"
-      WINE_BUNDLE_ID="${WINE_BUNDLE_ID:-$detected_bundle}"
-      say "using provisioning profile: ${WINE_PROVISIONING_PROFILE:t} (bundle ID: $WINE_BUNDLE_ID)"
-      ;;
-    *)
-      print
-      print -P "%F{yellow}Manual step required (Apple Developer Portal):%f macOS Provisioning Profile"
-      if [[ $profile_info == WRONG_UDID$'\t'* ]]; then
-        print "  Found ${profile_info#WRONG_UDID	}, but it does NOT include this Mac's Provisioning UDID."
-        print "  (Make sure you register the Provisioning UDID below, not the Hardware UUID.)"
-      fi
-      print "  1. Open https://developer.apple.com/account/resources/devices/list -> '+' -> register this Mac:"
-      print "       Provisioning UDID: ${UDID:-<run: system_profiler SPHardwareDataType | grep 'Provisioning UDID'>}"
-      print "  2. Open Identifiers -> '+' -> App IDs -> App -> enter an Explicit Bundle ID (e.g. com.yourname.winmac.wine)"
-      print "     and tick 'Cross-Architecture Support' under Additional Capabilities -> Continue -> Register"
-      print "  3. Open Profiles -> '+' -> macOS App Development -> pick that App ID, your Apple Development cert, and this Mac"
-      print "  4. Download the .provisionprofile into ~/Downloads (or ~/.config/winmac-macos/) and run tools/macos/setup-arm64.sh again"
-      exit 1
-      ;;
-  esac
+    case "$profile_info" in
+      OK$'\t'*)
+        WINE_PROVISIONING_PROFILE="${${profile_info#OK	}%%	*}"
+        detected_bundle="${profile_info##*	}"
+        WINE_BUNDLE_ID="${WINE_BUNDLE_ID:-$detected_bundle}"
+        say "using provisioning profile: ${WINE_PROVISIONING_PROFILE:t} (bundle ID: $WINE_BUNDLE_ID)"
+        ;;
+      *)
+        print
+        print -P "%F{yellow}Manual step required:%f Signed ARM64 wine.app loader or macOS Provisioning Profile"
+        if [[ $profile_info == WRONG_UDID$'\t'* ]]; then
+          print "  Found ${profile_info#WRONG_UDID	}, but it does NOT include this Mac's Provisioning UDID."
+          print "  (Make sure you register the Provisioning UDID below, not the Hardware UUID.)"
+        fi
+        print
+        print -P "  %F{cyan}Option 1 (no Apple Developer account needed):%f Drop-in pre-signed/notarized wine.app"
+        print "    Place a notarized ARM64 wine.app at ~/.config/winmac-macos/wine.app (or wine-arm64-loader.zip in ~/Downloads),"
+        print "    or re-run with:  WINE_SIGNED_LOADER=/path/to/wine.app tools/macos/setup-arm64.sh"
+        print
+        print -P "  %F{cyan}Option 2 (self-sign with your own Apple Developer account):%f"
+        print "    1. Open https://developer.apple.com/account/resources/devices/list -> '+' -> register this Mac:"
+        print "         Provisioning UDID: ${UDID:-<run: system_profiler SPHardwareDataType | grep 'Provisioning UDID'>}"
+        print "    2. Open Identifiers -> '+' -> App IDs -> App -> enter an Explicit Bundle ID (e.g. com.yourname.winmac.wine)"
+        print "       and tick 'Cross-Architecture Support' under Additional Capabilities -> Continue -> Register"
+        print "    3. Open Profiles -> '+' -> macOS App Development -> pick that App ID, your Apple Development cert, and this Mac"
+        print "    4. Download the .provisionprofile into ~/Downloads (or ~/.config/winmac-macos/) and run tools/macos/setup-arm64.sh again"
+        exit 1
+        ;;
+    esac
 
-  say "building native ARM64 Wine 12 + FEX (about 20 minutes the first time)"
-  WINE_SIGNING_IDENTITY="$WINE_SIGNING_IDENTITY" \
-  WINE_BUNDLE_ID="$WINE_BUNDLE_ID" \
-  WINE_PROVISIONING_PROFILE="$WINE_PROVISIONING_PROFILE" \
-  LLVM_MINGW="$LLVM_MINGW" \
-    "$ROOT/tools/macos/build-wine-arm64.sh"
+    say "building native ARM64 Wine 12 + FEX (about 20 minutes the first time)"
+    WINE_SIGNING_IDENTITY="$WINE_SIGNING_IDENTITY" \
+    WINE_BUNDLE_ID="$WINE_BUNDLE_ID" \
+    WINE_PROVISIONING_PROFILE="$WINE_PROVISIONING_PROFILE" \
+    LLVM_MINGW="$LLVM_MINGW" \
+      "$ROOT/tools/macos/build-wine-arm64.sh"
+  fi
 fi
 
 # 7. Optional: auto-stage Apple CrossArchitecture.framework from GPTK 4.0 beta 4+ .dmg in ~/Downloads.
