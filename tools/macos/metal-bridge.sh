@@ -5783,6 +5783,32 @@ static inline void bind_compute_args(id<MTLComputeCommandEncoder> encoder, const
     }
 }
 
+#if defined(__aarch64__)
+// On native arm64 Metal, `memoryBarrierWithScope:afterStages:beforeStages:` with
+// `MTLRenderStageFragment` in `afterStages` fails API validation and drops
+// fragment UAV ordering. Detect passes containing an in-pass barrier followed by
+// more commands so the pass can be split across a fence instead.
+static int pass_has_inpass_barrier(const u64 *w, u64 words, u64 pos)
+{
+    while (pos < words) {
+        u64 h = w[pos], l = (h >> 16) & 0xffff, k = h & 0xffff;
+        if (l == 0 || pos + l > words || k == K_END_PASS || k == K_PASS) return 0;
+        if (k == K_BARRIER) {
+            u64 nxt = pos + l;
+            while (nxt < words && (w[nxt] & 0xffff) == K_BARRIER) {
+                u64 nl = (w[nxt] >> 16) & 0xffff;
+                if (!nl || nxt + nl > words) break;
+                nxt += nl;
+            }
+            if (nxt < words && (w[nxt] & 0xffff) != K_END_PASS && (w[nxt] & 0xffff) != K_PASS)
+                return 1;
+        }
+        pos += l;
+    }
+    return 0;
+}
+#endif
+
 static NTSTATUS submit(void *p)
 {
     struct submit_args *a = p;
@@ -5842,6 +5868,18 @@ static NTSTATUS submit(void *p)
         u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
+#if defined(__aarch64__)
+        const u64 *cur_pass_o = NULL;
+        MTLViewport cur_vp[16];
+        u64 cur_n_vp = 0;
+        MTLScissorRect cur_sc[16];
+        u64 cur_n_sc = 0;
+        uint8_t cur_rarg_kind[4] = {0, 0, 0, 0};
+        u64 cur_rarg_off[4] = {0, 0, 0, 0}, cur_rarg_len[4] = {0, 0, 0, 0};
+        const void *cur_rarg_ptr[4] = {NULL, NULL, NULL, NULL};
+        struct saved_vb { __unsafe_unretained id<MTLBuffer> buf; u64 off; u64 stride; uint8_t set; uint8_t has_stride; } cur_vb[25];
+        memset(cur_vb, 0, sizeof(cur_vb));
+#endif
         const int profile_cpu = ct_on();
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
         int compute_conc = 0, want_conc = 0;
@@ -5890,12 +5928,19 @@ static NTSTATUS submit(void *p)
             default_depth = [device newDepthStencilStateWithDescriptor:dd];
         }
         u64 pass_w = 0, pass_h = 0;
+#if defined(__aarch64__)
+#define RESET_RENDER_SPLIT_STATE() do { cur_n_vp = 0; cur_n_sc = 0; memset(cur_rarg_kind, 0, sizeof(cur_rarg_kind)); memset(cur_vb, 0, sizeof(cur_vb)); } while (0)
+#define CLEAR_PASS_O() do { cur_pass_o = NULL; } while (0)
+#else
+#define RESET_RENDER_SPLIT_STATE() do {} while (0)
+#define CLEAR_PASS_O() do {} while (0)
+#endif
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { if (reuse_args) { has_info = object_scratch = false; memset(vertex_slots, 0, sizeof vertex_slots); } \
-    cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; } while (0)
+    cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; RESET_RENDER_SPLIT_STATE(); } while (0)
 #define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; rt_run.buffer = 0; enc_is_decode = 0; compute_dirty = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
-#define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
+#define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; CLEAR_PASS_O(); RESET_RENDER_CACHE(); }
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
         if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; if (profile_cpu) atomic_fetch_add(&enc_compute, 1); \
             if (gt_sb && gt_n < GT_MAX) { \
@@ -6376,10 +6421,142 @@ static NTSTATUS submit(void *p)
                 }
                 if (compute) ind_c_saw_barrier = 1;
                 if (render && render_dirty) {
+#if !defined(__aarch64__)
                     [render memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
                                        afterStages:ALL_RENDER
                                       beforeStages:ALL_RENDER];
                     render_dirty = 0;
+#else
+                    u64 nxt = at + len;
+                    while (nxt < a->words && (w[nxt] & 0xffff) == K_BARRIER) {
+                        u64 nl = (w[nxt] >> 16) & 0xffff;
+                        if (!nl || nxt + nl > a->words) break;
+                        nxt += nl;
+                    }
+                    if (!cur_pass_o || nxt >= a->words || (w[nxt] & 0xffff) == K_END_PASS || (w[nxt] & 0xffff) == K_PASS) {
+                        END_RENDER
+                    } else {
+                        const u64 *so = cur_pass_o;
+                        u64 s_rpipe = cur_rpipe, s_rdstate = cur_rdstate;
+                        u64 s_rh[4][2]; memcpy(s_rh, cur_rh, sizeof(s_rh));
+                        u64 s_raster[7]; memcpy(s_raster, cur_raster, sizeof(s_raster));
+                        u64 s_blend[2]; memcpy(s_blend, cur_blend, sizeof(s_blend));
+                        u64 s_sref[2]; memcpy(s_sref, cur_sref, sizeof(s_sref));
+                        int s_has_raster = cur_has_raster, s_has_blend = cur_has_blend, s_has_sref = cur_has_sref;
+                        MTLViewport s_vp[16]; u64 s_n_vp = cur_n_vp;
+                        if (s_n_vp) memcpy(s_vp, cur_vp, (size_t)s_n_vp * sizeof(MTLViewport));
+                        MTLScissorRect s_sc[16]; u64 s_n_sc = cur_n_sc;
+                        if (s_n_sc) memcpy(s_sc, cur_sc, (size_t)s_n_sc * sizeof(MTLScissorRect));
+                        uint8_t s_rarg_kind[4]; memcpy(s_rarg_kind, cur_rarg_kind, sizeof(s_rarg_kind));
+                        u64 s_rarg_off[4]; memcpy(s_rarg_off, cur_rarg_off, sizeof(s_rarg_off));
+                        u64 s_rarg_len[4]; memcpy(s_rarg_len, cur_rarg_len, sizeof(s_rarg_len));
+                        const void *s_rarg_ptr[4]; memcpy(s_rarg_ptr, cur_rarg_ptr, sizeof(s_rarg_ptr));
+                        struct saved_vb s_vb[25]; memcpy(s_vb, cur_vb, sizeof(s_vb));
+                        int s_rect_expanded = rect_expanded_next;
+                        END_RENDER
+                        int more_split = pass_has_inpass_barrier(w, a->words, nxt);
+                        MTLRenderPassDescriptor *rpass = [MTLRenderPassDescriptor renderPassDescriptor];
+                        static const MTLStoreAction s_stores[2] = {MTLStoreActionStore, MTLStoreActionDontCare};
+                        for (int i = 0; i < 8; i++) {
+                            const u64 *c = so + 5 * i;
+                            if (!c[0]) continue;
+                            __unsafe_unretained MTLRenderPassColorAttachmentDescriptor *d = rpass.colorAttachments[i];
+                            __unsafe_unretained id<MTLTexture> ct = OBJ(c[0]);
+                            d.texture = ct;
+                            d.level = c[1] & 0xffff;
+                            if (ct.textureType == MTLTextureType3D) d.depthPlane = c[1] >> 16 & 0xffff;
+                            else d.slice = c[1] >> 16 & 0xffff;
+                            d.loadAction = MTLLoadActionLoad;
+                            d.storeAction = more_split ? MTLStoreActionStore : s_stores[(c[2] >> 8 & 0xff) % 2];
+                        }
+                        const u64 *sdp = so + 40, *sst = so + 44;
+                        if (sdp[0]) {
+                            __unsafe_unretained MTLRenderPassDepthAttachmentDescriptor *da = rpass.depthAttachment;
+                            da.texture = OBJ(sdp[0]);
+                            da.level = sdp[1] & 0xffff;
+                            da.slice = sdp[1] >> 16 & 0xffff;
+                            da.loadAction = MTLLoadActionLoad;
+                            da.storeAction = more_split ? MTLStoreActionStore : s_stores[(sdp[2] >> 8 & 0xff) % 2];
+                        }
+                        if (sst[0]) {
+                            __unsafe_unretained MTLRenderPassStencilAttachmentDescriptor *sa = rpass.stencilAttachment;
+                            sa.texture = OBJ(sst[0]);
+                            sa.level = sst[1] & 0xffff;
+                            sa.slice = sst[1] >> 16 & 0xffff;
+                            sa.loadAction = MTLLoadActionLoad;
+                            sa.storeAction = more_split ? MTLStoreActionStore : s_stores[(sst[2] >> 8 & 0xff) % 2];
+                        }
+                        rpass.renderTargetWidth = so[48];
+                        rpass.renderTargetHeight = so[49];
+                        rpass.defaultRasterSampleCount = so[50] ? so[50] : 1;
+                        if (so[51] > 1) rpass.renderTargetArrayLength = so[51];
+                        render = [commands renderCommandEncoderWithDescriptor:rpass];
+                        ENC_LABEL(render, 'R')
+                        if (!render) { ok = 0; break; }
+                        [render waitForFence:fence beforeStages:ALL_RENDER];
+                        pass_w = so[48];
+                        pass_h = so[49];
+                        cur_pass_o = so;
+                        rect_expanded_next = s_rect_expanded;
+                        if (s_rpipe) { [render setRenderPipelineState:OBJ(s_rpipe)]; cur_rpipe = s_rpipe; }
+                        if (s_rdstate != ~0ull) { [render setDepthStencilState:s_rdstate ? OBJ(s_rdstate) : default_depth]; cur_rdstate = s_rdstate; }
+                        if (s_has_raster) {
+                            memcpy(cur_raster, s_raster, sizeof(cur_raster)); cur_has_raster = 1;
+                            [render setCullMode:(MTLCullMode)s_raster[0]];
+                            [render setFrontFacingWinding:(MTLWinding)s_raster[1]];
+                            [render setTriangleFillMode:(MTLTriangleFillMode)s_raster[2]];
+                            [render setDepthBias:as_float(s_raster[3]) slopeScale:as_float(s_raster[4]) clamp:as_float(s_raster[5])];
+                            [render setDepthClipMode:(MTLDepthClipMode)s_raster[6]];
+                        }
+                        if (s_n_vp) { memcpy(cur_vp, s_vp, (size_t)s_n_vp * sizeof(MTLViewport)); cur_n_vp = s_n_vp; [render setViewports:s_vp count:s_n_vp]; }
+                        if (s_n_sc) { memcpy(cur_sc, s_sc, (size_t)s_n_sc * sizeof(MTLScissorRect)); cur_n_sc = s_n_sc; [render setScissorRects:s_sc count:s_n_sc]; }
+                        if (s_has_blend) {
+                            cur_blend[0] = s_blend[0]; cur_blend[1] = s_blend[1]; cur_has_blend = 1;
+                            [render setBlendColorRed:as_float(s_blend[0]) green:as_float(s_blend[0] >> 32) blue:as_float(s_blend[1]) alpha:as_float(s_blend[1] >> 32)];
+                        }
+                        if (s_has_sref) {
+                            cur_sref[0] = s_sref[0]; cur_sref[1] = s_sref[1]; cur_has_sref = 1;
+                            [render setStencilFrontReferenceValue:(uint32_t)s_sref[0] backReferenceValue:(uint32_t)s_sref[1]];
+                        }
+                        for (int stg = 0; stg < 4; stg++) {
+                            if (s_rh[stg][0]) {
+                                cur_rh[stg][0] = s_rh[stg][0];
+                                if (stg == 0) [render setVertexBuffer:OBJ(s_rh[stg][0]) offset:0 atIndex:0];
+                                else if (stg == 1) [render setFragmentBuffer:OBJ(s_rh[stg][0]) offset:0 atIndex:0];
+                                else if (stg == 2) [render setMeshBuffer:OBJ(s_rh[stg][0]) offset:0 atIndex:0];
+                                else [render setObjectBuffer:OBJ(s_rh[stg][0]) offset:0 atIndex:0];
+                            }
+                            if (s_rh[stg][1]) {
+                                cur_rh[stg][1] = s_rh[stg][1];
+                                if (stg == 0) [render setVertexBuffer:OBJ(s_rh[stg][1]) offset:0 atIndex:1];
+                                else if (stg == 1) [render setFragmentBuffer:OBJ(s_rh[stg][1]) offset:0 atIndex:1];
+                                else if (stg == 2) [render setMeshBuffer:OBJ(s_rh[stg][1]) offset:0 atIndex:1];
+                                else [render setObjectBuffer:OBJ(s_rh[stg][1]) offset:0 atIndex:1];
+                            }
+                            if (s_rarg_kind[stg] == 1 && tlab) {
+                                cur_rtlab[stg] = 1; cur_rarg_kind[stg] = 1; cur_rarg_off[stg] = s_rarg_off[stg];
+                                if (stg == 0) [render setVertexBuffer:tlab offset:s_rarg_off[stg] atIndex:2];
+                                else if (stg == 1) [render setFragmentBuffer:tlab offset:s_rarg_off[stg] atIndex:2];
+                                else if (stg == 2) [render setMeshBuffer:tlab offset:s_rarg_off[stg] atIndex:2];
+                                else [render setObjectBuffer:tlab offset:s_rarg_off[stg] atIndex:2];
+                            } else if (s_rarg_kind[stg] == 2 && s_rarg_ptr[stg]) {
+                                cur_rarg_kind[stg] = 2; cur_rarg_ptr[stg] = s_rarg_ptr[stg]; cur_rarg_len[stg] = s_rarg_len[stg];
+                                if (stg == 0) [render setVertexBytes:s_rarg_ptr[stg] length:s_rarg_len[stg] atIndex:2];
+                                else if (stg == 1) [render setFragmentBytes:s_rarg_ptr[stg] length:s_rarg_len[stg] atIndex:2];
+                                else if (stg == 2) [render setMeshBytes:s_rarg_ptr[stg] length:s_rarg_len[stg] atIndex:2];
+                                else [render setObjectBytes:s_rarg_ptr[stg] length:s_rarg_len[stg] atIndex:2];
+                            }
+                        }
+                        for (int vi = 0; vi < 25; vi++) {
+                            if (!s_vb[vi].set) continue;
+                            cur_vb[vi] = s_vb[vi];
+                            if (s_vb[vi].has_stride)
+                                [render setVertexBuffer:s_vb[vi].buf offset:s_vb[vi].off attributeStride:s_vb[vi].stride atIndex:6 + vi];
+                            else
+                                [render setVertexBuffer:s_vb[vi].buf offset:s_vb[vi].off atIndex:6 + vi];
+                        }
+                    }
+#endif
                 }
                 END_BLIT
                 break;
@@ -7021,6 +7198,9 @@ static NTSTATUS submit(void *p)
                 MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
                 static const MTLLoadAction loads[3] = {MTLLoadActionLoad, MTLLoadActionClear, MTLLoadActionDontCare};
                 static const MTLStoreAction stores[2] = {MTLStoreActionStore, MTLStoreActionDontCare};
+#if defined(__aarch64__)
+                int split_store = pass_has_inpass_barrier(w, a->words, at + len);
+#endif
                 for (int i = 0; i < 8; i++) {
                     const u64 *c = o + 5 * i;
                     if (!c[0]) continue;
@@ -7032,7 +7212,11 @@ static NTSTATUS submit(void *p)
                     if (ct.textureType == MTLTextureType3D) d.depthPlane = c[1] >> 16 & 0xffff;
                     else d.slice = c[1] >> 16 & 0xffff;
                     d.loadAction = loads[(c[2] & 0xff) % 3];
+#if defined(__aarch64__)
+                    d.storeAction = split_store ? MTLStoreActionStore : stores[(c[2] >> 8 & 0xff) % 2];
+#else
                     d.storeAction = stores[(c[2] >> 8 & 0xff) % 2];
+#endif
                     d.clearColor = MTLClearColorMake(as_float(c[3]), as_float(c[3] >> 32), as_float(c[4]), as_float(c[4] >> 32));
                 }
                 const u64 *dp = o + 40, *st = o + 44;
@@ -7042,7 +7226,11 @@ static NTSTATUS submit(void *p)
                     da.level = dp[1] & 0xffff;
                     da.slice = dp[1] >> 16 & 0xffff;
                     da.loadAction = loads[(dp[2] & 0xff) % 3];
+#if defined(__aarch64__)
+                    da.storeAction = split_store ? MTLStoreActionStore : stores[(dp[2] >> 8 & 0xff) % 2];
+#else
                     da.storeAction = stores[(dp[2] >> 8 & 0xff) % 2];
+#endif
                     da.clearDepth = as_float(dp[3]);
                 }
                 if (st[0]) {
@@ -7051,7 +7239,11 @@ static NTSTATUS submit(void *p)
                     sa.level = st[1] & 0xffff;
                     sa.slice = st[1] >> 16 & 0xffff;
                     sa.loadAction = loads[(st[2] & 0xff) % 3];
+#if defined(__aarch64__)
+                    sa.storeAction = split_store ? MTLStoreActionStore : stores[(st[2] >> 8 & 0xff) % 2];
+#else
                     sa.storeAction = stores[(st[2] >> 8 & 0xff) % 2];
+#endif
                     sa.clearStencil = (uint32_t)st[3];
                 }
                 // A pass with no attachment (rasterizing for its side effects)
@@ -7076,6 +7268,9 @@ static NTSTATUS submit(void *p)
                 [render waitForFence:fence beforeStages:ALL_RENDER];
                 pass_w = o[48];
                 pass_h = o[49];
+#if defined(__aarch64__)
+                cur_pass_o = o;
+#endif
                 break;
             }
             case K_END_PASS:
@@ -7109,6 +7304,10 @@ static NTSTATUS submit(void *p)
                                          as_float(x[2]), as_float(x[2] >> 32)};
                 }
                 [render setViewports:v count:o[0]];
+#if defined(__aarch64__)
+                cur_n_vp = o[0];
+                memcpy(cur_vp, v, (size_t)o[0] * sizeof(MTLViewport));
+#endif
                 break;
             }
             case K_SCISSORS: {
@@ -7125,6 +7324,10 @@ static NTSTATUS submit(void *p)
                     r[i] = (MTLScissorRect){sx, sy, sw, sh};
                 }
                 [render setScissorRects:r count:o[0]];
+#if defined(__aarch64__)
+                cur_n_sc = o[0];
+                memcpy(cur_sc, r, (size_t)o[0] * sizeof(MTLScissorRect));
+#endif
                 break;
             }
             case K_BLEND_COLOR:
@@ -7163,7 +7366,15 @@ static NTSTATUS submit(void *p)
                     if (use_tlab) {
                         if (!cur_rtlab[0]) { [render setVertexBuffer:tlab offset:toff atIndex:2]; cur_rtlab[0] = 1; }
                         else [render setVertexBufferOffset:toff atIndex:2];
-                    } else { [render setVertexBytes:bytes length:o[2] atIndex:2]; cur_rtlab[0] = 0; }
+#if defined(__aarch64__)
+                        cur_rarg_kind[0] = 1; cur_rarg_off[0] = toff;
+#endif
+                    } else {
+                        [render setVertexBytes:bytes length:o[2] atIndex:2]; cur_rtlab[0] = 0;
+#if defined(__aarch64__)
+                        cur_rarg_kind[0] = 2; cur_rarg_ptr[0] = bytes; cur_rarg_len[0] = o[2];
+#endif
+                    }
                     break;
                 case 1:
                     if (o[3] && cur_rh[1][0] != o[3]) { [render setFragmentBuffer:OBJ(o[3]) offset:0 atIndex:0]; cur_rh[1][0] = o[3]; }
@@ -7171,7 +7382,15 @@ static NTSTATUS submit(void *p)
                     if (use_tlab) {
                         if (!cur_rtlab[1]) { [render setFragmentBuffer:tlab offset:toff atIndex:2]; cur_rtlab[1] = 1; }
                         else [render setFragmentBufferOffset:toff atIndex:2];
-                    } else { [render setFragmentBytes:bytes length:o[2] atIndex:2]; cur_rtlab[1] = 0; }
+#if defined(__aarch64__)
+                        cur_rarg_kind[1] = 1; cur_rarg_off[1] = toff;
+#endif
+                    } else {
+                        [render setFragmentBytes:bytes length:o[2] atIndex:2]; cur_rtlab[1] = 0;
+#if defined(__aarch64__)
+                        cur_rarg_kind[1] = 2; cur_rarg_ptr[1] = bytes; cur_rarg_len[1] = o[2];
+#endif
+                    }
                     break;
                 case 2:
                     if (o[3] && cur_rh[2][0] != o[3]) { [render setMeshBuffer:OBJ(o[3]) offset:0 atIndex:0]; cur_rh[2][0] = o[3]; }
@@ -7179,7 +7398,15 @@ static NTSTATUS submit(void *p)
                     if (use_tlab) {
                         if (!cur_rtlab[2]) { [render setMeshBuffer:tlab offset:toff atIndex:2]; cur_rtlab[2] = 1; }
                         else [render setMeshBufferOffset:toff atIndex:2];
-                    } else { [render setMeshBytes:bytes length:o[2] atIndex:2]; cur_rtlab[2] = 0; }
+#if defined(__aarch64__)
+                        cur_rarg_kind[2] = 1; cur_rarg_off[2] = toff;
+#endif
+                    } else {
+                        [render setMeshBytes:bytes length:o[2] atIndex:2]; cur_rtlab[2] = 0;
+#if defined(__aarch64__)
+                        cur_rarg_kind[2] = 2; cur_rarg_ptr[2] = bytes; cur_rarg_len[2] = o[2];
+#endif
+                    }
                     break;
                 case 3:
                     if (o[3] && cur_rh[3][0] != o[3]) { [render setObjectBuffer:OBJ(o[3]) offset:0 atIndex:0]; cur_rh[3][0] = o[3]; }
@@ -7187,7 +7414,15 @@ static NTSTATUS submit(void *p)
                     if (use_tlab) {
                         if (!cur_rtlab[3]) { [render setObjectBuffer:tlab offset:toff atIndex:2]; cur_rtlab[3] = 1; }
                         else [render setObjectBufferOffset:toff atIndex:2];
-                    } else { [render setObjectBytes:bytes length:o[2] atIndex:2]; cur_rtlab[3] = 0; }
+#if defined(__aarch64__)
+                        cur_rarg_kind[3] = 1; cur_rarg_off[3] = toff;
+#endif
+                    } else {
+                        [render setObjectBytes:bytes length:o[2] atIndex:2]; cur_rtlab[3] = 0;
+#if defined(__aarch64__)
+                        cur_rarg_kind[3] = 2; cur_rarg_ptr[3] = bytes; cur_rarg_len[3] = o[2];
+#endif
+                    }
                     break;
                 default:
                     ok = 0;
@@ -7310,6 +7545,11 @@ static NTSTATUS submit(void *p)
                 if (len < 2 || !render || len != 2 + 4 * o[0]) { ok = 0; break; }
                 for (u64 i = 0; i < o[0]; i++) {
                     const u64 *b = o + 1 + 4 * i;
+#if defined(__aarch64__)
+                    if (b[0] < 25) {
+                        cur_vb[b[0]] = (struct saved_vb){ OBJ(b[1]), b[2], b[3], 1, 1 };
+                    }
+#endif
                     if (reuse_args && b[0] < 25) {
                         const u64 *previous = vertex_slots[b[0]];
                         vertex_slots[b[0]] = b;
@@ -7691,7 +7931,11 @@ static NTSTATUS submit(void *p)
                 if (rect_scratch && rect_offs && rect_seen < rect_expands) {
                     u64 slot = o[0] & 0xffffffffu;
                     if (reuse_args && slot < 25) vertex_slots[slot] = NULL;
-                    [render setVertexBuffer:rect_scratch offset:rect_offs[rect_seen++] atIndex:6 + slot];
+                    u64 roff = rect_offs[rect_seen++];
+                    [render setVertexBuffer:rect_scratch offset:roff atIndex:6 + slot];
+#if defined(__aarch64__)
+                    if (slot < 25) cur_vb[slot] = (struct saved_vb){ rect_scratch, roff, 0, 1, 0 };
+#endif
                     rect_expanded_next = 1;
                 }
                 break;

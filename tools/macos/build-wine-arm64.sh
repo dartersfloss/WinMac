@@ -28,7 +28,7 @@ OBJ="$ALIAS/target/wine-arm64-build"
 PREFIX="$ALIAS/target/wine-arm64"
 WINE_ARM64_REF="${WINE_ARM64_REF:-wine-12.0-rc1}"
 WINE_ARM64_REPO="${WINE_ARM64_REPO:-https://gitlab.winehq.org/wine/wine.git}"
-LLVM_MINGW="${LLVM_MINGW:-$ALIAS/target/llvm-mingw}"
+LLVM_MINGW="${LLVM_MINGW:-${WINMAC_LLVM_MINGW:-$ALIAS/target/llvm-mingw}}"
 FEX_OUT="$ALIAS/target/fex-darwin-src/build/hadron-plus-perf"
 BREW="${BREW:-/opt/homebrew}"
 JOBS="$(sysctl -n hw.ncpu)"
@@ -71,6 +71,7 @@ cd "$OBJ"
 if [[ ! -f Makefile ]]; then
     echo "configuring native ARM64 Wine"
     CONFIG_SITE=/dev/null "$SRC/configure" \
+        ac_cv_func_pipe2=no \
         --prefix="$PREFIX" \
         --enable-archs=arm64ec,aarch64,i386 \
         --with-mingw=clang \
