@@ -7,13 +7,21 @@ set -u
 [ -n "${1:-}" ] || { echo "usage: $0 <the game's executable> [winmac arguments]" >&2; exit 2; }
 exe="$1"; shift
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
+WINE_IS_ARM64=0
+if [ "${WINMAC_WINE_ARM64:-0}" = 1 ]; then
+    WINE_IS_ARM64=1
+elif [ -n "${WINE:-}" ] && file "$WINE" 2>/dev/null | grep -q 'arm64'; then
+    WINE_IS_ARM64=1
+fi
 # WINMAC_FSR4=1 (or 412): FSR 4.1.2 INT8 Lite upscales in MetalFX temporal's place (tools/macos/fsr4/README.md). It
 # needs the optional bridge in target/metal-fsr4 and its runtime folder, which sh tools/macos/fsr4/install.sh makes.
 # WINMAC_FSR4_MODE picks the model (lite, lite-pixfix, full, full-exact, full-lossy). An explicit BRIDGE_DIR or
 # WINMAC_METAL_DLL still wins.
 case "${WINMAC_FSR4:-0}" in
     1|412)
-        if [ -z "${BRIDGE_DIR:-}" ] && [ -z "${WINMAC_METAL_DLL:-}" ]; then
+        if [ "$WINE_IS_ARM64" = 1 ]; then
+            echo "repro-native: FSR 4 bridge is x86_64-only; MetalFX temporal upscales under native ARM64 Wine" >&2
+        elif [ -z "${BRIDGE_DIR:-}" ] && [ -z "${WINMAC_METAL_DLL:-}" ]; then
             fsr_dll="$REPO/target/metal-fsr4/x86_64-windows/winmac_metal.dll"
             if [ -s "$fsr_dll" ] && { [ "$REPO/tools/macos/metal-bridge.sh" -nt "$fsr_dll" ] ||
                                       [ "$REPO/tools/macos/fsr4/build.sh" -nt "$fsr_dll" ]; }; then
@@ -28,12 +36,38 @@ case "${WINMAC_FSR4:-0}" in
         export WINMAC_FSR4_ROOT="${WINMAC_FSR4_ROOT:-$HOME/Library/Application Support/fsr4-native-macos}"
         ;;
 esac
-BRIDGE_DIR="${BRIDGE_DIR:-metal}"                       # a folder under target/ made by tools/macos/metal-bridge.sh
 d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
 d WINMAC_GPU metal
-d WINMAC_METAL_DLL "Z:$(echo "$REPO" | tr '/' '\\')\\target\\$BRIDGE_DIR\\x86_64-windows\\winmac_metal.dll"
-export WINEDLLPATH="$REPO/target/$BRIDGE_DIR:${WINEDLLPATH:-}"
-d WINMAC_MSC_LIB "$REPO/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+if [ "$WINE_IS_ARM64" = 1 ]; then
+    BRIDGE_DIR="${BRIDGE_DIR:-metal-arm64}"
+    WIN_SUB=aarch64-windows
+    UNIX_SUB=aarch64-unix
+    bridge_root="$REPO/target/$BRIDGE_DIR"
+    if [ ! -f "$bridge_root/$WIN_SUB/winmac_metal.dll" ] ||
+       [ ! -f "$bridge_root/$UNIX_SUB/winmac_metal.so" ] ||
+       [ "$REPO/tools/macos/metal-bridge.sh" -nt "$bridge_root/$UNIX_SUB/winmac_metal.so" ]; then
+        if [ -n "${WINMAC_METAL_CC:-}" ]; then
+            CC_WIN="$WINMAC_METAL_CC"
+        elif [ -n "${WINMAC_LLVM_MINGW:-}" ] && [ -x "$WINMAC_LLVM_MINGW/bin/arm64ec-w64-mingw32-clang" ]; then
+            CC_WIN="$WINMAC_LLVM_MINGW/bin/arm64ec-w64-mingw32-clang"
+        elif [ -x "$REPO/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang" ]; then
+            CC_WIN="$REPO/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang"
+        elif [ -x "$HOME/Library/Caches/winmac-macos-arm64/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang" ]; then
+            CC_WIN="$HOME/Library/Caches/winmac-macos-arm64/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang"
+        else
+            CC_WIN="arm64ec-w64-mingw32-clang"
+        fi
+        WINMAC_BRIDGE_ARCH=arm64 sh "$REPO/tools/macos/metal-bridge.sh" "$bridge_root" "$CC_WIN" || exit 1
+    fi
+    d WINMAC_METAL_DLL "Z:$(echo "$REPO" | tr '/' '\\')\\target\\$BRIDGE_DIR\\$WIN_SUB\\winmac_metal.dll"
+    export WINEDLLPATH="$bridge_root:${WINEDLLPATH:-}"
+    d WINMAC_MSC_LIB /usr/local/lib/libmetalirconverter.dylib
+else
+    BRIDGE_DIR="${BRIDGE_DIR:-metal}"                       # a folder under target/ made by tools/macos/metal-bridge.sh
+    d WINMAC_METAL_DLL "Z:$(echo "$REPO" | tr '/' '\\')\\target\\$BRIDGE_DIR\\x86_64-windows\\winmac_metal.dll"
+    export WINEDLLPATH="$REPO/target/$BRIDGE_DIR:${WINEDLLPATH:-}"
+    d WINMAC_MSC_LIB "$REPO/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+fi
 d WINMAC_NATIVE_CLEAR_LOOPS 1
 d WINMAC_NATIVE_SSE4A 1
 d WINMAC_METAL_MEMLOG 1
