@@ -22,13 +22,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use winmac_shader::emit::root::{Visibility, with_root_signature};
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
+#[cfg(target_os = "macos")]
+use super::d3d12_types::*;
 
 use super::Shader;
 use super::host::{GraphicsState, QUADS, RECTANGLES, host_blend};
 use super::layout::{Layout, layout};
 use crate::metal::format::{self, mtl};
+#[cfg(windows)]
 use crate::metal::stream::GeometrySizes;
+#[cfg(target_os = "macos")]
+use crate::metal::GeometrySizes;
 use crate::metal::{DepthArgs, Handle, Program, RenderTargets, VertexInput, blend_word};
 
 /// What a draw sets besides the pipeline: `MTLCullMode`, `MTLWinding`,
@@ -152,7 +158,12 @@ impl Drop for MetalPipeline {
         let made: Vec<Handle> = self.variants.get_mut().map(|v| v.values().copied().collect()).unwrap_or_default();
         for h in [self.handle, self.depth].into_iter().chain(made) {
             if h != 0 {
+                #[cfg(windows)]
                 crate::metal::memory::bury(h);
+                #[cfg(target_os = "macos")]
+                if let Some(m) = crate::metal::made() {
+                    m.release(h);
+                }
             }
         }
     }
@@ -342,6 +353,7 @@ impl MetalPipeline {
     /// attachment's. A pipeline made for R10G10B10A2 that draws into an R11G11B10 target stores its output in
     /// the wrong encoding for the target, so what the target is read back as is noise. Made once for each set
     /// of formats. `WINMAC_METAL_RT_VARIANTS=0` keeps the title's pipeline.
+    #[cfg(windows)]
     pub(crate) fn handle_for(&self, attached: &[u64; 8]) -> Handle {
         let Some(src) = &self.variant_src else { return self.handle };
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -385,6 +397,54 @@ impl MetalPipeline {
     /// pixel shaders with the graphics state `g`; `None` (said once per
     /// reason, counted in [`refused`]) when it cannot be made.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<MetalPipeline> {
+        Self::build(shaders, g, false)
+    }
+
+    /// Offline prebuild variant: compiles and archives the pipeline while
+    /// skipping runtime-only static sampler tables and `MTLDepthStencilState`
+    /// objects that are never bound to a command buffer.
+    pub(crate) fn new_for_prebuild(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+    ) -> Option<MetalPipeline> {
+        Self::build(shaders, g, true)
+    }
+
+    /// Stage-2 Metal IR pre-warming for a standalone vertex, mesh, or pixel
+    /// shader: applies `WINMAC_SHADER_REPLACE`, serializes its per-stage root
+    /// signature, and invokes the bridge's `WARM_IR_ONLY` entry so the `.ir`
+    /// cache is populated ahead of play.
+    pub(crate) fn warm_shader_ir(shader: &Arc<Shader>) -> Result<(), String> {
+        let m = crate::metal::metal().ok_or_else(|| "no Metal backend".to_owned())?;
+        let vis = match shader.stage {
+            "vertex" => Visibility::Vertex,
+            "mesh" => Visibility::Mesh,
+            "pixel" => Visibility::Pixel,
+            "compute" => Visibility::All,
+            other => return Err(format!("unsupported stage for Metal IR warm: {other}")),
+        };
+        let stage_shader = super::replaced(shader).unwrap_or_else(|| shader.clone());
+        let translated = stage_shader
+            .translated()
+            .ok_or_else(|| "shader did not translate".to_owned())?;
+        if vis == Visibility::Mesh
+            && super::link_mesh_outputs()
+            && winmac_shader::emit::mesh_outputs(&translated.host.dxil)
+                .is_some_and(|o| o.bytes() > super::link_mesh_over())
+        {
+            return Ok(());
+        }
+        let l = layout(&[(&translated.host, vis)], vis == Visibility::All, true);
+        let container = with_root_signature(&translated.host.dxil, &l.root.for_stage(vis).serialize())
+            .map_err(|e| format!("root signature: {e}"))?;
+        m.warm_shader_ir(&container)
+    }
+
+    fn build(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        prebuild: bool,
+    ) -> Option<MetalPipeline> {
         let m = crate::metal::metal()?;
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
@@ -432,8 +492,19 @@ impl MetalPipeline {
             stages.iter().map(|(s, v)| Some((&s.translated()?.host, *v))).collect::<Option<_>>()?;
         let layout = layout(&host, compute.is_some(), true);
         let stage_samplers = |v: Visibility| {
-            let s = layout.root.for_stage(v).samplers;
-            if s.is_empty() { 0 } else { crate::descriptor::metal::static_sampler_table(&s).unwrap_or(0) }
+            if prebuild {
+                return 0;
+            }
+            #[cfg(windows)]
+            {
+                let s = layout.root.for_stage(v).samplers;
+                if s.is_empty() { 0 } else { crate::descriptor::metal::static_sampler_table(&s).unwrap_or(0) }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = v;
+                0
+            }
         };
         let container = |shader: &winmac_shader::emit::HostShader, v: Visibility| {
             with_root_signature(&shader.dxil, &layout.root.for_stage(v).serialize())
@@ -564,7 +635,13 @@ impl MetalPipeline {
         if names_handles() {
             tracing::info!(handle = format_args!("{:#x}", pipeline.handle), ?shaders, "metal: render pipeline made");
         }
-        let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
+        #[cfg(windows)]
+        let depth = if depth_used && !prebuild { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
+        #[cfg(not(windows))]
+        let depth = {
+            let _ = (depth_args, depth_used);
+            0
+        };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
             compute: false,
@@ -657,9 +734,9 @@ mod tests {
     fn graphics_state_becomes_targets_depth_and_raster() {
         let mut g = GraphicsState::default();
         g.targets.NumRenderTargets = 2;
-        g.targets.RTFormats[0] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(28);
-        g.targets.RTFormats[1] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(10);
-        g.depth_format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(20);
+        g.targets.RTFormats[0].0 = 28;
+        g.targets.RTFormats[1].0 = 10;
+        g.depth_format.0 = 20;
         g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
         g.rasterizer.FrontCounterClockwise = true.into();

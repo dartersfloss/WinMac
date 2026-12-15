@@ -966,11 +966,11 @@ pub(crate) fn wide_loads() -> bool {
         let on = match env.as_deref() {
             Some(v) => shader_opt_wide(Some(v)),
             None => {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 {
                     crate::metal::on()
                 }
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "macos")))]
                 {
                     false
                 }

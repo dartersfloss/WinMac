@@ -389,7 +389,7 @@ pub fn source(switch: Option<OsString>, configured: Option<&Path>, data_dir: &Pa
         {
             Source::Off
         }
-        Some(v) => Source::File(PathBuf::from(v)),
+        Some(v) => Source::File(crate::normalize_host_path(PathBuf::from(v))),
         None => match configured {
             Some(path) => Source::File(path.to_path_buf()),
             None => Source::Search(data_dir.join(DIR)),

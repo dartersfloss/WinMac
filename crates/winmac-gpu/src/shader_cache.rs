@@ -73,7 +73,18 @@ fn build() -> &'static [u8; 32] {
 /// (made here if it is not yet: the cache belongs to the GPU it was filled
 /// on, as the pipeline library does); none without one.
 fn host_wave32() -> bool {
-    crate::metal::on() || crate::host::host().is_some_and(crate::host::Host::wave32)
+    #[cfg(windows)]
+    {
+        crate::metal::on() || crate::host::host().is_some_and(crate::host::Host::wave32)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        false
+    }
 }
 
 /// This file, whose `encode` and `decode` define the entries.
@@ -305,7 +316,12 @@ pub(crate) fn under_wine() -> bool {
     .is_some()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) fn under_wine() -> bool {
+    true
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn under_wine() -> bool {
     false
 }
@@ -911,7 +927,7 @@ pub(crate) fn host_shader_with(
 /// Linked translation of a mesh shader and optional paired pixel shader,
 /// cached on disk by `(translation_build, mesh_hash, pixel_hash, merge_rows)`.
 /// `load` runs only on cache misses so warm hits avoid cloning raw containers.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn host_linked(
     mesh_hash: &[u8; 32],
     pixel_hash: Option<&[u8; 32]>,
@@ -931,7 +947,7 @@ pub(crate) fn host_linked(
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn linked_key(
     build: &[u8; 32],
     mesh_hash: &[u8; 32],
@@ -947,14 +963,14 @@ fn linked_key(
     input
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 struct TranslateLinked<F> {
     translate: F,
     ran: AtomicBool,
     made: Mutex<Option<Result<(HostShader, Option<HostShader>), String>>>,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl<F: Fn() -> Result<(HostShader, Option<HostShader>), String> + Send + Sync> Converter
     for TranslateLinked<F>
 {
@@ -973,7 +989,7 @@ impl<F: Fn() -> Result<(HostShader, Option<HostShader>), String> + Send + Sync> 
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn cached_linked(
     cache: &Cache,
     input: &[u8],
@@ -1111,7 +1127,7 @@ fn cached(
 }
 
 const MAGIC: &[u8; 4] = b"VSH2";
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 const LINKED_MAGIC: &[u8; 4] = b"VSL1";
 /// A container that does not translate: the reason follows.
 const REFUSED: &[u8; 4] = b"VSHE";
@@ -1335,7 +1351,7 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
     }))
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn encode_linked(translation: &Result<(HostShader, Option<HostShader>), String>) -> Vec<u8> {
     let (ms, ps) = match translation {
         Ok(pair) => pair,
@@ -1360,7 +1376,7 @@ fn encode_linked(translation: &Result<(HostShader, Option<HostShader>), String>)
     out
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn decode_linked(bytes: &[u8]) -> Option<Result<(HostShader, Option<HostShader>), String>> {
     if let Some(reason) = bytes.strip_prefix(REFUSED) {
         return Some(Err(String::from_utf8(reason.to_vec()).ok()?));
