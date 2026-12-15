@@ -2102,6 +2102,33 @@ mod tests {
     }
 
     #[test]
+    fn with_alternates_exports_all_five_looks_together() {
+        use super::playstation::tests::title_like;
+        use super::{LOOKS, Style, with_alternates};
+
+        let own = title_like();
+        let keys = Style::KeyCaps.redraw(&own, &square).unwrap();
+        let menu = Style::MenuKeys.redraw(&own, &square).unwrap();
+        let ps = Style::PlayStation.redraw(&own, &square).unwrap();
+        let nintendo = Style::Nintendo.redraw(&own, &square).unwrap();
+        let looks = [
+            (None, own.as_slice()),
+            (Some(Style::KeyCaps), keys.as_slice()),
+            (Some(Style::PlayStation), ps.as_slice()),
+            (Some(Style::Nintendo), nintendo.as_slice()),
+            (Some(Style::MenuKeys), menu.as_slice()),
+        ];
+
+        let (combined, exported) = with_alternates(&own, &looks, true).unwrap();
+        assert!(winmac_formats::gfx::Movie::parse(&combined).is_some());
+        assert_eq!(
+            exported.iter().map(|look| look.style).collect::<Vec<_>>(),
+            LOOKS
+        );
+        assert!(exported.iter().all(|look| look.numbers.count_ones() >= 20));
+    }
+
+    #[test]
     fn the_served_icon_movie_exports_every_look_under_its_own_classes() {
         use winmac_formats::gfx::{Change, Movie};
 

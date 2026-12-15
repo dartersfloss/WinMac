@@ -17,6 +17,7 @@ struct Option: Identifiable {
         case "WINMAC_PREWARM": "Automatic (default)"
         case "WINMAC_KEYMAP": "PC (default)"
         case "WINMAC_KEYS": "On (default)"
+        case "WINMAC_PROMPTS": "Automatic (default)"
         default: "Default"
         }
     }
@@ -86,7 +87,7 @@ let inputOptions = [
            "Xbox restores the original controls and icons. Change layouts before launching."),
     Option("KEYS", "Press Enter on startup", ":Off", "By default, presses Enter after 20, 30 and 40 seconds."),
     Option("PROMPTS", "Button prompts", "keyboard:Keyboard|xbox:Xbox|playstation:PlayStation|nintendo:Nintendo",
-           "Default uses keyboard prompts on PC and Xbox on Legacy. Custom icons require a supported game build. Keyboard icons use the PC layout."),
+           "Automatic switches live between keyboard and controller prompts as you play (PlayStation and Nintendo pads are detected automatically). Choose a specific style to lock it. Custom icons require a supported game build."),
     Option("HOST_PADS", "Game controllers", "1:On|0:Off", "Pair a DualSense, Xbox or other SDL-compatible controller with macOS before play."),
     Option("ONE_PAD", "Combine keyboard and controllers", "1:On|0:Off", "On by default. Turn off to expose separate controllers."),
     Option("MOUSE_PAD", "Mouse look"),

@@ -36,6 +36,10 @@ pub(crate) mod controls;
 #[cfg(any(windows, test))]
 #[path = "gameinput_menu.rs"]
 mod menu;
+#[path = "gameinput_device.rs"]
+mod device;
+
+pub use device::{ActiveDevice, ControllerKind, active_device, controller_kind};
 
 type PromptKeys = Vec<(winmac_core::pad::PadControl, Vec<u8>)>;
 
@@ -450,6 +454,10 @@ trait Source: Send {
     }
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// Detected controller prompt family when host pad connectivity changes.
+    fn controller_kind(&mut self, _connected_mask: u8) -> Option<ControllerKind> {
+        None
+    }
 }
 
 /// The two fixed layouts. The editable PC layout runs through Play::apply.
@@ -724,6 +732,8 @@ struct State {
     last_steer_us: u64,
     /// The PC layout's bindings and state.
     play: play::Play,
+    /// Tracks whether keyboard/mouse or a controller was last used.
+    tracker: device::Tracker,
 }
 
 pub struct Hub {
@@ -772,6 +782,7 @@ impl Hub {
                 steer_x: 0.0,
                 last_steer_us: 0,
                 play: play::Play::default(),
+                tracker: device::Tracker::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -814,9 +825,14 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, script_keys, mouse, scripted) = {
+        let (pads, keys, script_keys, mouse, scripted, detected_kind) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            let connected_mask = pads
+                .iter()
+                .enumerate()
+                .fold(0u8, |mask, (slot, pad)| mask | (u8::from(pad.is_some()) << slot));
+            let detected_kind = source.controller_kind(connected_mask);
             let keys = source.keys();
             let script_keys = source.script_keys();
             let mouse = source.mouse_pad();
@@ -824,16 +840,35 @@ impl Hub {
             let scripted = source.scripted_keys();
             #[cfg(not(any(test, feature = "diagnostics")))]
             let scripted: [KeyState; 0] = [];
-            (pads, keys, script_keys, mouse, scripted)
+            (pads, keys, script_keys, mouse, scripted, detected_kind)
         };
+        if let Some(kind) = detected_kind {
+            device::publish_controller_kind(kind);
+        }
+        let mouse_buttons = MOUSE_HELD.load(Ordering::Relaxed);
+        let mouse_motion = take_motion();
         // The settings menu's share: while it takes the input
         // The title gets pads at rest and no keys.
         let (pads, keys, taken) = menu_input(pads, keys);
         let scripted: &[KeyState] = if taken { &[] } else { &scripted };
         let mouse = if taken { PadState::default() } else { mouse };
-        let events = self
-            .state()
-            .poll(&self.devices, self.one_pad, pads, keys, &script_keys, mouse, scripted);
+        let (mouse_buttons, mouse_motion) = if taken {
+            (0, (0.0, 0.0))
+        } else {
+            (mouse_buttons, mouse_motion)
+        };
+        let events = self.state().poll(
+            &self.devices,
+            self.one_pad,
+            pads,
+            keys,
+            &script_keys,
+            mouse,
+            mouse_buttons,
+            mouse_motion,
+            scripted,
+            taken,
+        );
         self.deliver(events);
     }
 
@@ -873,6 +908,7 @@ impl Hub {
 }
 
 impl State {
+    #[allow(clippy::too_many_arguments)]
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
@@ -881,7 +917,10 @@ impl State {
         keys: Vec<KeyState>,
         script_keys: &[u8],
         mouse: PadState,
+        mouse_buttons: u32,
+        mouse_motion: (f32, f32),
         scripted: &[KeyState],
+        taken: bool,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
@@ -898,8 +937,38 @@ impl State {
             self.seen_input[slot].then_some(pad)
         });
         self.mac.dead_zones(&mut pads);
+        if taken {
+            self.tracker.reset_mouse_travel();
+        } else {
+            let host_keys: Vec<u8> = keys
+                .iter()
+                .filter(|k| !script_keys.contains(&k.virtual_key))
+                .map(|k| k.virtual_key)
+                .collect();
+            let active = self.tracker.observe(device::Sample {
+                pads: &pads,
+                one_pad,
+                host_keys: &host_keys,
+                mouse_pad: mouse,
+                mouse_buttons,
+                mouse_motion,
+                now_us: now,
+            });
+            device::publish_active_device(active);
+        }
         if one_pad {
-            return self.poll_one_pad(devices, pads, keys, script_keys, mouse, scripted, now, events);
+            return self.poll_one_pad(
+                devices,
+                pads,
+                keys,
+                script_keys,
+                mouse,
+                mouse_buttons,
+                mouse_motion,
+                scripted,
+                now,
+                events,
+            );
         }
         #[cfg(any(test, feature = "diagnostics"))]
         merge_scripted(&mut pads, scripted);
@@ -911,7 +980,8 @@ impl State {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         let fallback = (!any_pad).then(|| {
-            let base = self.keyboard_and_mouse(&keys, script_keys, mouse, now);
+            let base =
+                self.keyboard_and_mouse(&keys, script_keys, mouse, mouse_buttons, mouse_motion, now);
             #[cfg(any(test, feature = "diagnostics"))]
             if !scripted.is_empty() {
                 return merge_pad(base, fallback(scripted));
@@ -933,6 +1003,7 @@ impl State {
     /// macOS port: [`State::poll`] with `WINMAC_ONE_PAD` (gameinput_mac.rs):
     /// the host slots stay empty and the keyboard's stand-in, always there,
     /// takes the keys, scripted keys and every host pad.
+    #[allow(clippy::too_many_arguments)]
     fn poll_one_pad(
         &mut self,
         devices: &[Device; DEVICES],
@@ -940,6 +1011,8 @@ impl State {
         keys: Vec<KeyState>,
         script_keys: &[u8],
         mouse: PadState,
+        mouse_buttons: u32,
+        mouse_motion: (f32, f32),
         scripted: &[KeyState],
         now: u64,
         mut events: Vec<Event>,
@@ -948,7 +1021,8 @@ impl State {
             let _ = self.mac.latch(slot, None, now);
             self.update(devices, slot, None, now, &mut events);
         }
-        let base = self.keyboard_and_mouse(&keys, script_keys, mouse, now);
+        let base =
+            self.keyboard_and_mouse(&keys, script_keys, mouse, mouse_buttons, mouse_motion, now);
         #[cfg(any(test, feature = "diagnostics"))]
         let base = if scripted.is_empty() {
             base
@@ -972,6 +1046,8 @@ impl State {
         keys: &[KeyState],
         script_keys: &[u8],
         mouse: PadState,
+        mouse_buttons: u32,
+        mouse_motion: (f32, f32),
         now: u64,
     ) -> PadState {
         if !pc_keymap_enabled() {
@@ -981,16 +1057,15 @@ impl State {
             .iter()
             .partition(|k| script_keys.contains(&k.virtual_key));
         let mut down: Vec<u8> = host.iter().map(|k| k.virtual_key).collect();
-        let buttons = MOUSE_HELD.load(Ordering::Relaxed);
         down.extend(
             [(1, 0x01), (2, 0x02), (4, 0x04), (8, 0x05), (16, 0x06)]
                 .into_iter()
-                .filter(|b| buttons & b.0 != 0)
+                .filter(|b| mouse_buttons & b.0 != 0)
                 .map(|b| b.1),
         );
         let title = crate::modules::title_controls::look();
         MENU_PROMPTS.store(title.map || !title.playing, Ordering::Relaxed);
-        let (mut pad, look) = self.play.apply(mouse, &down, title, take_motion(), now);
+        let (mut pad, look) = self.play.apply(mouse, &down, title, mouse_motion, now);
         #[cfg(windows)]
         {
             use crate::settings::options::Control;
@@ -2212,6 +2287,8 @@ mod host {
         mouse: MousePad,
         /// The scripted keys in the last `keys`.
         script: Vec<u8>,
+        /// Rate-limited HID vendor detector for automatic controller prompts.
+        detector: super::device::ControllerDetector,
     }
 
     fn key_state(vk: u8) -> KeyState {
@@ -2355,6 +2432,11 @@ mod host {
             // SAFETY: a valid vibration; an empty slot just fails.
             unsafe { XInputSetState(slot as u32, &speeds) };
         }
+
+        fn controller_kind(&mut self, connected_mask: u8) -> Option<ControllerKind> {
+            self.detector
+                .update(connected_mask, Instant::now(), super::device::query_controller_kind)
+        }
     }
 
     /// Debugging aid: `WINMAC_KEYS=<seconds>:<key>,...` holds each key for
@@ -2482,6 +2564,7 @@ mod tests {
     struct FakeHost {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        script_keys: Vec<u8>,
         scripted: Vec<KeyState>,
         rumble: Vec<(usize, u16, u16)>,
     }
@@ -2494,6 +2577,9 @@ mod tests {
         }
         fn keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().keys.clone()
+        }
+        fn script_keys(&mut self) -> Vec<u8> {
+            self.0.lock().unwrap().script_keys.clone()
         }
         fn scripted_keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().scripted.clone()
@@ -3313,5 +3399,51 @@ mod tests {
         assert_eq!(shared.take_pending_rumble(), Some((0, 3000, 4000)));
         assert_eq!(shared.take_pending_rumble(), Some((2, 500, 600)));
         assert_eq!(shared.take_pending_rumble(), None);
+    }
+
+    #[test]
+    fn hub_tracks_active_device_and_ignores_scripted_keys() {
+        let (hub, host) = fake_with(true);
+        assert_eq!(hub.state().tracker.active(), ActiveDevice::Keyboard);
+
+        // Pressing a controller button switches the tracker to Controller.
+        host.lock().unwrap().pads[0] = Some(PadState {
+            buttons: A,
+            ..Default::default()
+        });
+        hub.poll();
+        assert_eq!(hub.state().tracker.active(), ActiveDevice::Controller);
+
+        // Releasing the button and injecting a scripted Enter (WINMAC_KEYS) keeps Controller.
+        {
+            let mut h = host.lock().unwrap();
+            h.pads[0] = Some(PadState::default());
+            h.keys = vec![key(0x0D)];
+            h.script_keys = vec![0x0D];
+        }
+        hub.poll();
+        assert_eq!(hub.state().tracker.active(), ActiveDevice::Controller);
+
+        // Pressing a real host key switches back to Keyboard.
+        {
+            let mut h = host.lock().unwrap();
+            h.keys = vec![key(b'W')];
+            h.script_keys.clear();
+        }
+        hub.poll();
+        assert_eq!(hub.state().tracker.active(), ActiveDevice::Keyboard);
+
+        // Resting stick wobble under threshold does not steal focus back from Keyboard.
+        {
+            let mut h = host.lock().unwrap();
+            h.keys.clear();
+            h.pads[0] = Some(PadState {
+                left_x: 0.12,
+                left_y: -0.08,
+                ..Default::default()
+            });
+        }
+        hub.poll();
+        assert_eq!(hub.state().tracker.active(), ActiveDevice::Keyboard);
     }
 }

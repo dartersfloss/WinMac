@@ -110,7 +110,7 @@ The editor uses `target/wineprefix-play/drive_c/users/crossover/AppData/Local/wi
 
 The bindings and options (`sensitivity`, `ads_sensitivity`, `invert_y`, `wheel_invert`, `keyboard_driving`, `vehicle_auto_center`, `walk_scale`, `soft_trigger_scale`, `lmb_melee`, `wheel_radial_panels`, `stick_drag_range`, `flight_mouse`, `scroll_zoom`), are in `controls.ini` in WinMac's data folder, written on the first start. `WINMAC_WHEEL_SLOTS` reorders the number keys' slots (angles clockwise from the top). Driving, flying, the direct camera and the map require a supported game build.
 
-On-screen button prompts show the bound keys in place of the pad's pictures (on supported builds, adapted from LARP). Choose **Button prompts** or set `WINMAC_PROMPTS` to `playstation`, `nintendo` or `xbox` for controller icons. Prompts follow the selected style and show the logical game button after remapping.
+On-screen button prompts switch live between keyboard/mouse and controller icons as you play (on supported builds, adapted from LARP). PlayStation and Nintendo controllers are detected automatically via HID vendor ID, and other controllers use Xbox icons. Choose **Button prompts** or set `WINMAC_PROMPTS` to `keyboard`, `xbox`, `playstation`, `nintendo` to lock a style, or `auto:xbox` / `auto:playstation` / `auto:nintendo` to auto-switch with a chosen controller family. Prompts show the logical game button after remapping.
 
 ### Xbox layout from before PR #21 (`WINMAC_KEYMAP=xbox`)
 

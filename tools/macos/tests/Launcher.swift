@@ -129,6 +129,11 @@ struct LauncherTests {
             return String(decoding: output, as: UTF8.self)
         }
         var controls = settings
+        let promptOpt = inputOptions.first { $0.id == "WINMAC_PROMPTS" }!
+        precondition(promptOpt.defaultLabel == "Automatic (default)")
+        precondition(controls.environment["WINMAC_PROMPTS"] == nil)
+        controls.values["WINMAC_PROMPTS"] = "keyboard"
+        precondition(controls.environment["WINMAC_PROMPTS"] == "keyboard")
         controls.values["WINMAC_PROMPTS"] = "playstation"
         controls.values["WINMAC_ONE_PAD"] = "1"
         controls.values["WINMAC_KEYMAP"] = "xbox"

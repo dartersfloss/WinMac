@@ -292,7 +292,7 @@ Open **WinMac.app → Controls → View and edit…** to change keyboard, mouse 
 
 For the controls from before PR #21, select **Controls → Control layout → Xbox (pre-PR #21)** or set `WINMAC_KEYMAP=xbox`. This restores Xbox prompts, the fixed key layout, stick-based mouse look and F8 for mouse release. The separate Legacy layout remains available.
 
-Pair a DualSense, DualShock 4, Xbox or other SDL-compatible pad with macOS. Select **Controls → Button prompts** for PlayStation, Xbox or Nintendo icons. See [Game controllers](docs/macos.md#game-controllers) for setup and troubleshooting.
+Pair a DualSense, DualShock 4, Xbox or other SDL-compatible pad with macOS. Button prompts switch automatically between keyboard and controller icons as you play (PlayStation and Nintendo pads are detected automatically), or select **Controls → Button prompts** to lock a specific style. See [Game controllers](docs/macos.md#game-controllers) for setup and troubleshooting.
 
 ---
 

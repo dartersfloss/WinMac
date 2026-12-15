@@ -131,21 +131,20 @@ pub fn run(
         unsafe { winmac_hle::modules::title_controls::install(&build, image.base()) };
     }
     // Only this build has known icon movie offsets. Controller styles also work with legacy keys.
-    use winmac_game::prompts::{self, Style, hook};
+    use winmac_game::prompts::{self, hook};
     const PROMPTS_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-    let style = match std::env::var("WINMAC_PROMPTS").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-        "xbox" => None,
-        "ps5" | "ps4" | "playstation" => Some(Style::PlayStation),
-        "nintendo" | "switch" => Some(Style::Nintendo),
-        _ => winmac_hle::modules::gameinput::bound_keys().map(|(keys, menu)| {
-            prompts::use_bound_keys(keys, menu);
-            if let Some(spin) = winmac_hle::modules::gameinput::spin_key() {
-                prompts::use_spin_key(spin);
-            }
-            Style::KeyCaps
-        }),
+    let mode = parse_prompt_mode(&std::env::var("WINMAC_PROMPTS").unwrap_or_default());
+    let has_bound_keys = if let Some((keys, menu)) = winmac_hle::modules::gameinput::bound_keys() {
+        prompts::use_bound_keys(keys, menu);
+        if let Some(spin) = winmac_hle::modules::gameinput::spin_key() {
+            prompts::use_spin_key(spin);
+        }
+        true
+    } else {
+        false
     };
-    if !xbox && build.as_str() == PROMPTS_BUILD && let Some(style) = style {
+    let styles = styles_for_prompt_mode(mode, has_bound_keys);
+    if !xbox && build.as_str() == PROMPTS_BUILD && !styles.is_empty() {
         let offsets = prompts::HookOffsets {
             movie_address_builder: prompts::PointerOffset(0x62f_3388),
             string_assign: prompts::CodeOffset(0xeb_ba60),
@@ -153,21 +152,19 @@ pub fn run(
             // push rsi; push rdi; push rbx; sub rsp, 0x60
             class_lookup_entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x60],
         };
-        let mut styles = vec![style];
-        if style == Style::KeyCaps {
-            styles.push(Style::MenuKeys);
-        }
         let pick = move || {
-            Some(if style == Style::KeyCaps && winmac_hle::modules::gameinput::menu_prompts() {
-                Style::MenuKeys
-            } else {
-                style
-            })
+            pick_prompt_style(
+                mode,
+                has_bound_keys,
+                winmac_hle::modules::gameinput::active_device(),
+                winmac_hle::modules::gameinput::controller_kind(),
+                winmac_hle::modules::gameinput::menu_prompts(),
+            )
         };
         // SAFETY: the mapped, bound title image of that build; no title thread runs yet.
         match unsafe { hook::install(&image, offsets, styles, Box::new(pick)) } {
-            Ok(()) => println!("prompts        {style:?}: hook placed"),
-            Err(refused) => println!("prompts        {style:?}: {refused}"),
+            Ok(()) => println!("prompts        {mode:?}: hook placed"),
+            Err(refused) => println!("prompts        {mode:?}: {refused}"),
         }
     }
     // mac, diagnostics: every thread's stack while a frame is overdue
@@ -1033,6 +1030,206 @@ mod cpu_check_tests {
     #[test]
     fn skip_env_var_bypasses_missing_avx2() {
         assert!(check_cpu_features_with(false, Some("1")).is_ok());
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptMode {
+    /// Switch live between keyboard/mouse and controller prompts as the user plays.
+    /// `pad_override`: `None` auto-detects controller family from HID; `Some(style)`
+    /// locks the controller side to `style` (`None` = Xbox).
+    Auto {
+        pad_override: Option<Option<winmac_game::prompts::Style>>,
+    },
+    /// Always show one fixed prompt style (`None` = Xbox).
+    Fixed(Option<winmac_game::prompts::Style>),
+}
+
+#[cfg(any(windows, test))]
+fn parse_prompt_mode(raw: &str) -> PromptMode {
+    use winmac_game::prompts::Style;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => PromptMode::Auto { pad_override: None },
+        "auto:xbox" => PromptMode::Auto {
+            pad_override: Some(None),
+        },
+        "auto:ps5" | "auto:ps4" | "auto:playstation" => PromptMode::Auto {
+            pad_override: Some(Some(Style::PlayStation)),
+        },
+        "auto:nintendo" | "auto:switch" => PromptMode::Auto {
+            pad_override: Some(Some(Style::Nintendo)),
+        },
+        "keyboard" | "kb" | "kbm" => PromptMode::Fixed(Some(Style::KeyCaps)),
+        "xbox" => PromptMode::Fixed(None),
+        "ps5" | "ps4" | "playstation" => PromptMode::Fixed(Some(Style::PlayStation)),
+        "nintendo" | "switch" => PromptMode::Fixed(Some(Style::Nintendo)),
+        other => {
+            tracing::warn!(value = other, "WINMAC_PROMPTS: unrecognized value; using auto");
+            PromptMode::Auto { pad_override: None }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn styles_for_prompt_mode(
+    mode: PromptMode,
+    has_bound_keys: bool,
+) -> Vec<winmac_game::prompts::Style> {
+    use winmac_game::prompts::Style;
+    match mode {
+        PromptMode::Auto { pad_override } => {
+            let mut styles = Vec::new();
+            if has_bound_keys {
+                styles.push(Style::KeyCaps);
+                styles.push(Style::MenuKeys);
+            }
+            match pad_override {
+                None => {
+                    styles.push(Style::PlayStation);
+                    styles.push(Style::Nintendo);
+                }
+                Some(Some(style)) => styles.push(style),
+                Some(None) => {}
+            }
+            styles
+        }
+        PromptMode::Fixed(Some(Style::KeyCaps)) => {
+            if has_bound_keys {
+                vec![Style::KeyCaps, Style::MenuKeys]
+            } else {
+                Vec::new()
+            }
+        }
+        PromptMode::Fixed(Some(style)) => vec![style],
+        PromptMode::Fixed(None) => Vec::new(),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn pick_prompt_style(
+    mode: PromptMode,
+    has_bound_keys: bool,
+    active: winmac_hle::modules::gameinput::ActiveDevice,
+    controller: winmac_hle::modules::gameinput::ControllerKind,
+    menu_prompts: bool,
+) -> Option<winmac_game::prompts::Style> {
+    use winmac_game::prompts::Style;
+    use winmac_hle::modules::gameinput::{ActiveDevice, ControllerKind};
+    let keyboard = || has_bound_keys.then_some(if menu_prompts { Style::MenuKeys } else { Style::KeyCaps });
+    match mode {
+        PromptMode::Auto { pad_override } => match active {
+            ActiveDevice::Keyboard => keyboard(),
+            ActiveDevice::Controller => pad_override.unwrap_or(match controller {
+                ControllerKind::Xbox => None,
+                ControllerKind::PlayStation => Some(Style::PlayStation),
+                ControllerKind::Nintendo => Some(Style::Nintendo),
+            }),
+        },
+        PromptMode::Fixed(Some(Style::KeyCaps)) => keyboard(),
+        PromptMode::Fixed(other) => other,
+    }
+}
+
+#[cfg(test)]
+mod prompt_mode_tests {
+    use winmac_game::prompts::Style;
+    use winmac_hle::modules::gameinput::{ActiveDevice, ControllerKind};
+
+    use super::{PromptMode, parse_prompt_mode, pick_prompt_style, styles_for_prompt_mode};
+
+    #[test]
+    fn parses_auto_and_fixed_prompt_modes() {
+        assert_eq!(parse_prompt_mode(""), PromptMode::Auto { pad_override: None });
+        assert_eq!(parse_prompt_mode("  AUTO  "), PromptMode::Auto { pad_override: None });
+        assert_eq!(parse_prompt_mode("auto:xbox"), PromptMode::Auto { pad_override: Some(None) });
+        assert_eq!(
+            parse_prompt_mode("auto:ps5"),
+            PromptMode::Auto { pad_override: Some(Some(Style::PlayStation)) }
+        );
+        assert_eq!(
+            parse_prompt_mode("auto:switch"),
+            PromptMode::Auto { pad_override: Some(Some(Style::Nintendo)) }
+        );
+        assert_eq!(parse_prompt_mode("keyboard"), PromptMode::Fixed(Some(Style::KeyCaps)));
+        assert_eq!(parse_prompt_mode("xbox"), PromptMode::Fixed(None));
+        assert_eq!(parse_prompt_mode("playstation"), PromptMode::Fixed(Some(Style::PlayStation)));
+        assert_eq!(parse_prompt_mode("nintendo"), PromptMode::Fixed(Some(Style::Nintendo)));
+        assert_eq!(parse_prompt_mode("unknown"), PromptMode::Auto { pad_override: None });
+    }
+
+    #[test]
+    fn auto_mode_switches_between_keyboard_menu_and_controller_styles() {
+        let mode = PromptMode::Auto { pad_override: None };
+        assert_eq!(
+            styles_for_prompt_mode(mode, true),
+            vec![Style::KeyCaps, Style::MenuKeys, Style::PlayStation, Style::Nintendo]
+        );
+        assert_eq!(
+            pick_prompt_style(mode, true, ActiveDevice::Keyboard, ControllerKind::PlayStation, false),
+            Some(Style::KeyCaps)
+        );
+        assert_eq!(
+            pick_prompt_style(mode, true, ActiveDevice::Keyboard, ControllerKind::PlayStation, true),
+            Some(Style::MenuKeys)
+        );
+        assert_eq!(
+            pick_prompt_style(mode, true, ActiveDevice::Controller, ControllerKind::Xbox, true),
+            None
+        );
+        assert_eq!(
+            pick_prompt_style(mode, true, ActiveDevice::Controller, ControllerKind::PlayStation, false),
+            Some(Style::PlayStation)
+        );
+        assert_eq!(
+            pick_prompt_style(mode, true, ActiveDevice::Controller, ControllerKind::Nintendo, false),
+            Some(Style::Nintendo)
+        );
+
+        // Legacy layout (no PC bound keys): keyboard stays native Xbox, controller still detects PS/Nintendo.
+        assert_eq!(
+            styles_for_prompt_mode(mode, false),
+            vec![Style::PlayStation, Style::Nintendo]
+        );
+        assert_eq!(
+            pick_prompt_style(mode, false, ActiveDevice::Keyboard, ControllerKind::Xbox, false),
+            None
+        );
+        assert_eq!(
+            pick_prompt_style(mode, false, ActiveDevice::Controller, ControllerKind::PlayStation, false),
+            Some(Style::PlayStation)
+        );
+    }
+
+    #[test]
+    fn fixed_and_auto_override_modes_behave_as_requested() {
+        let kb = PromptMode::Fixed(Some(Style::KeyCaps));
+        assert_eq!(styles_for_prompt_mode(kb, true), vec![Style::KeyCaps, Style::MenuKeys]);
+        assert!(styles_for_prompt_mode(kb, false).is_empty());
+        assert_eq!(
+            pick_prompt_style(kb, true, ActiveDevice::Controller, ControllerKind::PlayStation, false),
+            Some(Style::KeyCaps)
+        );
+        assert_eq!(
+            pick_prompt_style(kb, true, ActiveDevice::Controller, ControllerKind::PlayStation, true),
+            Some(Style::MenuKeys)
+        );
+
+        assert!(styles_for_prompt_mode(PromptMode::Fixed(None), true).is_empty());
+
+        let auto_ps = PromptMode::Auto { pad_override: Some(Some(Style::PlayStation)) };
+        assert_eq!(
+            styles_for_prompt_mode(auto_ps, true),
+            vec![Style::KeyCaps, Style::MenuKeys, Style::PlayStation]
+        );
+        assert_eq!(
+            pick_prompt_style(auto_ps, true, ActiveDevice::Controller, ControllerKind::Xbox, false),
+            Some(Style::PlayStation)
+        );
+        assert_eq!(
+            pick_prompt_style(auto_ps, true, ActiveDevice::Keyboard, ControllerKind::Xbox, false),
+            Some(Style::KeyCaps)
+        );
     }
 }
 
