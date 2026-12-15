@@ -359,7 +359,6 @@ fn append_constants(out: &mut Vec<u8>, dwords: u32) -> &mut [[u8; 4]] {
 }
 
 /// One list's recording.
-#[derive(Default)]
 pub(crate) struct Recording {
     /// Segments closed before the current one (cut at waits), in order.
     done: Vec<Arc<Segment>>,
@@ -418,6 +417,51 @@ pub(crate) struct Recording {
     wrap_cache_next: usize,
     root_cache: [Option<(u64, crate::metal::memory::Place)>; 16],
     root_cache_next: usize,
+}
+
+impl Default for Recording {
+    fn default() -> Self {
+        Self {
+            done: Vec::new(),
+            current: Segment::default(),
+            arg_fixes: ArgFixes::default(),
+            pipeline: 0,
+            roots: [Vec::new(), Vec::new()],
+            heaps: [0; 2],
+            heap_spans: [None; 2],
+            arg_buf: Vec::new(),
+            arg_places: Vec::new(),
+            stage_args: Vec::new(),
+            colors: Vec::new(),
+            depth: None,
+            viewports: Vec::new(),
+            scissors: Vec::new(),
+            topology: 0,
+            blend: [1.0; 4],
+            stencil: 0,
+            index: None,
+            pass: None,
+            thread_counts: [0; 3],
+            vertex: [None; 16],
+            twin_uses: std::collections::HashMap::new(),
+            pending_twin_uses: Vec::new(),
+            texback_targets: Vec::new(),
+            pending_clears: Vec::new(),
+            pass_rpipe: None,
+            pass_formats: [0; 8],
+            pass_raster: None,
+            pass_vp_dirty: false,
+            pass_sc_dirty: false,
+            pass_blend_dirty: false,
+            pass_sref_dirty: false,
+            pass_vb_valid: 0,
+            cache_epoch: 0,
+            wrap_cache: [None; 8],
+            wrap_cache_next: 0,
+            root_cache: [None; 16],
+            root_cache_next: 0,
+        }
+    }
 }
 
 /// Root views by what went wrong (no wrap holds the address, its wrap ends
@@ -3668,6 +3712,38 @@ extern "system" fn clear_unordered_float(
     clear_unordered(this, cpu, values.cast(), true, count, rects);
 }
 
+/// Converts `ClearUnorderedAccessViewUint` channel values into float bits for
+/// non-integer Metal textures. UNORM/SNORM formats copy the low channel bits
+/// as normalized values (D3D12 spec), matching Metal's `texture::write(float4)`
+/// conversion back to fixed-point storage.
+fn uav_uint_clear_words(view_format: u64, vals: [u32; 4]) -> [u32; 4] {
+    match view_format {
+        format::mtl::A8_UNORM
+        | format::mtl::R8_UNORM
+        | format::mtl::RG8_UNORM
+        | format::mtl::RGBA8_UNORM
+        | format::mtl::RGBA8_UNORM_SRGB
+        | format::mtl::BGRA8_UNORM
+        | format::mtl::BGRA8_UNORM_SRGB => vals.map(|u| ((u & 0xff) as f32 / 255.0).to_bits()),
+        format::mtl::R8_SNORM | format::mtl::RG8_SNORM | format::mtl::RGBA8_SNORM => {
+            vals.map(|u| (((u as i8) as f32 / 127.0).clamp(-1.0, 1.0)).to_bits())
+        }
+        format::mtl::R16_UNORM | format::mtl::RG16_UNORM | format::mtl::RGBA16_UNORM => {
+            vals.map(|u| ((u & 0xffff) as f32 / 65535.0).to_bits())
+        }
+        format::mtl::R16_SNORM | format::mtl::RG16_SNORM | format::mtl::RGBA16_SNORM => {
+            vals.map(|u| (((u as i16) as f32 / 32767.0).clamp(-1.0, 1.0)).to_bits())
+        }
+        format::mtl::RGB10A2_UNORM => [
+            ((vals[0] & 0x3ff) as f32 / 1023.0).to_bits(),
+            ((vals[1] & 0x3ff) as f32 / 1023.0).to_bits(),
+            ((vals[2] & 0x3ff) as f32 / 1023.0).to_bits(),
+            ((vals[3] & 0x3) as f32 / 3.0).to_bits(),
+        ],
+        _ => vals.map(|u| (u as f32).to_bits()),
+    }
+}
+
 fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, count: u32, rects: *const RECT) {
     // SAFETY: four 32-bit values (null tolerated).
     let Some(&vals) = (unsafe { values.as_ref() }) else { return };
@@ -3828,7 +3904,7 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             Some(true) => 2,
         };
         let clear_vals = if !float && int_kind.is_none() {
-            vals.map(|u| (u as f32).to_bits())
+            uav_uint_clear_words(view_format, vals)
         } else {
             vals
         };
@@ -4351,5 +4427,43 @@ mod tests {
             assert_eq!(words[i], if i % 2 == 0 { 0x11223344 } else { 0x55667788 }, "word {i}");
         }
         m.release(buf.handle);
+    }
+
+    #[test]
+    fn recording_default_blend_factor_is_ones() {
+        assert_eq!(Recording::default().blend, [1.0; 4]);
+    }
+
+    #[test]
+    fn uav_uint_clear_words_normalizes_unorm_and_snorm_formats() {
+        let as_floats = |fmt: u64, vals: [u32; 4]| uav_uint_clear_words(fmt, vals).map(f32::from_bits);
+        assert_eq!(
+            as_floats(format::mtl::RGBA8_UNORM, [0, 1, 128, 0xffff_ffff]),
+            [0.0, 1.0 / 255.0, 128.0 / 255.0, 1.0]
+        );
+        assert_eq!(
+            as_floats(format::mtl::RGBA8_SNORM, [0, 0x7f, 0x80, 0xffff_ffff]),
+            [0.0, 1.0, -1.0, -1.0 / 127.0]
+        );
+        assert_eq!(
+            as_floats(format::mtl::RGBA16_UNORM, [0, 1, 32768, 0xffff]),
+            [0.0, 1.0 / 65535.0, 32768.0 / 65535.0, 1.0]
+        );
+        assert_eq!(
+            as_floats(format::mtl::RGBA16_SNORM, [0, 0x7fff, 0x8000, 0xffff]),
+            [0.0, 1.0, -1.0, -1.0 / 32767.0]
+        );
+        assert_eq!(
+            as_floats(format::mtl::RGB10A2_UNORM, [0, 511, 1023, 1]),
+            [0.0, 511.0 / 1023.0, 1.0, 1.0 / 3.0]
+        );
+        assert_eq!(
+            as_floats(format::mtl::RGB10A2_UNORM, [0, 0, 0, 3]),
+            [0.0, 0.0, 0.0, 1.0]
+        );
+        assert_eq!(
+            as_floats(format::mtl::R32_FLOAT, [0, 2, 5, 10]),
+            [0.0, 2.0, 5.0, 10.0]
+        );
     }
 }
