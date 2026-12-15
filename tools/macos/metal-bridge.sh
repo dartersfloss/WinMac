@@ -133,7 +133,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 33
+#define ABI 34
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -8752,7 +8752,7 @@ static NTSTATUS make_texture(void *p)
 
 // 10: a sampler that heaps can hold. Filters, address modes and the compare
 // function are MTLSampler* values; LOD clamps are float bits.
-struct sampler_args { u64 min, mag, mip, u, v, w, compare, anisotropy, lod_min, lod_max, border, normalized, ok, handle, resource_id; };
+struct sampler_args { u64 min, mag, mip, u, v, w, compare, reduction, anisotropy, lod_min, lod_max, border, normalized, ok, handle, resource_id; };
 static NTSTATUS make_sampler(void *p)
 {
     struct sampler_args *a = p;
@@ -8765,12 +8765,19 @@ static NTSTATUS make_sampler(void *p)
         d.tAddressMode = (MTLSamplerAddressMode)a->v;
         d.rAddressMode = (MTLSamplerAddressMode)a->w;
         d.compareFunction = (MTLCompareFunction)a->compare;
+        if (a->reduction) {
+            if (@available(macOS 26.0, *)) {
+                d.reductionMode = (MTLSamplerReductionMode)a->reduction;
+            }
+        }
         d.maxAnisotropy = a->anisotropy ? a->anisotropy : 1;
         float lod_min, lod_max;
         uint32_t bits = (uint32_t)a->lod_min;
         memcpy(&lod_min, &bits, 4);
         bits = (uint32_t)a->lod_max;
         memcpy(&lod_max, &bits, 4);
+        if (!(lod_min >= 0.0f)) lod_min = 0.0f;
+        if (!(lod_max >= lod_min)) lod_max = lod_min;
         d.lodMinClamp = lod_min;
         d.lodMaxClamp = lod_max;
         d.borderColor = (MTLSamplerBorderColor)a->border;

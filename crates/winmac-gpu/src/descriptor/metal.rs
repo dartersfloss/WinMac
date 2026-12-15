@@ -3952,7 +3952,13 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
     let filter = w[0];
     let linear = |bit: u32| u64::from(filter >> bit & 1);
     let anisotropic = filter & 0x40 != 0;
-    let comparison = filter & 0x180 == 0x80;
+    let reduction_kind = (filter >> 7) & 3;
+    let comparison = reduction_kind == 1;
+    let reduction = match reduction_kind {
+        2 => 1, // MTLSamplerReductionModeMinimum
+        3 => 2, // MTLSamplerReductionModeMaximum
+        _ => 0, // MTLSamplerReductionModeWeightedAverage
+    };
     // D3D12 address modes (wrap 1, mirror 2, clamp 3, border 4, mirror
     // once 5) as Metal's.
     let address = |m: u32| match m {
@@ -3973,15 +3979,41 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
     } else {
         0
     };
+    let min = if anisotropic { 1 } else { linear(4) };
+    let mag = if anisotropic { 1 } else { linear(2) };
+    // Metal: not mipmapped 0, nearest 1, linear 2.
+    let mut mip = 1 + linear(0);
+    // Metal ignores MTLSamplerReductionMode when mipFilter is Nearest/NotMipmapped
+    // or min/mag is Nearest. Promote linear min/mag reduction samplers (e.g.
+    // D3D12_FILTER_MINIMUM_MIN_MAG_LINEAR_MIP_POINT = 0x114) to Linear mipFilter
+    // so integer-LOD depth-pyramid reads honor hardware min/max reduction.
+    let promoted_mip = reduction != 0 && min == 1 && mag == 1 && mip != 2;
+    if promoted_mip {
+        mip = 2;
+    }
+    if reduction != 0 {
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
+            tracing::info!(
+                filter = format_args!("{filter:#x}"),
+                reduction,
+                min,
+                mag,
+                mip,
+                promoted_mip,
+                "metal: min/max reduction sampler"
+            );
+        }
+    }
     SamplerArgs {
-        min: if anisotropic { 1 } else { linear(4) },
-        mag: if anisotropic { 1 } else { linear(2) },
-        // Metal: not mipmapped 0, nearest 1, linear 2.
-        mip: 1 + linear(0),
+        min,
+        mag,
+        mip,
         u: address(w[1]),
         v: address(w[2]),
         w: address(w[3]),
         compare: if comparison { crate::pipeline::metal::compare(windows::Win32::Graphics::Direct3D12::D3D12_COMPARISON_FUNC(w[6] as i32)) } else { 0 },
+        reduction,
         anisotropy: if anisotropic { u64::from(w[5].clamp(1, 16)) } else { 1 },
         lod_min: u64::from(w[11]),
         lod_max: u64::from(w[12]),
@@ -3994,6 +4026,39 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
 #[cfg(test)]
 mod tests {
     use super::keeps_level_set;
+
+    #[test]
+    fn sampler_args_maps_reduction_modes() {
+        let mut w = [0u32; 13];
+        w[6] = 4; // D3D12_COMPARISON_FUNC_LESS_EQUAL -> MTLCompareFunctionLessEqual (3)
+        w[0] = 0x15; // standard linear
+        let std = super::sampler_args(&w);
+        assert_eq!((std.reduction, std.compare), (0, 0));
+
+        w[0] = 0x95; // comparison linear
+        let cmp = super::sampler_args(&w);
+        assert_eq!((cmp.reduction, cmp.compare), (0, 3));
+
+        w[0] = 0x115; // minimum reduction linear
+        let min = super::sampler_args(&w);
+        assert_eq!((min.reduction, min.compare), (1, 0));
+
+        w[0] = 0x195; // maximum reduction linear
+        let max = super::sampler_args(&w);
+        assert_eq!((max.reduction, max.compare, max.mip), (2, 0, 2));
+
+        w[0] = 0x114; // minimum reduction linear with point mip -> promoted to linear mip
+        let min_pt = super::sampler_args(&w);
+        assert_eq!((min_pt.reduction, min_pt.mip), (1, 2));
+
+        w[0] = 0x194; // maximum reduction linear with point mip -> promoted to linear mip
+        let max_pt = super::sampler_args(&w);
+        assert_eq!((max_pt.reduction, max_pt.mip), (2, 2));
+
+        w[0] = 0x14; // standard linear with point mip -> stays nearest mip
+        let std_pt = super::sampler_args(&w);
+        assert_eq!((std_pt.reduction, std_pt.mip), (0, 1));
+    }
 
     /// B8G8R8X8 textures (88, typeless 92, sRGB 93) are kept as BGRA8, whose fourth byte is not alpha:
     /// a shader view reads one there, as D3D12 does, also through a mapping that moves alpha.
