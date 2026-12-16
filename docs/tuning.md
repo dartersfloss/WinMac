@@ -148,6 +148,8 @@ On native Metal, a pipeline the title made for one colour format that draws into
 
 Hardware rays use `WINMAC_METAL_RT_OVERLAP=1` by default. Metal can run consecutive geometry preparation jobs together when they use the same pipeline and write disjoint ranges in the same private buffer. Set `WINMAC_METAL_RT_OVERLAP=0` to restore a barrier between jobs when comparing performance or troubleshooting rendering issues.
 
+Hardware rays size the triangle-positions pool (`WINMAC_METAL_RT_POSITIONS_MB`) to `256` MiB on Macs with 32 GB of memory or less and `512` MiB on Macs with more than 32 GB (such as 36 GB+ systems running Series X or full world density). Set `WINMAC_METAL_RT_POSITIONS_MB=<MiB>` explicitly to override.
+
 To profile the ray passes, set `WINMAC_METAL_GPU_TIMES=2 WINMAC_METAL_GPU_TIMES_ROWS=600 WINMAC_PROGRAM_NAMES=1` for both logged launches. Use a warm cache and the same view. Pick a program that runs once per rendered frame from the output of `tools/macos/score-compute.py --details` and pass its exact name as the marker.
 
 ```bash

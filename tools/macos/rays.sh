@@ -22,7 +22,15 @@ d WINMAC_METAL_RT_REFIT 1
 d WINMAC_METAL_RT_COPY 1
 d WINMAC_METAL_RT_COMPACT 1
 d WINMAC_METAL_RT_ORDERED 1
-d WINMAC_METAL_RT_POSITIONS_MB 256
+# 256 MiB overflows under Series X (~360 MiB peak) and full-density Series S (~276 MiB peak),
+# causing refused copies and black interiors (#230, #250). Scale to 512 MiB on Macs with >32 GiB RAM
+# while keeping 256 MiB on 16-32 GiB Macs. An explicit WINMAC_METAL_RT_POSITIONS_MB always wins.
+rt_pos_mb=256
+mem=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
+if [ "$mem" -gt 34359738368 ]; then
+  rt_pos_mb=512
+fi
+d WINMAC_METAL_RT_POSITIONS_MB "$rt_pos_mb"
 # The replacements taken: every program with a tracing replacement in shaders/replace (each <hash>.compute.views),
 # or, with RAYS_PLUS=1, every replacement there. WINMAC_SHADER_REPLACE=<hash>[,<hash>...] set before the launcher
 # names them yourself (needed with WINMAC_SHADER_REPLACE_DIR).
