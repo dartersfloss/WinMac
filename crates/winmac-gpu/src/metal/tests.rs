@@ -1786,6 +1786,18 @@ fn the_devices_memory_is_told_with_its_heap_pools() {
     m.release(held.handle);
 }
 
+fn expected_heap_mib(setting: Option<&str>) -> u64 {
+    setting.and_then(|s| s.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(256).clamp(32, 256)
+}
+
+#[test]
+fn buffer_heap_sizes_allow_intermediate_values() {
+    assert_eq!(expected_heap_mib(None), 256);
+    for (value, expected) in [("0", 256), ("1", 32), ("48", 48), ("64", 64), ("257", 256)] {
+        assert_eq!(expected_heap_mib(Some(value)), expected);
+    }
+}
+
 /// Shared buffer heaps (`WINMAC_METAL_BUF_HEAP_MB`, default 256 MiB, clamped
 /// 32..256 MiB): a 64 KiB-aligned buffer suballocates from `buf_heaps`, and
 /// once released an empty heap is returned when the governor target is below
@@ -1793,18 +1805,22 @@ fn the_devices_memory_is_told_with_its_heap_pools() {
 #[test]
 fn buffer_heaps_suballocate_and_reclaim_when_empty() {
     let Some(m) = bridge("buffer_heaps_suballocate_and_reclaim_when_empty") else { return };
+    let setting = std::env::var("WINMAC_METAL_BUF_HEAP_MB").ok();
+    let bytes = expected_heap_mib(setting.as_deref()) << 20;
+    let before = m.memory(0, true);
     let buf = m.new_buffer(64 << 10).expect("a 64 KiB shared buffer");
     let detail = m.memory(0, true);
-    assert!(detail.buf >= 32 << 20 && detail.buf % (32 << 20) == 0, "buf heap granule: {detail:?}");
+    assert!(detail.buf >= bytes && detail.buf % bytes == 0, "buf heap granule: {detail:?}");
     assert!(detail.buf_used >= 64 << 10, "held buffer in buf_heaps: {detail:?}");
-    if std::env::var("WINMAC_METAL_BUF_HEAP_MB").ok().as_deref() == Some("64") {
-        assert_eq!(detail.buf % (64 << 20), 0, "64 MiB buf heap granule: {detail:?}");
+    if before.buf == 0 {
+        // In isolation a single small allocation should create exactly one heap.
+        assert_eq!(detail.buf, bytes, "first buffer heap: {detail:?}");
     }
     m.release(buf.handle);
     let pressed = m.memory(1, true);
     assert!(pressed.pruned >= detail.pruned, "pruned monotonic: {pressed:?}");
-    if std::env::var("WINMAC_METAL_BUF_HEAP_MB").ok().as_deref() == Some("64") && pressed.buf_used == 0 {
-        assert_eq!(pressed.buf, 0, "empty 64 MiB buf heap reclaimed: {pressed:?}");
+    if pressed.buf_used == 0 {
+        assert_eq!(pressed.buf, 0, "empty buffer heap reclaimed: {pressed:?}");
     }
     m.memory(0, false);
 }
