@@ -83,17 +83,17 @@ WINMAC_WINE_ARM64=1 tools/macos/test-wine.sh -p winmac-gpu --lib
 
 ### Sharing caches with an existing Rosetta prefix
 
-By default, WinMac stores its shader translation cache (`shaders/`) and Metal pipeline archive (`metal/`) under `%LOCALAPPDATA%\winmac\cache` inside `WINEPREFIX`, so a new ARM64 prefix (`target/wineprefix-arm64-play-crossarch` or `target/wineprefix-arm64-play`) starts with a cold cache. In addition, the Metal bridge buckets compiled IR and `MTLBinaryArchive` batches under `metal-cache-v2-f<gpu_family>-c<converter_id>` keyed on `WINMAC_MSC_LIB`'s file size and mtime (Rosetta defaults to CrossOver's `x86_64`-only copy while ARM64 defaults to `/usr/local/lib/libmetalirconverter.dylib`).
+By default, WinMac stores its shader translation cache (`shaders/`), `early-pipelines.txt`, and Metal pipeline archive (`metal/`) under `%LOCALAPPDATA%\winmac\cache` inside `WINEPREFIX`. In addition, the Metal bridge buckets compiled IR and `MTLBinaryArchive` batches under `metal-cache-v2-f<gpu_family>-c<converter_id>` keyed on `WINMAC_MSC_LIB`'s file size and mtime (Rosetta defaults to CrossOver's `x86_64`-only copy while ARM64 defaults to `/usr/local/lib/libmetalirconverter.dylib`).
 
-To avoid cold-cache compilation stutters when switching from Rosetta:
-
-- **Reuse the arch-independent DXIL `shaders/` cache:** point `WINMAC_CACHE_DIR` at a shared folder outside the repository (or at your existing Rosetta prefix's `drive_c/users/<user>/AppData/Local/winmac/cache`), for example:
+- **Automatic APFS seeding (`setup-arm64.sh`):** When `setup-arm64.sh` initializes a fresh ARM64 prefix and finds an existing Rosetta cache under `target/wineprefix-play`, it automatically clones `shaders/`, `early-pipelines.txt`, and `metal/` via APFS copy-on-write (`cp -cR`, zero extra disk space; set `WINMAC_ARM64_SEED_CACHE=0` to skip). Re-running `setup-arm64.sh` leaves an already-populated ARM64 cache untouched and merges only new `early-pipelines.txt` lines from Rosetta.
+- **Prewarm ARM64 Metal archives from the seeded list:** run `WINMAC_WINE_ARM64=1 tools/macos/winmac.sh prebuild` (or **System → Prepare recent pipelines** in `WinMac.app`).
+- **Live sharing across Rosetta and ARM64:** point `WINMAC_CACHE_DIR` at a shared folder **outside the repository** (WinMac's asset policy rejects cache paths inside the checkout; `winmac.sh` automatically converts POSIX paths to Wine `Z:\...` paths for `winmac.exe`, and `metal-bridge.sh` reads `Z:\...` natively), and point both runtimes at the same universal (`x86_64`+`arm64`) `WINMAC_MSC_LIB` to share `MTLBinaryArchive` batches too:
   ```sh
-  WINMAC_WINE_ARM64=1 WINMAC_CACHE_DIR="$HOME/Library/Caches/winmac-shared-cache" \
+  WINMAC_WINE_ARM64=1 \
+  WINMAC_CACHE_DIR="$HOME/Library/Caches/winmac-shared-cache" \
+  WINMAC_MSC_LIB=/usr/local/lib/libmetalirconverter.dylib \
     tools/macos/repro-native.sh "/path/to/<title executable>.exe"
   ```
-- **Share compiled Metal `MTLBinaryArchive` batches too:** point both Rosetta and ARM64 at the same universal (`x86_64`+`arm64`) `WINMAC_MSC_LIB=/usr/local/lib/libmetalirconverter.dylib` along with the same `WINMAC_CACHE_DIR`.
-- **Prewarm pipelines offline:** run `WINMAC_WINE_ARM64=1 tools/macos/winmac.sh prebuild` (or **System → Prepare recent pipelines** in `WinMac.app`).
 
 ---
 
@@ -134,7 +134,8 @@ When staging GPTK 4.0 beta 4 manually (preserving Apple code signatures with `di
 | `WINE_SIGNED_LOADER` | Path to a pre-signed/notarized ARM64 `wine.app` (or `.zip` containing `wine.app`) used by `setup-arm64.sh` and `build-wine-arm64.sh` without requiring a local Apple Developer account |
 | `LMISXH_AKMOCL_EFLAGS=0` | Auto-set for ARM64 Wine (required by FEX-darwin on upstream Wine 12) |
 | `FEX_MULTIBLOCK=1`, `FEX_DISKCACHE=1`, `FEX_DISABLEL2CACHE=1`, `FEX_DISKCACHEMAXFILESIZE=4294967296` | Auto-set for ARM64 Wine; disabling FEX's L2 cache prevents 2,048-page cap thrashing on large executables |
-| `WINMAC_CACHE_DIR` | Override `%LOCALAPPDATA%\winmac\cache` to share the arch-independent DXIL shader cache (and, with a matching fat `WINMAC_MSC_LIB`, the `metal-cache-v2-*` pipeline archive) across Rosetta and ARM64 prefixes |
+| `WINMAC_CACHE_DIR` | Override `%LOCALAPPDATA%\winmac\cache` (must be outside the repository; `winmac.sh` normalizes POSIX paths to `Z:\...`) to share the arch-independent DXIL shader cache (and, with a matching fat `WINMAC_MSC_LIB`, the `metal-cache-v2-*` pipeline archive) across Rosetta and ARM64 prefixes |
+| `WINMAC_ARM64_SEED_CACHE=0` | Skip automatic APFS copy-on-write seeding of a fresh ARM64 prefix cache from `target/wineprefix-play` in `setup-arm64.sh` |
 
 ### Wine 12, FEX, and ARM64 Metal notes
 

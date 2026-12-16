@@ -172,6 +172,11 @@ else
 fi
 export WINEDEBUG="${WINEDEBUG:--all}"
 export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+# winmac.exe runs under Wine and expects a Windows path for WINMAC_CACHE_DIR,
+# while metal-bridge.sh converts Z:\... back to POSIX automatically.
+case "${WINMAC_CACHE_DIR:-}" in
+    /*) export WINMAC_CACHE_DIR="Z:$(printf '%s' "$WINMAC_CACHE_DIR" | tr '/' '\\')" ;;
+esac
 # Wine prefers raw HID for Sony pads, hiding them from XInput. Use SDL in our
 # dedicated play prefix only. Respect an existing explicit choice (including 0).
 if [ "$WINEPREFIX" = "$ROOT/target/wineprefix-play" ] &&

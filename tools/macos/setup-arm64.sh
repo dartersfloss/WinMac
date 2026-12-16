@@ -17,6 +17,69 @@ say() { print -P "%F{cyan}==>%f $*"; }
 warn() { print -P "%F{yellow}note:%f $*" >&2; }
 die() { print -P "%F{red}error:%f $*" >&2; exit 1; }
 
+seeded_rosetta_cache=0
+
+# Copy-on-write seed a fresh ARM64 prefix's WinMac cache from an existing
+# Rosetta prefix (target/wineprefix-play) so DXIL shaders/ and
+# early-pipelines.txt start warm without extra disk usage on APFS. On
+# already-populated ARM64 prefixes, never overwrite shaders/ or metal/, and
+# merge only missing lines into early-pipelines.txt.
+seed_cache_from_rosetta() {
+  local pfx="$1"
+  local rosetta_pfx="${2:-$ROOT/target/wineprefix-play}"
+  [[ ${WINMAC_ARM64_SEED_CACHE:-1} != 0 ]] || return 0
+  [[ -d $rosetta_pfx/drive_c/users ]] || return 0
+
+  local src="" cand=""
+  local preferred="$rosetta_pfx/drive_c/users/${USER}/AppData/Local/winmac/cache"
+  if [[ -d $preferred/shaders || -s $preferred/early-pipelines.txt ]]; then
+    src="$preferred"
+  else
+    for cand in "$rosetta_pfx"/drive_c/users/*/AppData/Local/winmac/cache(N/); do
+      [[ $cand == */Public/AppData/* ]] && continue
+      if [[ -d $cand/shaders || -s $cand/early-pipelines.txt ]]; then
+        src="$cand"
+        break
+      fi
+    done
+  fi
+  [[ -n $src ]] || return 0
+
+  local dst_user="$pfx/drive_c/users/${USER}"
+  if [[ ! -d $dst_user && -d $pfx/drive_c/users ]]; then
+    for cand in "$pfx"/drive_c/users/*(N/); do
+      [[ ${cand:t} == Public ]] && continue
+      dst_user="$cand"
+      break
+    done
+  fi
+  local dst="$dst_user/AppData/Local/winmac/cache"
+
+  if [[ ! -d $dst/shaders ]] || [[ -z "$(ls -A "$dst/shaders" 2>/dev/null)" ]]; then
+    mkdir -p "$dst"
+    cp -cR "$src/." "$dst/" 2>/dev/null || cp -R "$src/." "$dst/"
+    seeded_rosetta_cache=1
+    say "seeded ARM64 shader cache from Rosetta prefix (APFS clone: shaders/ and early-pipelines.txt)"
+  elif [[ -s $src/early-pipelines.txt ]]; then
+    local before=0 after=0 tmp=""
+    [[ -f $dst/early-pipelines.txt ]] && before=$(wc -l < "$dst/early-pipelines.txt" | tr -d ' ')
+    tmp="$(mktemp "$dst/early-pipelines.txt.XXXXXX")"
+    if [[ -f $dst/early-pipelines.txt ]]; then
+      awk '!seen[$0]++' "$dst/early-pipelines.txt" "$src/early-pipelines.txt" > "$tmp"
+    else
+      awk '!seen[$0]++' "$src/early-pipelines.txt" > "$tmp"
+    fi
+    mv "$tmp" "$dst/early-pipelines.txt"
+    after=$(wc -l < "$dst/early-pipelines.txt" | tr -d ' ')
+    if (( after > before )); then
+      seeded_rosetta_cache=1
+      say "merged $(( after - before )) new early-pipelines.txt entries from Rosetta prefix"
+    fi
+  fi
+}
+
+[[ ${WINMAC_SETUP_ARM64_SOURCE_ONLY:-0} != 1 ]] || return 0
+
 # 1. Machine and OS checks.
 [[ $(uname -m) == arm64 ]] || die "this needs an Apple Silicon Mac (M1 or newer)"
 macos_major="${$(sw_vers -productVersion)%%.*}"
@@ -362,9 +425,11 @@ configure_prefix() {
 if (( has_crossarch )); then
   say "configuring CrossArchitecture Wine prefix (target/wineprefix-arm64-play-crossarch)"
   configure_prefix "$ROOT/target/wineprefix-arm64-play-crossarch" "libcrossarchitecture.dll"
+  seed_cache_from_rosetta "$ROOT/target/wineprefix-arm64-play-crossarch"
 else
   say "configuring FEX Wine prefix (target/wineprefix-arm64-play)"
   configure_prefix "$ROOT/target/wineprefix-arm64-play" "xtajit64.dll"
+  seed_cache_from_rosetta "$ROOT/target/wineprefix-arm64-play"
   warn "FEX is ready now. To upgrade to Apple CrossArchitecture.framework later, download Game Porting Toolkit 4.0 beta 4+ from https://developer.apple.com/download/all/?q=game%20porting%20toolkit into ~/Downloads and re-run tools/macos/setup-arm64.sh."
 fi
 
@@ -404,6 +469,8 @@ else
 fi
 print "Start the title on Native ARM64 Wine + Native Metal with:"
 print "  WINMAC_WINE_ARM64=1 tools/macos/repro-native.sh \"/path/to/<the game's executable>.exe\""
-if [[ -d $ROOT/target/wineprefix-play ]]; then
-  print "Tip: to reuse an existing Rosetta shader cache instead of starting cold, pass WINMAC_CACHE_DIR (see docs/macos-arm64.md)."
+if (( seeded_rosetta_cache )); then
+  print "Tip: run 'WINMAC_WINE_ARM64=1 tools/macos/winmac.sh prebuild' (or System -> Prepare recent pipelines in WinMac.app) to pre-compile ARM64 Metal pipeline archives from the seeded Rosetta list."
+elif [[ -d $ROOT/target/wineprefix-play ]]; then
+  print "Tip: to share caches live between Rosetta and ARM64, set WINMAC_CACHE_DIR to a folder outside this checkout and point both at the same universal WINMAC_MSC_LIB (see docs/macos-arm64.md)."
 fi
