@@ -12,7 +12,7 @@ use std::fmt;
 
 use winmac_core::profile::{self, Profile};
 use winmac_game::profile as sec;
-use winmac_loader::{map_budget, probe_guard, resolution, stream_budget, time_step};
+use winmac_loader::{map_budget, probe_guard, resolution, stream_budget, time_step, upscaler};
 
 /// Where a table came from, for the start-up lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +137,21 @@ pub fn resolution(profile: Option<&Profile>) -> Result<(resolution::Table, Origi
         }))
     });
     choose(found, resolution::built_in)
+}
+
+/// `WINMAC_UPSCALER`, `WINMAC_RENDER_SCALE`, `WINMAC_RENDER_SIZE` (`winmac_loader::upscaler`).
+pub fn upscaler(profile: Option<&Profile>) -> Result<(upscaler::Table, Origin), String> {
+    let found = from_profile(profile, "upscaler", |p| {
+        Some(p.section::<sec::Upscaler>("upscaler")?.map(|s| upscaler::Table {
+            picker: code(s.picker),
+            picker_copy: code(s.picker_copy),
+            own_scale: code(s.own_scale),
+            own_scale_max: code(s.own_scale_max),
+            own_scale_clamp: code(s.own_scale_clamp),
+            ffx_scale: code(s.ffx_scale),
+        }))
+    });
+    choose(found, upscaler::built_in)
 }
 
 /// `WINMAC_STREAM_BUDGET` (`winmac_loader::stream_budget`): the pager's
@@ -864,6 +879,22 @@ arena = "arena"
         assert_eq!(t.modes, vec![(1280, 720), (1920, 1080)]);
         let bad = Profile::parse(&text.replace("modes", "sizes"), Path::new("p.toml")).unwrap();
         assert!(resolution(Some(&bad)).unwrap_err().contains("[resolution]"));
+    }
+
+    #[test]
+    fn the_upscaler_table_comes_from_the_profile_else_built_in() {
+        let none = Profile::parse("format = 1\n[image]\nunverified = true\n", Path::new("p.toml")).unwrap();
+        assert_eq!(upscaler(Some(&none)), Ok((winmac_loader::upscaler::built_in(), Origin::BuiltIn)));
+        let text = "format = 1\n[image]\nunverified = true\n[upscaler]\n\
+                    picker = { rva = 0x10, bytes = [1, 2] }\npicker_copy = { rva = 0x20, bytes = [3] }\n\
+                    own_scale = { rva = 0x30, bytes = [4] }\nown_scale_max = { rva = 0x40, bytes = [5] }\n\
+                    own_scale_clamp = { rva = 0x50, bytes = [6] }\nffx_scale = { rva = 0x60, bytes = [7] }\n";
+        let p = Profile::parse(text, Path::new("p.toml")).unwrap();
+        let (t, origin) = upscaler(Some(&p)).unwrap();
+        assert_eq!(origin, Origin::Profile);
+        assert_eq!((t.picker, t.ffx_scale), ((0x10, vec![1, 2]), (0x60, vec![7])));
+        let bad = Profile::parse(&text.replace("ffx_scale", "bad_key"), Path::new("p.toml")).unwrap();
+        assert!(upscaler(Some(&bad)).unwrap_err().contains("[upscaler]"));
     }
 
     #[test]
