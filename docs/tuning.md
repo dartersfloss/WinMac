@@ -275,6 +275,10 @@ modes = [[1280, 720], [1664, 936], [1920, 1080]]                           # the
 
 The run checks that each place holds those instructions and compares every byte before it writes any; one that differs leaves the title as it is (`resolution not applied`, with the reason). The start-up lines say which profile was read (`title profile`) and what came of it (`resolution on: the title's output is 1280x720`).
 
+### Virtual-4K UI scaling (`WINMAC_VIRTUAL_4K_UI`)
+
+- **`WINMAC_VIRTUAL_4K_UI=1`** *(default `0`, off)*: When `WINMAC_OUTPUT` sets a non-4K display mode (such as `2560x1440` or `1920x1080`), applies an atomic 14-site in-place x86-64 guest patch (`crates/winmac-loader/src/virtual_ui.rs`) that keeps Scaleform UI layout in virtual 3840×2160, rescales `Movie::SetViewport` into the physical output size (`Viewport::Scale = 3840.0 / width`), and converts pause-map cursor, hit-testing, world-unproject, and GPU picking coordinates between virtual 4K and physical output pixels. Works identically under both Rosetta and native ARM64/ARM64EC Wine. Site offsets can be overridden via an optional `[virtual_ui]` section in a title profile.
+
 **After adding replacement shaders, build WinMac again.** Shader sources (`<hash>.<stage>.hlsl`) in the folder `WINMAC_SHADERS_DIR` names are compiled only when WinMac is built, into `target/shader-replace`. Run `./setup.sh` again (finished steps are skipped) or `tools/macos/winmac.sh --version`, then start the game. A folder of compiled replacements (`.dxil` with their `.views` files) named by `WINMAC_SHADER_REPLACE_DIR` needs no build; give it as a `Z:\...` path, and name the programs to replace with `WINMAC_SHADER_REPLACE=<hash>,<hash>,...` (the launcher lists them by itself only from `shaders/replace`).
 
 ---

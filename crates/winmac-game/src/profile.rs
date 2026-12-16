@@ -415,3 +415,27 @@ pub struct Resolution {
     /// The sizes the title has a display mode for, `[width, height]`.
     pub modes: Vec<[u32; 2]>,
 }
+
+/// `[virtual_ui]` (`WINMAC_VIRTUAL_4K_UI=1`): the 14 sites that keep UI layout
+/// in virtual 3840x2160 and rescale viewports and pause-map coordinates into
+/// a non-4K `WINMAC_OUTPUT` size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VirtualUi {
+    pub ui_res_w: Code,
+    pub ui_res_h: Code,
+    pub ui_res_wh: Code,
+    pub ui_grc_vp: Code,
+    pub ui_map_check: Code,
+    pub ui_w2s_norm: Code,
+    pub sf_vp_tramp: Code,
+    pub sf_vp_call: Code,
+    pub map_hit_tramp: Code,
+    pub map_blip_hit_call: Code,
+    pub map_cursor_world: Code,
+    pub map_px_to_norm: Code,
+    pub map_set_cursor_px: Code,
+    pub map_hit_region_px: Code,
+    /// Target RVA for normalized pause-map unprojection (`MapNormToWorld`).
+    pub map_norm_to_world: u32,
+}

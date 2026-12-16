@@ -448,10 +448,31 @@ pub fn run(
         };
         if let Some((table, origin, (w, h))) = standard {
             match winmac_loader::resolution::patch(image.base() as u64, w, h, &table) {
-                Ok(()) => println!(
-                    "resolution     on: the title's output is {w}x{h} ({}, {origin})",
-                    winmac_loader::resolution::SWITCH
-                ),
+                Ok(()) => {
+                    println!(
+                        "resolution     on: the title's output is {w}x{h} ({}, {origin})",
+                        winmac_loader::resolution::SWITCH
+                    );
+                    if winmac_loader::virtual_ui::wanted(
+                        std::env::var(winmac_loader::virtual_ui::SWITCH).ok().as_deref(),
+                        (w, h),
+                    ) {
+                        match crate::tables::virtual_ui(None) {
+                            Ok((vui_table, vui_origin)) => {
+                                match winmac_loader::virtual_ui::patch(image.base() as u64, w, h, &vui_table) {
+                                    Ok(()) => println!(
+                                        "virtual ui     on: virtual {}x{} UI scaled to {w}x{h} ({}, {vui_origin})",
+                                        winmac_loader::virtual_ui::VIRTUAL_W,
+                                        winmac_loader::virtual_ui::VIRTUAL_H,
+                                        winmac_loader::virtual_ui::SWITCH
+                                    ),
+                                    Err(why) => println!("virtual ui     not applied: {why} ({vui_origin})"),
+                                }
+                            }
+                            Err(why) => println!("virtual ui     not applied: {why}"),
+                        }
+                    }
+                }
                 Err(why) => println!("resolution     not applied: {why} ({origin})"),
             }
         } else if let Some((w, h)) = winmac_ultrawide::parse_res(&asked) {
