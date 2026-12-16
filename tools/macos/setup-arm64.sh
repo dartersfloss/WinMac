@@ -32,12 +32,12 @@ seed_cache_from_rosetta() {
 
   local src="" cand=""
   local preferred="$rosetta_pfx/drive_c/users/${USER}/AppData/Local/winmac/cache"
-  if [[ -d $preferred/shaders || -s $preferred/early-pipelines.txt ]]; then
+  if [[ -d $preferred/shaders || -d $preferred/metal || -s $preferred/early-pipelines.txt ]]; then
     src="$preferred"
   else
     for cand in "$rosetta_pfx"/drive_c/users/*/AppData/Local/winmac/cache(N/); do
       [[ $cand == */Public/AppData/* ]] && continue
-      if [[ -d $cand/shaders || -s $cand/early-pipelines.txt ]]; then
+      if [[ -d $cand/shaders || -d $cand/metal || -s $cand/early-pipelines.txt ]]; then
         src="$cand"
         break
       fi
@@ -55,12 +55,25 @@ seed_cache_from_rosetta() {
   fi
   local dst="$dst_user/AppData/Local/winmac/cache"
 
-  if [[ ! -d $dst/shaders ]] || [[ -z "$(ls -A "$dst/shaders" 2>/dev/null)" ]]; then
-    mkdir -p "$dst"
-    cp -cR "$src/." "$dst/" 2>/dev/null || cp -R "$src/." "$dst/"
+  # Shader data, Metal archives and pipeline history can warm independently.
+  # Only seed empty directories. Never copy the entire Rosetta cache.
+  local part
+  local -a entries
+  for part in shaders metal; do
+    [[ -d $src/$part && ! -L $dst/$part ]] || continue
+    # Y1 stops at the first entry, including dotfiles with D.
+    entries=("$src/$part"/*(NDY1))
+    (( ${#entries} )) || continue
+    entries=("$dst/$part"/*(NDY1))
+    (( ${#entries} == 0 )) || continue
+    mkdir -p "$dst/$part"
+    cp -cnR "$src/$part/." "$dst/$part/" 2>/dev/null || cp -nR "$src/$part/." "$dst/$part/"
     seeded_rosetta_cache=1
-    say "seeded ARM64 shader cache from Rosetta prefix (APFS clone: shaders/ and early-pipelines.txt)"
-  elif [[ -s $src/early-pipelines.txt ]]; then
+    say "seeded ARM64 $part/ from Rosetta prefix"
+  done
+
+  if [[ -s $src/early-pipelines.txt ]]; then
+    mkdir -p "$dst"
     local before=0 after=0 tmp=""
     [[ -f $dst/early-pipelines.txt ]] && before=$(wc -l < "$dst/early-pipelines.txt" | tr -d ' ')
     tmp="$(mktemp "$dst/early-pipelines.txt.XXXXXX")"

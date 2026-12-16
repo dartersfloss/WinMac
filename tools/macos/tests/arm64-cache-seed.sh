@@ -68,4 +68,33 @@ seeded_rosetta_cache=0
 seed_cache_from_rosetta "$arm64" "$rosetta" > /dev/null
 (( seeded_rosetta_cache == 0 )) || fail "expected no-op when early-pipelines.txt already up to date"
 
+# 7. A partially warm cache can have Metal archives and pipeline history
+# even when shaders/ is empty. Seeding must not replace either one.
+partial="$TMP/partial prefix"
+partial_cache="$partial/drive_c/users/${USER}/AppData/Local/winmac/cache"
+archive="metal/metal-cache-v2-f1009-c0/pipelines-0.metallib"
+mkdir -p "$partial_cache/shaders" "$partial_cache/${archive:h}"
+print -r -- "arm64-archive" > "$partial_cache/$archive"
+printf 'pipe-local\npipe-2\n' > "$partial_cache/early-pipelines.txt"
+print -r -- "local-only" > "$rosetta_cache/unrelated"
+seeded_rosetta_cache=0
+seed_cache_from_rosetta "$partial" "$rosetta" > /dev/null
+[[ "$(cat "$partial_cache/$archive")" == "arm64-archive" ]] || fail "partial seed replaced ARM64 archive"
+[[ "$(cat "$partial_cache/early-pipelines.txt")" == $'pipe-local\npipe-2\npipe-1\npipe-3' ]] || fail "partial seed lost pipeline history"
+[[ "$(cat "$partial_cache/shaders/a.bin")" == "dxil-a" ]] || fail "empty shaders not seeded"
+[[ ! -e "$partial_cache/unrelated" ]] || fail "copied unrelated cache files"
+(( seeded_rosetta_cache == 1 )) || fail "expected partial seed"
+
+# 8. Only Metal is available at the source and only shaders at the destination.
+metal_only="$TMP/metal-only"
+metal_cache="$metal_only/drive_c/users/${USER}/AppData/Local/winmac/cache"
+mkdir -p "$metal_cache/${archive:h}"
+print -r -- "new-archive" > "$metal_cache/$archive"
+mv "$partial_cache/metal" "$TMP/previous-metal"
+seeded_rosetta_cache=0
+seed_cache_from_rosetta "$partial" "$metal_only" > /dev/null
+[[ "$(cat "$partial_cache/$archive")" == "new-archive" ]] || fail "missing Metal archive not seeded"
+[[ "$(cat "$partial_cache/shaders/a.bin")" == "dxil-a" ]] || fail "partial seed replaced shaders"
+(( seeded_rosetta_cache == 1 )) || fail "expected Metal seed"
+
 print "arm64-cache-seed.sh: ok"
