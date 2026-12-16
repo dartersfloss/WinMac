@@ -625,8 +625,15 @@ measurement of time blocked on compilation.
 - **`WINMAC_MTL4_RT_SPLIT`** *(default `0`, disabled)*: Optionally splits
   compute encoders after N indirect compute dispatches to aid debugging
   long-running IOGPU command buffers.
+- **`WINMAC_MTL4_FX`** *(default `1` when `WINMAC_METAL4_CMD=1`)*: Encodes
+  `MTL4FXTemporalScaler`, `MTL4FXSpatialScaler`, and
+  `MTL4FXFrameInterpolator` inline on the Metal 4 command queue (eliminating
+  cross-queue handoffs during upscaling and presentation, while keeping
+  `WINMAC_FSR4=1` on its shared-event Metal 3 bridge). Set `WINMAC_MTL4_FX=0`
+  to force the Metal 3 MetalFX fallback for A/B testing.
 - **Note on `WINMAC_METAL_GPU_TIMES` with `WINMAC_METAL4_CMD=1`:** Metal 4
   `MTL4CounterHeap` timestamps (`writeTimestampIntoHeap:`) drain prior GPU work
   in the command buffer; use `WINMAC_METAL_GPU_TIMES=1..4` for pass attribution
   and leave it off (`0`) when benchmarking frame rate.
+
 

@@ -2255,7 +2255,115 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     want.out_h = out_h;
                     want.cfg_flags = (uint64_t)((auto_exp ? 1u : 0u) | (disp_mv ? 2u : 0u) | (jit_mv ? 4u : 0u) | (dyn_res ? 8u : 0u) | (use_reactive ? 16u : 0u));
                     int just_created = 0;
-                    if (!mfx_temporal || memcmp(&mfx_temporal_k, &want, sizeof(want)) != 0) {
+                    int want_fsr4 = 0;
+#ifdef WINMAC_HAVE_FSR4
+                    want_fsr4 = fsr4_requested() && !atomic_load(&fsr4_failed);
+#endif
+                    // Prefer inline MTL4FXTemporalScaler (zero cross-queue hops) unless FSR 4 is requested.
+#if WINMAC_HAVE_MTL4FX
+                    if (!want_fsr4 && mtl4_fx_enabled()) {
+                        id<MTL4FXTemporalScaler> ts4 = (id<MTL4FXTemporalScaler>)mtl4_get_temporal_scaler(want, &cb_retain, &just_created);
+                        if (ts4) {
+                            MTLTextureUsage req_reactive = 0;
+                            if (use_reactive) {
+                                if ([ts4 respondsToSelector:@selector(reactiveMaskTextureUsage)]) {
+                                    req_reactive = ((MTLTextureUsage (*)(id, SEL))objc_msgSend)(ts4, @selector(reactiveMaskTextureUsage));
+                                } else if ([ts4 respondsToSelector:@selector(reactiveTextureUsage)]) {
+                                    req_reactive = ((MTLTextureUsage (*)(id, SEL))objc_msgSend)(ts4, @selector(reactiveTextureUsage));
+                                }
+                            }
+                            int usage_ok = ((color_view.usage & ts4.colorTextureUsage) == ts4.colorTextureUsage)
+                                && ((depth_tex.usage & ts4.depthTextureUsage) == ts4.depthTextureUsage)
+                                && ((motion_tex.usage & ts4.motionTextureUsage) == ts4.motionTextureUsage)
+                                && (!use_reactive || (reactive_tex.usage & req_reactive) == req_reactive);
+                            if (!cb_retain) cb_retain = [NSMutableArray new];
+                            id<MTLTexture> out_tex = usage_ok ? ensure_mfx_out(out_w, out_h, ts4.outputTextureUsage, cb_retain) : nil;
+                            if (out_tex) {
+                                id<MTLTexture> exp_r16 = nil;
+                                if (!auto_exp) {
+                                    if (!title_wants_auto && exp_tex) {
+                                        if (exp_tex.pixelFormat == MTLPixelFormatR16Float) {
+                                            exp_r16 = exp_tex;
+                                        } else {
+                                            exp_r16 = ensure_mfx_exp();
+                                            id<MTLComputePipelineState> ep = mfx_finish_pipeline(2);
+                                            if (exp_r16 && ep) {
+                                                M4_PREP_DISPATCH();
+                                                if (ok) {
+                                                    if (compute_dirty) {
+                                                        [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                                                     visibilityOptions:MTL4VisibilityOptionDevice];
+                                                    }
+                                                    [ce4 setComputePipelineState:ep];
+                                                    M4_RESET_C();
+                                                    [at_c setTexture:exp_tex.gpuResourceID atIndex:0];
+                                                    [at_c setTexture:exp_r16.gpuResourceID atIndex:1];
+                                                    [ce4 dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                                                    ce4_stages_dirty |= MTLStageDispatch;
+                                                    compute_dirty = 1;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        exp_r16 = unit_exp;
+                                    }
+                                }
+                                M4_END_CE4();
+                                M4_END_R4();
+                                ts4.colorTexture = color_view;
+                                ts4.depthTexture = depth_tex;
+                                ts4.motionTexture = motion_tex;
+                                ts4.outputTexture = out_tex;
+                                ts4.exposureTexture = auto_exp ? nil : exp_r16;
+                                ts4.reactiveMaskTexture = use_reactive ? reactive_tex : nil;
+                                ts4.inputContentWidth = in_w;
+                                ts4.inputContentHeight = in_h;
+                                ts4.jitterOffsetX = (isfinite(jx) ? jx : 0.0f) * env_j_sign_x;
+                                ts4.jitterOffsetY = (isfinite(jy) ? jy : 0.0f) * env_j_sign_y;
+                                ts4.motionVectorScaleX = (isfinite(mvx) ? mvx : 1.0f) * env_mv_sign_x;
+                                ts4.motionVectorScaleY = (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y;
+                                ts4.depthReversed = (uflags & 0x8ull) != 0 ? YES : NO;
+                                ts4.preExposure = (isfinite(pre_exp) && pre_exp > 0.0f) ? pre_exp : 1.0f;
+                                ts4.reset = (reset || just_created) ? YES : NO;
+                                ts4.fence = mtl4_rfence_armed ? mtl4_rfence : mtl4_fence;
+                                if (gt4_heap && gt_n < GT_MAX) {
+                                    [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n)];
+                                    gt_cur = &gt_rec[gt_n]; memset(gt_cur, 0, sizeof(*gt_cur)); M4_GT_PRE();
+                                    gt_cur->kind = 0; gt_cur->calls = 1;
+                                    gt_cur->pipe = GT_MFX_TEMPORAL; gt_cur->pipes = 1; gt_cur->last_pipe = GT_MFX_TEMPORAL;
+                                }
+                                [ts4 encodeToCommandBuffer:cb4];
+                                if (gt4_heap && gt_cur) {
+                                    [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n + 1)];
+                                    gt_n++; gt_cur = NULL;
+                                }
+                                mtl4_need_queue_bar = 1;
+                                mtl4_rfence_armed = 0;
+                                mtl4_last_was_render = 0;
+                                id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
+                                if (fp) {
+                                    struct mfx_finish_args fa = { out_w, out_h, use_sharp, 0.0f };
+                                    M4_PREP_DISPATCH();
+                                    if (ok) {
+                                        [ce4 setComputePipelineState:fp];
+                                        M4_RESET_C();
+                                        [at_c setTexture:out_tex.gpuResourceID atIndex:0];
+                                        [at_c setTexture:dst_tex.gpuResourceID atIndex:1];
+                                        [at_c setAddress:M4_TLAB(&fa, sizeof(fa)) atIndex:0];
+                                        [ce4 dispatchThreadgroups:MTLSizeMake((out_w + 7) / 8, (out_h + 7) / 8, 1)
+                                            threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                                        [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                                     visibilityOptions:MTL4VisibilityOptionDevice];
+                                        ce4_stages_dirty |= MTLStageDispatch;
+                                        compute_dirty = 0;
+                                        did_mfx = 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+#endif
+                    if (!did_mfx && (!mfx_temporal || memcmp(&mfx_temporal_k, &want, sizeof(want)) != 0)) {
                         if (mfx_temporal) {
                             if (!cb_retain) cb_retain = [NSMutableArray new];
                             [cb_retain addObject:mfx_temporal];
@@ -2269,7 +2377,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             mfx_remember(want);
                         }
                     }
-                    if (mfx_temporal) {
+                    if (!did_mfx && mfx_temporal) {
                         MTLTextureUsage req_reactive = 0;
                         if (use_reactive) {
                             if ([mfx_temporal respondsToSelector:@selector(reactiveMaskTextureUsage)]) {
@@ -2494,7 +2602,58 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     want.in_w = color_view.width; want.in_h = color_view.height;
                     want.out_w = out_w; want.out_h = out_h;
                     want.mode = cm;
-                    if (!mfx_spatial || memcmp(&mfx_spatial_k, &want, sizeof(want)) != 0) {
+#if WINMAC_HAVE_MTL4FX
+                    if (mtl4_fx_enabled()) {
+                        id<MTL4FXSpatialScaler> ss4 = (id<MTL4FXSpatialScaler>)mtl4_get_spatial_scaler(want, &cb_retain);
+                        if (ss4 && (color_view.usage & ss4.colorTextureUsage) == ss4.colorTextureUsage) {
+                            if (!cb_retain) cb_retain = [NSMutableArray new];
+                            id<MTLTexture> out_tex = ensure_mfx_out(out_w, out_h, ss4.outputTextureUsage, cb_retain);
+                            if (out_tex) {
+                                M4_END_CE4();
+                                M4_END_R4();
+                                ss4.colorTexture = color_view;
+                                ss4.outputTexture = out_tex;
+                                ss4.inputContentWidth = in_w;
+                                ss4.inputContentHeight = in_h;
+                                ss4.fence = mtl4_rfence_armed ? mtl4_rfence : mtl4_fence;
+                                if (gt4_heap && gt_n < GT_MAX) {
+                                    [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n)];
+                                    gt_cur = &gt_rec[gt_n]; memset(gt_cur, 0, sizeof(*gt_cur)); M4_GT_PRE();
+                                    gt_cur->kind = 0; gt_cur->calls = 1;
+                                    gt_cur->pipe = GT_MFX_SPATIAL; gt_cur->pipes = 1; gt_cur->last_pipe = GT_MFX_SPATIAL;
+                                }
+                                [ss4 encodeToCommandBuffer:cb4];
+                                if (gt4_heap && gt_cur) {
+                                    [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n + 1)];
+                                    gt_n++; gt_cur = NULL;
+                                }
+                                mtl4_need_queue_bar = 1;
+                                mtl4_rfence_armed = 0;
+                                mtl4_last_was_render = 0;
+                                id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
+                                if (fp) {
+                                    struct mfx_finish_args fa = { out_w, out_h, use_sharp, 0.0f };
+                                    M4_PREP_DISPATCH();
+                                    if (ok) {
+                                        [ce4 setComputePipelineState:fp];
+                                        M4_RESET_C();
+                                        [at_c setTexture:out_tex.gpuResourceID atIndex:0];
+                                        [at_c setTexture:dst_tex.gpuResourceID atIndex:1];
+                                        [at_c setAddress:M4_TLAB(&fa, sizeof(fa)) atIndex:0];
+                                        [ce4 dispatchThreadgroups:MTLSizeMake((out_w + 7) / 8, (out_h + 7) / 8, 1)
+                                            threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                                        [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                                     visibilityOptions:MTL4VisibilityOptionDevice];
+                                        ce4_stages_dirty |= MTLStageDispatch;
+                                        compute_dirty = 0;
+                                        did_mfx = 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+#endif
+                    if (!did_mfx && (!mfx_spatial || memcmp(&mfx_spatial_k, &want, sizeof(want)) != 0)) {
                         if (mfx_spatial) {
                             if (!cb_retain) cb_retain = [NSMutableArray new];
                             [cb_retain addObject:mfx_spatial];
@@ -2509,7 +2668,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         mfx_spatial = [sd newSpatialScalerWithDevice:device];
                         if (mfx_spatial) mfx_spatial_k = want;
                     }
-                    if (mfx_spatial && (color_view.usage & mfx_spatial.colorTextureUsage) == mfx_spatial.colorTextureUsage) {
+                    if (!did_mfx && mfx_spatial && (color_view.usage & mfx_spatial.colorTextureUsage) == mfx_spatial.colorTextureUsage) {
                         if (!cb_retain) cb_retain = [NSMutableArray new];
                         id<MTLTexture> out_tex = ensure_mfx_out(out_w, out_h, mfx_spatial.outputTextureUsage, cb_retain);
                         if (out_tex) {

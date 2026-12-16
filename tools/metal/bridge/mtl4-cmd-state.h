@@ -770,6 +770,8 @@ static id mtl4_make_arg_table(NSUInteger bufs, NSUInteger texs, NSUInteger samps
     return at;
 }
 
+static void mtl4_fx_init(void);
+
 static void mtl4_cmd_init(void)
 {
     if (!mtl4_cmd_enabled() || !device) return;
@@ -839,9 +841,10 @@ static void mtl4_cmd_init(void)
         mtl4_xev = xev;
         mtl4_fence = f4;
         mtl4_rfence = rf4;
+        mtl4_fx_init();
         mtl4_cmd_is_active = 1;
-        fprintf(stderr, "winmac_metal: Metal 4 command path active (WINMAC_METAL4_CMD=1, ring=%d, tbdr=%d, coalesce=%d, gpu_times=%d)\n",
-                MTL4_CMD_RING, mtl4_tbdr_pipe_on(), mtl4_blit_coalesce_mode(), gt_env_level());
+        fprintf(stderr, "winmac_metal: Metal 4 command path active (WINMAC_METAL4_CMD=1, ring=%d, tbdr=%d, coalesce=%d, gpu_times=%d, fx4=%d)\n",
+                MTL4_CMD_RING, mtl4_tbdr_pipe_on(), mtl4_blit_coalesce_mode(), gt_env_level(), mtl4_fx_enabled());
     } else {
         fprintf(stderr, "winmac_metal: WINMAC_METAL4_CMD=1 requires macOS 26+; using Metal 3\n");
     }

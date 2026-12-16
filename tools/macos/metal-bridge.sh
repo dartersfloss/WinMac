@@ -576,8 +576,14 @@ static void make_resident(id<MTLAllocation> allocation)
 
 static int mtl4_cmd_active(void);
 static void mtl4_cmd_init(void);
+static int mtl4_fx_enabled(void);
 static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb);
 static void mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb);
+struct present_args;
+static BOOL present_mtl4_body(
+    struct present_args *a, id<CAMetalDrawable> drawable, id<CAMetalDrawable> drawable_interp,
+    id<MTLTexture> target, BOOL fit, MTLViewport viewport, id<MTLRenderPipelineState> pipeline,
+    u64 start, u64 before_fg, u64 before_real, u64 real_ns);
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
@@ -2862,6 +2868,13 @@ static NTSTATUS present(void *p)
         // be committed in the order its fence waits were encoded, or one
         // waits for an update committed after it and the queue stalls.
         pthread_mutex_lock(&submit_lock);
+        if (mtl4_cmd_active() && mtl4_fx_enabled() && !fg_project_enabled
+            && !replay_request(a->frame) && !frame_levels_on()) {
+            if (present_mtl4_body(a, drawable, drawable_interp, target, fit, viewport,
+                                  pipeline, start, before_fg, before_real, real_ns)) {
+                return 0;
+            }
+        }
         id<MTLTexture> src = a->texture ? OBJ(a->texture) : nil;
         int filter = pipeline ? present_filter() : 0;
         id<MTLTexture> present_src = src;
@@ -6391,6 +6404,7 @@ static inline void bind_compute_args(id<MTLComputeCommandEncoder> encoder, const
 }
 
 #include "mtl4-cmd-state.h"
+#include "mtl4-fx.h"
 #include "mtl4-cmd-submit.h"
 
 static NTSTATUS submit(void *p)
