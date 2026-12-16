@@ -574,6 +574,11 @@ static void make_resident(id<MTLAllocation> allocation)
     res_kick();
 }
 
+static int mtl4_cmd_active(void);
+static void mtl4_cmd_init(void);
+static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb);
+static void mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb);
+
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
 // `cache`: the folder for the shader cache (a POSIX path; empty: none unless the environment names one).
@@ -613,6 +618,7 @@ static NTSTATUS init(void *p)
             a->cache[sizeof a->cache - 1] = 0;
             prebuild_init_flag = (a->flags & 2) != 0;
             init_cache(a->cache, !(a->flags & 1));
+            mtl4_cmd_init();
 #if WINMAC_HAVE_MFX_FG
             if (@available(macOS 26.0, *)) {
                 const char *opt = getenv("WINMAC_METALFX_FG_PROJECT");
@@ -2165,6 +2171,7 @@ static NTSTATUS panel(void *p)
             if (!t) return 0;
             [t replaceRegion:MTLRegionMake2D(0, 0, a->width, a->height) mipmapLevel:0
                    withBytes:(const void *)(uintptr_t)a->pixels bytesPerRow:a->pitch];
+            make_resident(t);
             if (!panel_tex[a->slot]) panels_shown++;
             panel_tex[a->slot] = t;
             panel_place[a->slot] = a->place;
@@ -2986,6 +2993,7 @@ static NTSTATUS present(void *p)
                                 float fov_d = (clean && isfinite(fg_snap_fov) && fg_snap_fov > 0.0f && fg_snap_fov < 180.0f) ? fg_snap_fov : 60.0f;
 
                                 id<MTLCommandBuffer> cb_interp = [queue commandBuffer];
+                                mtl4_sync_to_m3(cb_interp);
                                 if (!split) {
                                     id<MTLBlitCommandEncoder> fg_blit = [cb_interp blitCommandEncoder];
                                     [fg_blit waitForFence:fence];
@@ -3214,6 +3222,7 @@ static NTSTATUS present(void *p)
             fg_need_reset = 1;
         }
         id<MTLCommandBuffer> commands = [queue commandBuffer];
+        mtl4_sync_to_m3(commands);
         // The first frame of a history: the presented picture is kept as the frame before the next.
         if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && present_src != nil, 0)) {
             os_unfair_lock_lock(&residency_lock);
@@ -3313,6 +3322,7 @@ static NTSTATUS present(void *p)
         if (before_fg) pace_display(drawable, a->frame, 0);
         if (fg_paced_real) [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
         else [commands presentDrawable:drawable];
+        mtl4_sync_from_m3(commands);
         commit_timed(commands);
         if (lv_frame) cap_present(lv_next - 1);
         pthread_mutex_unlock(&submit_lock);
@@ -4944,6 +4954,7 @@ static id<MTLBuffer> sync_depth_scratch_buf(u64 bytes, NSMutableArray * __strong
     if (want < (1ull << 20)) want = 1ull << 20;
     id<MTLBuffer> next = [device newBufferWithLength:want options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
     if (!next) return nil;
+    make_resident(next);
     if (buf) {
         if (!*keep) *keep = [NSMutableArray new];
         [*keep addObject:buf];
@@ -4964,6 +4975,7 @@ static id<MTLBuffer> rect_expand_scratch_buf(u64 bytes, NSMutableArray * __stron
     if (want < (1ull << 20)) want = 1ull << 20;
     id<MTLBuffer> next = [device newBufferWithLength:want options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
     if (!next) return nil;
+    make_resident(next);
     if (buf) {
         if (!*keep) *keep = [NSMutableArray new];
         [*keep addObject:buf];
@@ -5594,8 +5606,8 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
     dispatch_once(&once, ^{
         ambient_cells = [device newBufferWithLength:(2 * 2304 + 2 + 2 * 144) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         ambient_points = [device newBufferWithLength:160 * 90 * 48 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-        if (ambient_cells) memset(ambient_cells.contents, 0, ambient_cells.length);
-        if (ambient_points) memset(ambient_points.contents, 0, ambient_points.length);
+        if (ambient_cells) { memset(ambient_cells.contents, 0, ambient_cells.length); make_resident(ambient_cells); }
+        if (ambient_points) { memset(ambient_points.contents, 0, ambient_points.length); make_resident(ambient_points); }
         NSError *e = nil;
         // Safe math: the kernels' NaN checks (sane, clamp) must survive, or one NaN
         // from the title's images stays in the running mean and lights nothing.
@@ -5654,8 +5666,10 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
                     cached_raise_threads = supported ? MTLSizeMake(16, 48, 1) : MTLSizeMake(8, 8, 1);
                 }
                 if (cached_gather && cached_raise &&
-                    (cached_raise_threads.width || !ambient_large_groups || cached_raise.maxTotalThreadsPerThreadgroup >= 1024))
+                    (cached_raise_threads.width || !ambient_large_groups || cached_raise.maxTotalThreadsPerThreadgroup >= 1024)) {
                     ambient_depth = [device newBufferWithLength:160 * 90 * sizeof(float) options:MTLResourceStorageModePrivate];
+                    if (ambient_depth) make_resident(ambient_depth);
+                }
             }
             if (!ambient_depth)
                 fprintf(stderr, "winmac_metal: ambient depth cache unavailable, using original pipelines\n");
@@ -5933,6 +5947,7 @@ static id<MTLComputePipelineState> rt_view_pipeline(void)
         made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
         if (!made) fprintf(stderr, "winmac_metal: the structure view's pipeline failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         rt_view_counts = [device newBufferWithLength:16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        if (rt_view_counts) make_resident(rt_view_counts);
     });
     return made;
 }
@@ -5951,6 +5966,7 @@ static id<MTLTexture> rt_view_texture(NSUInteger w, NSUInteger h, NSMutableArray
     d.storageMode = MTLStorageModePrivate;
     d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
     rt_view_tex = [device newTextureWithDescriptor:d];
+    if (rt_view_tex) make_resident(rt_view_tex);
     return rt_view_tex;
 }
 
@@ -6157,6 +6173,7 @@ static id<MTLComputePipelineState> rt_positions_pipeline(void)
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
 struct submit_args { u64 stream, words, ok, serial, bad; };
+struct wait_args { u64 serial, timeout_ms, done; };
 static id<MTLCounterSet> gt_set;
 // WINMAC_METAL_GPU_TIMES=1: GPU timestamps at the start and end of every
 // compute and render encoder, summed per kind and printed every 5 s with the
@@ -6167,12 +6184,22 @@ static id<MTLCounterSet> gt_set;
 struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz; u64 pipe; uint32_t pipes; u64 last_pipe;
                 // What was encoded untimed since the encoder ahead: buffer copies, fills, texture copies (uploads, downloads), and the buffers' bytes.
                 uint32_t pre_copies, pre_fills, pre_tex; u64 pre_bytes; };
+static int gt_env_level(void)
+{
+    static int lvl = -1;
+    if (lvl < 0) {
+        const char *e = getenv("WINMAC_METAL_GPU_TIMES");
+        lvl = (e && e[0]) ? atoi(e) : 0;
+        if (lvl < 0) lvl = 0;
+    }
+    return lvl;
+}
 static int gt_enabled(void)
 {
     static int on = -1;
     if (on < 0) {
         on = 0;
-        if (getenv("WINMAC_METAL_GPU_TIMES") && [device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+        if (gt_env_level() > 0 && [device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
             for (id<MTLCounterSet> cs in device.counterSets)
                 if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) { gt_set = cs; on = 1; }
         }
@@ -6190,17 +6217,32 @@ static struct {
     // Compute encoders summed by their first pipeline: encoders, dispatches, those with more than one pipeline, ms.
     struct { u64 pipe, enc, calls, mixed; double ms; uint32_t gx, gy, gz, tx, ty, tz; } pp[2048];
 } gt;
-static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n)
+static void gt_account_timestamps(const uint64_t *t, const struct gt_rec *rec, int n, int raw_ticks)
 {
-    NSData *data = [sb resolveCounterRange:NSMakeRange(0, 2 * (NSUInteger)n)];
-    if (!data || data.length < 16 * (NSUInteger)n) return;
-    const uint64_t *t = data.bytes;
+    if (!t || n <= 0) return;
     MTLTimestamp cpu = 0, gpu = 0;
-    [device sampleTimestamps:&cpu gpuTimestamp:&gpu];
+    if (!raw_ticks) [device sampleTimestamps:&cpu gpuTimestamp:&gpu];
     os_unfair_lock_lock(&gt_lock);
-    if (!gt.clock_set) { gt.clock_set = 1; gt.cpu0 = cpu; gt.gpu0 = gpu; }
-    else if (cpu > gt.cpu0 + 200000000ull && gpu > gt.gpu0) gt.ns_per_tick = (double)(cpu - gt.cpu0) / (double)(gpu - gt.gpu0);
-    if (gt.ns_per_tick > 0) {
+    double ns_per_tick = 0;
+    if (raw_ticks) {
+        static double gt_mtl4_ns_per_tick = 0;
+        if (gt_mtl4_ns_per_tick <= 0) {
+            if (@available(macOS 26.0, *)) {
+                if ([device respondsToSelector:@selector(queryTimestampFrequency)]) {
+                    uint64_t freq = [device queryTimestampFrequency];
+                    if (freq > 0) gt_mtl4_ns_per_tick = 1e9 / (double)freq;
+                }
+            }
+        }
+        ns_per_tick = gt_mtl4_ns_per_tick > 0 ? gt_mtl4_ns_per_tick : gt.ns_per_tick;
+    } else {
+        if (!gt.clock_set) { gt.clock_set = 1; gt.cpu0 = cpu; gt.gpu0 = gpu; }
+        else if (cpu > gt.cpu0 + 200000000ull && gpu > gt.gpu0) {
+            gt.ns_per_tick = (double)(cpu - gt.cpu0) / (double)(gpu - gt.gpu0);
+        }
+        ns_per_tick = gt.ns_per_tick;
+    }
+    if (ns_per_tick > 0) {
         // WINMAC_METAL_GPU_TIMES=4: every encoder of a submission with its start and length on the GPU's clock, in
         // the order encoded, and what was encoded untimed ahead of it, for four submissions of 60 encoders or more
         // (the 300th, 600th, 900th and 1,200th). For seeing whose time an interval is: the encoders run one after
@@ -6215,14 +6257,14 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                   for (int j = 0; j < n; j++) { uint64_t a = t[2 * j], b = t[2 * j + 1]; if (!a || a == ~0ull || b == ~0ull || b < a) continue;
                       sum += (double)(b - a); if (a < base) base = a; if ((double)b > hi) hi = (double)b; }
                   fprintf(stderr, "winmac_metal: timeline %u: %d encoders in the submission, their times add up to %.2f ms, first start to last end %.2f ms\n",
-                          k, n, sum * gt.ns_per_tick / 1e6, (hi - (double)base) * gt.ns_per_tick / 1e6);
+                          k, n, sum * ns_per_tick / 1e6, (hi - (double)base) * ns_per_tick / 1e6);
                   for (int j = 0; j < n; j++) {
                       uint64_t a = t[2 * j], b = t[2 * j + 1];
                       if (rec[j].pre_copies || rec[j].pre_fills || rec[j].pre_tex)
                           fprintf(stderr, "winmac_metal:     untimed ahead of %d: %u buffer copies, %u fills (%.2f MiB together), %u texture copies\n",
                                   j, rec[j].pre_copies, rec[j].pre_fills, (double)rec[j].pre_bytes / 1048576.0, rec[j].pre_tex);
                       if (!a || a == ~0ull || b == ~0ull) { fprintf(stderr, "winmac_metal:   %d: no sample\n", j); continue; }
-                      double at = ((double)a - (double)base) * gt.ns_per_tick / 1e3, len = ((double)b - (double)a) * gt.ns_per_tick / 1e3;
+                      double at = ((double)a - (double)base) * ns_per_tick / 1e3, len = ((double)b - (double)a) * ns_per_tick / 1e3;
                       if (rec[j].kind == 0) fprintf(stderr, "winmac_metal:   %d: compute start %.0f us, %.0f us long, %u dispatches, first %ux%ux%u of %ux%ux%u, pipeline %#llx\n",
                                                     j, at, len, rec[j].calls, rec[j].gx, rec[j].gy, rec[j].gz, rec[j].tx, rec[j].ty, rec[j].tz, rec[j].pipe);
                       else fprintf(stderr, "winmac_metal:   %d: render %ux%u start %.0f us, %.0f us long, %u draws\n", j, rec[j].w, rec[j].h, at, len, rec[j].calls);
@@ -6232,7 +6274,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
         for (int i = 0; i < n; i++) {
             uint64_t a = t[2 * i], b = t[2 * i + 1];
             if (a == ~0ull || b == ~0ull || b < a) continue;
-            double ms = (double)(b - a) * gt.ns_per_tick / 1e6;
+            double ms = (double)(b - a) * ns_per_tick / 1e6;
             int k = rec[i].kind;
             gt.ms[k] += ms; gt.enc[k]++; gt.calls[k] += rec[i].calls;
             if (k == 1) {
@@ -6301,6 +6343,12 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
     }
     os_unfair_lock_unlock(&gt_lock);
 }
+static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n)
+{
+    NSData *data = [sb resolveCounterRange:NSMakeRange(0, 2 * (NSUInteger)n)];
+    if (!data || data.length < 16 * (NSUInteger)n) return;
+    gt_account_timestamps((const uint64_t *)data.bytes, rec, n, 0);
+}
 
 static int bindings_enabled(void)
 {
@@ -6342,9 +6390,13 @@ static inline void bind_compute_args(id<MTLComputeCommandEncoder> encoder, const
     }
 }
 
+#include "mtl4-cmd-state.h"
+#include "mtl4-cmd-submit.h"
+
 static NTSTATUS submit(void *p)
 {
     struct submit_args *a = p;
+    if (mtl4_cmd_active()) return submit_mtl4(a);
     @autoreleasepool {
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
         // Encoded and committed under the submit lock, in one piece: fence
@@ -8454,10 +8506,10 @@ static NTSTATUS submit(void *p)
 
 // 8: waits until the GPU has finished serial `serial` or `timeout_ms` passed;
 // `done` is the last serial finished.
-struct wait_args { u64 serial, timeout_ms, done; };
 static NTSTATUS wait_serial(void *p)
 {
     struct wait_args *a = p;
+    if (mtl4_cmd_active()) return wait_mtl4(a);
     @autoreleasepool {
         u64 t0 = now_ns();
         [event waitUntilSignaledValue:a->serial timeoutMS:a->timeout_ms];
