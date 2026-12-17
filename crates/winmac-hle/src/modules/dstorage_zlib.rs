@@ -1,5 +1,5 @@
-//! DirectStorage RFC 1950 zlib inflation using `zlib-rs` + SIMD Adler-32 by
-//! default (`WINMAC_DSTORAGE_ZLIB=0` or `miniz` falls back to `miniz_oxide`).
+//! DirectStorage RFC 1950 zlib inflation backed by vendored `libdeflate` by default,
+//! with `zlib-rs` + SIMD Adler-32 and `miniz_oxide` fallbacks via `WINMAC_DSTORAGE_ZLIB`.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::cell::RefCell;
@@ -8,35 +8,73 @@ use std::sync::OnceLock;
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
 const INVALID_DATA: i32 = 0x8007_000D_u32 as i32;
 
-/// Whether DirectStorage zlib inflation uses `zlib-rs` with SIMD Adler-32.
-/// On by default; set `WINMAC_DSTORAGE_ZLIB=0` or `miniz` to fall back to `miniz_oxide`.
-pub(crate) fn use_zlib_rs_inflate() -> bool {
-    static ZLIB_RS: OnceLock<bool> = OnceLock::new();
-    *ZLIB_RS.get_or_init(|| {
-        let off = std::env::var("WINMAC_DSTORAGE_ZLIB").is_ok_and(|v| {
-            let v = v.trim();
-            v == "0"
-                || v.eq_ignore_ascii_case("false")
-                || v.eq_ignore_ascii_case("off")
-                || v.eq_ignore_ascii_case("miniz")
-                || v.eq_ignore_ascii_case("miniz_oxide")
-        });
-        if off {
-            tracing::info!(
-                "WINMAC_DSTORAGE_ZLIB=miniz: DirectStorage zlib inflation uses miniz_oxide fallback"
-            );
-        }
-        !off
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    Libdeflate,
+    ZlibRs,
+    Miniz,
+}
+
+fn backend() -> Backend {
+    static BACKEND: OnceLock<Backend> = OnceLock::new();
+    *BACKEND.get_or_init(|| {
+        let chosen = match std::env::var("WINMAC_DSTORAGE_ZLIB") {
+            Ok(v) => {
+                let v = v.trim();
+                if v.is_empty()
+                    || v.eq_ignore_ascii_case("libdeflate")
+                    || v.eq_ignore_ascii_case("deflate")
+                {
+                    Backend::Libdeflate
+                } else if v == "1"
+                    || v.eq_ignore_ascii_case("zlib-rs")
+                    || v.eq_ignore_ascii_case("zlib_rs")
+                {
+                    Backend::ZlibRs
+                } else if v == "0"
+                    || v.eq_ignore_ascii_case("miniz")
+                    || v.eq_ignore_ascii_case("miniz_oxide")
+                {
+                    Backend::Miniz
+                } else {
+                    tracing::warn!(
+                        value = v,
+                        "WINMAC_DSTORAGE_ZLIB: unknown value; using libdeflate"
+                    );
+                    Backend::Libdeflate
+                }
+            }
+            Err(_) => Backend::Libdeflate,
+        };
+        tracing::info!(?chosen, "dstorage: zlib inflate backend");
+        chosen
     })
 }
 
 /// Inflates an RFC 1950 zlib stream into `out`, returning the bytes written.
 pub(crate) fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, i32> {
-    if use_zlib_rs_inflate() {
-        inflate_zlib_rs(source, out)
-    } else {
-        inflate_miniz(source, out)
+    match backend() {
+        Backend::Libdeflate => inflate_libdeflate(source, out),
+        Backend::ZlibRs => inflate_zlib_rs(source, out),
+        Backend::Miniz => inflate_miniz(source, out),
     }
+}
+
+fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, i32> {
+    thread_local! {
+        static DECOMPRESSOR: RefCell<Option<winmac_deflate::Decompressor>> =
+            RefCell::new(winmac_deflate::Decompressor::new());
+    }
+    DECOMPRESSOR.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(dec) = guard.as_mut() else {
+            return inflate_zlib_rs(source, out);
+        };
+        dec.zlib(source, out).map_err(|err| {
+            tracing::debug!(?err, "dstorage: libdeflate zlib stream");
+            INVALID_DATA
+        })
+    })
 }
 
 fn inflate_miniz(source: &[u8], out: &mut [u8]) -> Result<usize, i32> {
@@ -371,6 +409,44 @@ mod tests {
         // Destination buffer too small.
         let mut short = vec![0u8; plain.len() - 1];
         assert_eq!(inflate_zlib_rs(&packed, &mut short), Err(INVALID_DATA));
+    }
+
+    #[test]
+    fn inflate_libdeflate_matches_miniz_and_rejects_corrupt_streams() {
+        for len in [0usize, 1, 17, 1024, 65_536] {
+            let plain: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+            let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+            let mut out_ld = vec![0u8; len + 16];
+            let mut out_mz = vec![0u8; len + 16];
+            let n_ld = inflate_libdeflate(&packed, &mut out_ld).expect("libdeflate inflate");
+            let n_mz = inflate_miniz(&packed, &mut out_mz).expect("miniz inflate");
+            assert_eq!(n_ld, n_mz);
+            assert_eq!(&out_ld[..n_ld], &plain[..]);
+
+            let mut with_tail = packed.clone();
+            with_tail.extend_from_slice(&[0xaa, 0xbb, 0xcc]);
+            assert_eq!(inflate_libdeflate(&with_tail, &mut out_ld), Ok(len));
+        }
+
+        let plain = b"directstorage libdeflate verification payload".repeat(32);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let mut out = vec![0u8; plain.len()];
+
+        let mut bad_hdr = packed.clone();
+        bad_hdr[1] ^= 0x01;
+        assert_eq!(inflate_libdeflate(&bad_hdr, &mut out), Err(INVALID_DATA));
+
+        assert_eq!(
+            inflate_libdeflate(&packed[..packed.len() - 1], &mut out),
+            Err(INVALID_DATA)
+        );
+
+        let mut bad_adler = packed.clone();
+        *bad_adler.last_mut().unwrap() ^= 0x80;
+        assert_eq!(inflate_libdeflate(&bad_adler, &mut out), Err(INVALID_DATA));
+
+        let mut short = vec![0u8; plain.len() - 1];
+        assert_eq!(inflate_libdeflate(&packed, &mut short), Err(INVALID_DATA));
     }
 
     #[test]

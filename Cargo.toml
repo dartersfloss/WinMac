@@ -23,6 +23,7 @@ winmac-formats = { path = "crates/winmac-formats" }
 winmac-pipeline = { path = "crates/winmac-pipeline" }
 winmac-game = { path = "crates/winmac-game" }
 winmac-ultrawide = { path = "crates/winmac-ultrawide" }
+winmac-deflate = { path = "crates/winmac-deflate" }
 
 # External crates
 # BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify parity before updating.
