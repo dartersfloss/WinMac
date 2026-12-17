@@ -973,6 +973,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "winmac-deflate"
+version = "0.1.11"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "winmac-formats"
 version = "0.1.11"
 dependencies = [
@@ -1030,6 +1037,7 @@ dependencies = [
  "windows-core",
  "windows-sys",
  "winmac-core",
+ "winmac-deflate",
  "winmac-formats",
  "winmac-game",
  "winmac-gpu",
