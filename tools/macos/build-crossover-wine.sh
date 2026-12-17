@@ -98,15 +98,39 @@ if [[ -x $PREFIX/bin/wine ]]; then
   (( ${#outside} == 0 )) || { echo "the patches change ${outside[*]}: remove $PREFIX and build Wine again" >&2; exit 1; }
 fi
 
-# Each patch goes in once: one that already reverses cleanly is in. A patch
-# is applied only after a dry run shows all of it applies, and one that
-# neither applies nor reverses stops the build.
-for p in $PATCHES; do
-  patch -d "$SRC" -p1 -R -f -s --dry-run < "$p" > /dev/null 2>&1 && continue
-  patch -d "$SRC" -p1 -f -s --dry-run < "$p" > /dev/null 2>&1 || { echo "${p:t} does not apply to CrossOver $VERSION" >&2; exit 1; }
-  echo "applying ${p:t}"
-  patch -d "$SRC" -p1 -f -s < "$p"
+# Patches that change the same file stack, and one that lies under another
+# does not reverse on its own. So the files the patches name are copied, the
+# patches that are in are taken out of the copy, last first, and all of them
+# go in again in order. A file that comes out different replaces the source's;
+# a patch that does not apply to the copy stops the build with the source as
+# it was.
+patched=($(grep -h '^+++ ' "${PATCHES[@]}" /dev/null | awk '{sub(/^b\//, "", $2); print $2}' | sort -u))
+scratch="$(mktemp -d "$WORK/patching.XXXXXX")"
+for f in $patched; do
+  mkdir -p "$scratch/${f:h}"
+  [[ ! -f $SRC/$f ]] || cp "$SRC/$f" "$scratch/$f"
 done
+new=()
+for p in ${(Oa)PATCHES}; do
+  if patch -d "$scratch" -p1 -R -f -s --dry-run < "$p" > /dev/null 2>&1; then
+    patch -d "$scratch" -p1 -R -f -s < "$p" > /dev/null
+  else
+    new+=("$p")
+  fi
+done
+for p in $PATCHES; do
+  patch -d "$scratch" -p1 -f -s --dry-run < "$p" > /dev/null 2>&1 || {
+    rm -rf "$scratch"
+    echo "${p:t} does not apply to CrossOver $VERSION" >&2
+    exit 1
+  }
+  (( ${new[(Ie)$p]} == 0 )) || echo "applying ${p:t}"
+  patch -d "$scratch" -p1 -f -s < "$p" > /dev/null
+done
+for f in $patched; do
+  cmp -s "$scratch/$f" "$SRC/$f" || { mkdir -p "$SRC/${f:h}"; cp "$scratch/$f" "$SRC/$f"; }
+done
+rm -rf "$scratch"
 
 cd "$OBJ"
 # Reconfigure a cached build that was made without SDL2.
