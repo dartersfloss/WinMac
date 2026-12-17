@@ -253,9 +253,13 @@ pub(crate) fn adjust_budget_for_headroom(frame: u64, used: u64, target: u64) {
     if frame < last.saturating_add(interval) {
         return;
     }
-    // SAFETY: the title's pool budget, eight bytes in its mapped image.
+    // SAFETY: the title's pool budget and live stream usage, eight bytes each in its mapped image.
     let current = unsafe { (t.budget as *const u64).read_volatile() };
-    let floor = MIN_FLOOR.min(base).max((base / 2) & !0xFFFF);
+    let title_used = unsafe { (t.used as *const u64).read_volatile() };
+    // Never shrink below the title's live stream usage plus a 128 MiB streaming cushion,
+    // or a 16 GB Mac hovering near the governor target will refuse 100% of streaming requests.
+    let live_floor = title_used.saturating_add(128 << 20).min(base) & !0xFFFF;
+    let floor = MIN_FLOOR.min(base).max((base / 2) & !0xFFFF).max(live_floor);
     let next = if over {
         if current <= floor {
             return;
