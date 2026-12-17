@@ -681,6 +681,12 @@ With the patch, a failed address asks `mach_vm_region` for the mapping in the wa
 
 `WINMAC_WINE_ADDR=1` (off by default, not measured on a Mac) avoids those scans on an unpatched Wine as well: under Wine `xmem::low_guards` leaves 2.75 GiB of bottom-up slack below 4 GiB (keeping the top ~1 GiB below 4 GiB reserved for 32-bit `XMemVirtualAlloc` requests; `WINMAC_LOW_GUARDS=0` disables the low-address guards), and DirectStorage's whole-section and fallback `xmem` views ask for addresses at or above 2 TiB through `MapViewOfFile3`.
 
+### `ntdll-futex-lock-sleeps.patch`: a held wait-on-address lock no longer stops the game
+
+Wine keeps the waiters of `WaitOnAddress` (which Rust's mutexes and condition variables, SRW locks and Windows condition variables all use) in 256 queues, each behind a lock that only spins. Wine gives a thread of idle priority the lowest macOS priority, so when such a thread is taken off its core with the lock held, the threads waiting for the lock keep the cores busy and it is not run again. On an M4 Pro a title thread of idle priority was caught in `RtlWakeAddressSingle`, waking a DirectStorage worker, with 12 to 14 of the 14 DirectStorage workers in `spin_lock` for the same queue: no frame for about 60 s with every core busy, and 30 s in the title crashed in its own code (`write 0x0` in `crashes.log`). It was caught twice in an hour of play, once during a Time Machine backup and once with none running.
+
+With the patch a waiter spins 1024 times and then sleeps, 50 µs eight times and then 1 ms at a time, so the holder gets a core. Whether a freeze was this one shows in the stacks WinMac writes after 5 s with no frame (`WinMac: no frame for 5 s`): many threads with `ntdll.dll+0x3c4..` or `ntdll.dll+0x3c8..` as their first frame (where `spin_lock` is in CrossOver 26.3's `ntdll.dll` without the patch).
+
 ### `coreaudio-follow-default-output.patch`: sound follows the default output
 
 CrossOver's `winecoreaudio.drv` opens each playback stream on the output device that was the default when the stream started (`kAudioUnitSubType_HALOutput` pinned to that `AudioDeviceID`). Plugging in or taking out EarPods, connecting AirPods, or picking another output in Control Center then leaves the title playing to the old device, or to none, until it is restarted. With the patch a playback stream opened on the default device uses `kAudioUnitSubType_DefaultOutput`, which CoreAudio moves to the new default device and resamples on its own; the stream's latency, stream and volume queries ask the unit which device it is on now. `WINMAC_AUDIO_FOLLOW_DEFAULT=0` gives the pinned behaviour back.
@@ -736,7 +742,7 @@ starvation, not a count of audible glitches or CoreAudio underruns.
 
 ### Rebuilding after a patch changes
 
-`./setup.sh` compares a stamp of the patches with `target/wine-cx/.winmac-patches`. A Wine built before a patch was added or changed, or before SDL2 support, gets only its server, `ntdll.so` (ntdll's Unix library), `winebus.so` (the HID bus) and `winecoreaudio.so` (the CoreAudio driver) rebuilt and installed, which takes a few minutes, because `make install` would put Wine's own DLLs back over D3DMetal's, and D3DMetal replaces none of those four. A patch that changes anything outside `server/`, `dlls/ntdll/unix/` and `dlls/winecoreaudio.drv/coreaudio.c` needs a new Wine: remove `target/wine-cx` and run `./setup.sh` again.
+`./setup.sh` compares a stamp of the patches with `target/wine-cx/.winmac-patches`. A Wine built before a patch was added or changed, or before SDL2 support, gets only its server, `ntdll.so` (ntdll's Unix library), `ntdll.dll`, `winebus.so` (the HID bus) and `winecoreaudio.so` (the CoreAudio driver) rebuilt and installed, which takes a few minutes, because `make install` would put Wine's own DLLs back over D3DMetal's, and D3DMetal replaces none of those five. A patch that changes anything outside `server/`, `dlls/ntdll/unix/`, `dlls/ntdll/sync.c` and `dlls/winecoreaudio.drv/coreaudio.c` needs a new Wine: remove `target/wine-cx` and run `./setup.sh` again.
 
 `tools/macos/patches-optional` holds patches applied only on request (`WINMAC_WINE_XBOX_BLE=1`, below).
 
