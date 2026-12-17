@@ -18,6 +18,12 @@ fsr_stale() {
     done
     return 1
 }
+WINE_IS_ARM64=0
+if [ "${WINMAC_WINE_ARM64:-0}" = 1 ]; then
+    WINE_IS_ARM64=1
+elif [ -n "${WINE:-}" ] && file -bL "$WINE" 2>/dev/null | head -n 1 | grep -q 'arm64'; then
+    WINE_IS_ARM64=1
+fi
 # WINMAC_FSR4=1 (or 412): FSR 4.1.2 INT8 Lite upscales in MetalFX temporal's place (tools/macos/fsr4/README.md). It
 # needs the optional bridge in target/metal-fsr4 and its runtime folder, which sh tools/macos/fsr4/install.sh makes.
 # WINMAC_FSR4_MODE picks the model (lite, lite-pixfix, full, full-exact, full-lossy,
@@ -26,33 +32,82 @@ fsr_stale() {
 # FSR build. Other explicit bridge directories and DLL overrides still win.
 case "${WINMAC_FSR4:-0}" in
     1|412)
+        if [ "$WINE_IS_ARM64" = 1 ]; then
+            fsr_dir=metal-arm64-fsr4
+            fsr_win=aarch64-windows
+            fsr_unix=aarch64-unix
+        else
+            fsr_dir=metal-fsr4
+            fsr_win=x86_64-windows
+            fsr_unix=x86_64-unix
+        fi
         if [ -z "${WINMAC_METAL_DLL:-}" ] && {
             [ -z "${BRIDGE_DIR:-}" ] ||
             { [ "${BRIDGE_DIR:-}" = metal-speaker-trial ] && [ "${WINMAC_DUALSENSE_SPEAKER:-0}" = 1 ]; }
         }; then
-            fsr_dll="$REPO/target/metal-fsr4/x86_64-windows/winmac_metal.dll"
-            fsr_so="$REPO/target/metal-fsr4/x86_64-unix/winmac_metal.so"
+            fsr_dll="$REPO/target/$fsr_dir/$fsr_win/winmac_metal.dll"
+            fsr_so="$REPO/target/$fsr_dir/$fsr_unix/winmac_metal.so"
             if [ -s "$fsr_dll" ] && fsr_stale "$fsr_dll" "$fsr_so"; then
                 # A bridge older than the program reads the wrong fields (docs/tuning.md, "When something is wrong").
                 echo "repro-native: the FSR 4 bridge is older than its source (sh tools/macos/fsr4/install.sh builds it again); MetalFX temporal upscales" >&2
             elif [ -s "$fsr_so" ] && [ -s "$fsr_dll" ]; then
-                BRIDGE_DIR=metal-fsr4
+                BRIDGE_DIR="$fsr_dir"
             else
                 echo "repro-native: FSR 4 is not installed (WinMac.app: System, FSR 4 upscaler; or sh tools/macos/fsr4/install.sh); MetalFX temporal upscales" >&2
             fi
         fi
         # The runtime folder install.sh built the bridge against (an install from before it noted one used the
         # folder below).
-        fsr_root=$(cat "$REPO/target/metal-fsr4/fsr4-root" 2>/dev/null || true)
+        fsr_root=$(cat "$REPO/target/$fsr_dir/fsr4-root" 2>/dev/null || cat "$REPO/target/metal-fsr4/fsr4-root" 2>/dev/null || true)
         export WINMAC_FSR4_ROOT="${WINMAC_FSR4_ROOT:-${fsr_root:-$HOME/Library/Application Support/fsr4-native-macos}}"
         ;;
 esac
-BRIDGE_DIR="${BRIDGE_DIR:-metal}"                       # a folder under target/ made by tools/macos/metal-bridge.sh
 d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
 d WINMAC_GPU metal
-d WINMAC_METAL_DLL "Z:$(echo "$REPO" | tr '/' '\\')\\target\\$BRIDGE_DIR\\x86_64-windows\\winmac_metal.dll"
-export WINEDLLPATH="$REPO/target/$BRIDGE_DIR:${WINEDLLPATH:-}"
-d WINMAC_MSC_LIB "$REPO/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+if [ "$WINE_IS_ARM64" = 1 ]; then
+    BRIDGE_DIR="${BRIDGE_DIR:-metal-arm64}"
+    WIN_SUB=aarch64-windows
+    UNIX_SUB=aarch64-unix
+    bridge_root="$REPO/target/$BRIDGE_DIR"
+    if [ "$BRIDGE_DIR" = metal-arm64 ] && { [ ! -f "$bridge_root/$WIN_SUB/winmac_metal.dll" ] ||
+       [ ! -f "$bridge_root/$UNIX_SUB/winmac_metal.so" ] ||
+       [ "$REPO/tools/macos/metal-bridge.sh" -nt "$bridge_root/$UNIX_SUB/winmac_metal.so" ] ||
+       [ "$REPO/tools/metal/bridge/arm64-wine.h" -nt "$bridge_root/$UNIX_SUB/winmac_metal.so" ]; }; then
+        if [ -n "${WINMAC_METAL_CC:-}" ]; then
+            CC_WIN="$WINMAC_METAL_CC"
+        elif [ -n "${WINMAC_LLVM_MINGW:-}" ] && [ -x "$WINMAC_LLVM_MINGW/bin/arm64ec-w64-mingw32-clang" ]; then
+            CC_WIN="$WINMAC_LLVM_MINGW/bin/arm64ec-w64-mingw32-clang"
+        elif [ -x "$REPO/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang" ]; then
+            CC_WIN="$REPO/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang"
+        elif [ -x "$HOME/Library/Caches/winmac-macos-arm64/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang" ]; then
+            CC_WIN="$HOME/Library/Caches/winmac-macos-arm64/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang"
+        else
+            CC_WIN="arm64ec-w64-mingw32-clang"
+        fi
+        WINMAC_BRIDGE_ARCH=arm64 sh "$REPO/tools/macos/metal-bridge.sh" "$bridge_root" "$CC_WIN" || exit 1
+    fi
+    d WINMAC_METAL_DLL "Z:$(echo "$REPO" | tr '/' '\\')\\target\\$BRIDGE_DIR\\$WIN_SUB\\winmac_metal.dll"
+    export WINEDLLPATH="$bridge_root:${WINEDLLPATH:-}"
+    if [ -z "${WINMAC_MSC_LIB:-}" ]; then
+        if [ -f /usr/local/lib/libmetalirconverter.dylib ] && file -bL /usr/local/lib/libmetalirconverter.dylib 2>/dev/null | head -n 1 | grep -q 'arm64'; then
+            export WINMAC_MSC_LIB=/usr/local/lib/libmetalirconverter.dylib
+        else
+            for _cx_app in "/Applications/CrossOver Preview.app" "$HOME/Applications/CrossOver Preview.app"; do
+                _cx_msc="$_cx_app/Contents/SharedSupport/CrossOver/lib/apple_gptk/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+                if [ -f "$_cx_msc" ] && file -bL "$_cx_msc" 2>/dev/null | head -n 1 | grep -q 'arm64'; then
+                    export WINMAC_MSC_LIB="$_cx_msc"
+                    break
+                fi
+            done
+            d WINMAC_MSC_LIB /usr/local/lib/libmetalirconverter.dylib
+        fi
+    fi
+else
+    BRIDGE_DIR="${BRIDGE_DIR:-metal}"                       # a folder under target/ made by tools/macos/metal-bridge.sh
+    d WINMAC_METAL_DLL "Z:$(echo "$REPO" | tr '/' '\\')\\target\\$BRIDGE_DIR\\x86_64-windows\\winmac_metal.dll"
+    export WINEDLLPATH="$REPO/target/$BRIDGE_DIR:${WINEDLLPATH:-}"
+    d WINMAC_MSC_LIB "$REPO/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+fi
 d WINMAC_NATIVE_CLEAR_LOOPS 1
 d WINMAC_NATIVE_SSE4A 1
 d WINMAC_METAL_MEMLOG 1
