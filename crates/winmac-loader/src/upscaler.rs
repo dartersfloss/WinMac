@@ -212,6 +212,32 @@ pub fn wanted_render_scale(
     }
 }
 
+/// Default FidelityFX render scale on Series X when `WINMAC_UPSCALER` forces
+/// type `7` (`metalfx`/`fsr`/`ffx`/`fidelityfx`) and neither
+/// `WINMAC_RENDER_SCALE` nor `WINMAC_RENDER_SIZE` is set.
+///
+/// Without a scale override, the title's Series X FidelityFX branch leaves
+/// render scale at `1.0` (`3840x2160 -> 3840x2160`), which asserts during
+/// init. Maps `WINMAC_UPSCALER_MODE` (`quality` -> `0.67`, `balanced` ->
+/// `0.58`, `performance` -> `0.50`, or `<50..=99>%`), defaulting to `0.67`
+/// when unset or unrecognized.
+pub fn series_x_ffx_default_scale(mode_spec: Option<&str>, output: Option<(u32, u32)>) -> (f32, (u32, u32)) {
+    let lower = mode_spec.map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
+    let scale = match lower.as_str() {
+        "" | "quality" => 0.67,
+        "balanced" => 0.58,
+        "performance" => 0.50,
+        other => other
+            .strip_suffix('%')
+            .and_then(|n| n.trim().parse::<u32>().ok())
+            .filter(|&p| (50..=99).contains(&p))
+            .map(|p| p as f32 / 100.0)
+            .unwrap_or(0.67),
+    };
+    let out = output.unwrap_or(DEFAULT_SERIES_X_OUTPUT);
+    (scale, render_size(out, scale))
+}
+
 /// `mov eax, kind ; ret` (6 bytes).
 fn picker_code(kind: u32) -> Vec<u8> {
     let mut c = Vec::with_capacity(6);
@@ -455,6 +481,20 @@ mod tests {
         assert!(wanted_render_scale(None, Some("1.5"), None, false).unwrap().is_err());
         let (scale, dims) = wanted_render_scale(None, Some("1.5"), None, true).unwrap().unwrap();
         assert_eq!((scale, dims), (1.5, (2880, 1620)));
+    }
+
+    #[test]
+    fn series_x_ffx_default_scale_maps_upscaler_mode() {
+        assert_eq!(series_x_ffx_default_scale(None, None), (0.67, render_size(DEFAULT_SERIES_X_OUTPUT, 0.67)));
+        assert_eq!(series_x_ffx_default_scale(Some("quality"), None), (0.67, (2572, 1447)));
+        assert_eq!(series_x_ffx_default_scale(Some("BALANCED"), None), (0.58, render_size((3840, 2160), 0.58)));
+        assert_eq!(series_x_ffx_default_scale(Some("performance"), None), (0.50, (1920, 1080)));
+        assert_eq!(
+            series_x_ffx_default_scale(Some("62%"), Some((2560, 1440))),
+            (0.62, render_size((2560, 1440), 0.62))
+        );
+        assert_eq!(series_x_ffx_default_scale(Some("invalid"), None), (0.67, (2572, 1447)));
+        assert_eq!(series_x_ffx_default_scale(Some("100%"), None), (0.67, (2572, 1447)));
     }
 
     #[test]

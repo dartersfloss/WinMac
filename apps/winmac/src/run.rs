@@ -502,14 +502,14 @@ pub fn run(
     }
     // Opt-in upscaler routing (`WINMAC_UPSCALER`) and flexible render scale
     // (`WINMAC_RENDER_SCALE`, `WINMAC_RENDER_SIZE`); off unless asked for.
-    let mut upscaler_patched = false;
+    let mut forced_upscaler_kind: Option<u32> = None;
     if let Ok(asked) = std::env::var(winmac_loader::upscaler::UPSCALER_SWITCH) {
         match winmac_loader::upscaler::wanted_upscaler(&asked) {
             Ok(kind) => match crate::tables::upscaler(None) {
                 Ok((table, origin)) => match winmac_loader::upscaler::patch_upscaler(image.base() as u64, kind, &table)
                 {
                     Ok(()) => {
-                        upscaler_patched = true;
+                        forced_upscaler_kind = Some(kind);
                         let label = if kind == 7 { "FidelityFX" } else { "title's own" };
                         println!(
                             "upscaler       on: forced type {kind} ({label}; {}, {origin})",
@@ -556,9 +556,27 @@ pub fn run(
                 },
                 Err(why) => println!("render scale   not applied: {why}"),
             }
+        } else if !series_s && forced_upscaler_kind == Some(7) {
+            let mode_env = std::env::var("WINMAC_UPSCALER_MODE").ok();
+            let (scale, (rw, rh)) =
+                winmac_loader::upscaler::series_x_ffx_default_scale(mode_env.as_deref(), output_size);
+            match crate::tables::upscaler(None) {
+                Ok((table, origin)) => {
+                    match winmac_loader::upscaler::patch_render_scale(image.base() as u64, scale, &table) {
+                        Ok(()) => {
+                            custom_render_scale = true;
+                            println!(
+                                "render scale   on: {scale:.4} ({rw}x{rh}; Series X FidelityFX default from WINMAC_UPSCALER_MODE, {origin})"
+                            );
+                        }
+                        Err(why) => println!("render scale   not applied: {why} ({origin})"),
+                    }
+                }
+                Err(why) => println!("render scale   not applied: {why}"),
+            }
         }
     }
-    if (upscaler_patched || custom_render_scale) && output_size.is_none() {
+    if (forced_upscaler_kind.is_some() || custom_render_scale) && output_size.is_none() {
         match crate::tables::resolution(None) {
             Ok((res_table, origin)) => {
                 if let Err(why) = winmac_loader::resolution::patch_divide_guard(image.base() as u64, &res_table) {
