@@ -542,21 +542,38 @@ pub fn run(
             series_s,
         ) {
             match res {
-                Ok((scale, (rw, rh))) => match crate::tables::upscaler(None) {
-                    Ok((table, origin)) => {
-                        match winmac_loader::upscaler::patch_render_scale(image.base() as u64, scale, &table) {
-                            Ok(()) => {
-                                custom_render_scale = true;
-                                println!("render scale   on: {scale:.4} ({rw}x{rh}; {origin})");
-                            }
-                            Err(why) => println!("render scale   not applied: {why} ({origin})"),
+                Ok((mut scale, (mut rw, mut rh))) => {
+                    if !series_s && forced_upscaler_kind == Some(7) {
+                        let (clamped_scale, (crw, crh), clamped) =
+                            winmac_loader::upscaler::clamp_series_x_ffx_scale(scale, output_size);
+                        if clamped {
+                            println!(
+                                "render scale   clamped {scale:.4} ({rw}x{rh}) -> {clamped_scale:.4} ({crw}x{crh}) for Series X FidelityFX render-target pool limit ({}x{})",
+                                winmac_loader::upscaler::MAX_SERIES_X_FFX_RENDER.0,
+                                winmac_loader::upscaler::MAX_SERIES_X_FFX_RENDER.1,
+                            );
+                            scale = clamped_scale;
+                            rw = crw;
+                            rh = crh;
                         }
                     }
-                    Err(why) => println!("render scale   not applied: {why}"),
-                },
+                    match crate::tables::upscaler(None) {
+                        Ok((table, origin)) => {
+                            match winmac_loader::upscaler::patch_render_scale(image.base() as u64, scale, &table) {
+                                Ok(()) => {
+                                    custom_render_scale = true;
+                                    println!("render scale   on: {scale:.4} ({rw}x{rh}; {origin})");
+                                }
+                                Err(why) => println!("render scale   not applied: {why} ({origin})"),
+                            }
+                        }
+                        Err(why) => println!("render scale   not applied: {why}"),
+                    }
+                }
                 Err(why) => println!("render scale   not applied: {why}"),
             }
-        } else if !series_s && forced_upscaler_kind == Some(7) {
+        }
+        if !custom_render_scale && !series_s && forced_upscaler_kind == Some(7) {
             let mode_env = std::env::var("WINMAC_UPSCALER_MODE").ok();
             let (scale, (rw, rh)) =
                 winmac_loader::upscaler::series_x_ffx_default_scale(mode_env.as_deref(), output_size);

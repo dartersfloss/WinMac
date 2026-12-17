@@ -33,6 +33,11 @@ pub const MIN_SCALE: f32 = 0.2;
 pub const MAX_SCALE: f32 = 2.0;
 /// Largest render dimensions permitted by a render scale override.
 pub const MAX_RENDER: (u32, u32) = (3840, 2160);
+/// Largest internal render dimensions that fit in the Series X FidelityFX
+/// render-target pool (`0x2c600000`, 710 MiB; `0.67` at `3840x2160` ->
+/// `2572x1447`). Larger internal dimensions under Series X type `7`
+/// (`metalfx`/`fsr`/`ffx`) exceed the pool cap and assert during init.
+pub const MAX_SERIES_X_FFX_RENDER: (u32, u32) = (2572, 1447);
 /// Default output size on Series X when `WINMAC_OUTPUT` is unset.
 pub const DEFAULT_SERIES_X_OUTPUT: (u32, u32) = (3840, 2160);
 /// Default output size on Series S when `WINMAC_OUTPUT` is unset.
@@ -212,6 +217,31 @@ pub fn wanted_render_scale(
     }
 }
 
+/// Clamps `scale` for Series X FidelityFX (type `7`) so the resulting internal
+/// render dimensions stay within [`MAX_SERIES_X_FFX_RENDER`]. Returns
+/// `(effective_scale, render_size, was_clamped)`.
+pub fn clamp_series_x_ffx_scale(scale: f32, output: Option<(u32, u32)>) -> (f32, (u32, u32), bool) {
+    let out = output.unwrap_or(DEFAULT_SERIES_X_OUTPUT);
+    let (rw, rh) = render_size(out, scale);
+    if rw <= MAX_SERIES_X_FFX_RENDER.0 && rh <= MAX_SERIES_X_FFX_RENDER.1 {
+        return (scale, (rw, rh), false);
+    }
+    let mut clamped = (MAX_SERIES_X_FFX_RENDER.0 as f32 / out.0 as f32)
+        .min(MAX_SERIES_X_FFX_RENDER.1 as f32 / out.1 as f32)
+        .clamp(MIN_SCALE, 1.0);
+    while {
+        let (cw, ch) = render_size(out, clamped);
+        cw > MAX_SERIES_X_FFX_RENDER.0 || ch > MAX_SERIES_X_FFX_RENDER.1
+    } {
+        let next = clamped.next_down();
+        if next < MIN_SCALE {
+            break;
+        }
+        clamped = next;
+    }
+    (clamped, render_size(out, clamped), true)
+}
+
 /// Default FidelityFX render scale on Series X when `WINMAC_UPSCALER` forces
 /// type `7` (`metalfx`/`fsr`/`ffx`/`fidelityfx`) and neither
 /// `WINMAC_RENDER_SCALE` nor `WINMAC_RENDER_SIZE` is set.
@@ -219,8 +249,9 @@ pub fn wanted_render_scale(
 /// Without a scale override, the title's Series X FidelityFX branch leaves
 /// render scale at `1.0` (`3840x2160 -> 3840x2160`), which asserts during
 /// init. Maps `WINMAC_UPSCALER_MODE` (`quality` -> `0.67`, `balanced` ->
-/// `0.58`, `performance` -> `0.50`, or `<50..=99>%`), defaulting to `0.67`
-/// when unset or unrecognized.
+/// `0.58`, `performance` -> `0.50`, or `<50..=99>%`), clamping to
+/// [`MAX_SERIES_X_FFX_RENDER`] and defaulting to `0.67` when unset or
+/// unrecognized.
 pub fn series_x_ffx_default_scale(mode_spec: Option<&str>, output: Option<(u32, u32)>) -> (f32, (u32, u32)) {
     let lower = mode_spec.map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
     let scale = match lower.as_str() {
@@ -234,8 +265,8 @@ pub fn series_x_ffx_default_scale(mode_spec: Option<&str>, output: Option<(u32, 
             .map(|p| p as f32 / 100.0)
             .unwrap_or(0.67),
     };
-    let out = output.unwrap_or(DEFAULT_SERIES_X_OUTPUT);
-    (scale, render_size(out, scale))
+    let (clamped, dims, _) = clamp_series_x_ffx_scale(scale, output);
+    (clamped, dims)
 }
 
 /// `mov eax, kind ; ret` (6 bytes).
@@ -495,6 +526,25 @@ mod tests {
         );
         assert_eq!(series_x_ffx_default_scale(Some("invalid"), None), (0.67, (2572, 1447)));
         assert_eq!(series_x_ffx_default_scale(Some("100%"), None), (0.67, (2572, 1447)));
+        let (_, (w75_4k, h75_4k)) = series_x_ffx_default_scale(Some("75%"), None);
+        assert!(w75_4k <= MAX_SERIES_X_FFX_RENDER.0 && h75_4k <= MAX_SERIES_X_FFX_RENDER.1);
+        assert_eq!(series_x_ffx_default_scale(Some("75%"), Some((2560, 1440))), (0.75, (1920, 1080)));
+    }
+
+    #[test]
+    fn clamp_series_x_ffx_scale_caps_4k_above_pool_limit() {
+        assert_eq!(clamp_series_x_ffx_scale(0.67, None), (0.67, (2572, 1447), false));
+        let exact_1440 = parse_render_size("2560x1440", (3840, 2160)).unwrap();
+        assert_eq!(clamp_series_x_ffx_scale(exact_1440, Some((3840, 2160))), (exact_1440, (2560, 1440), false));
+
+        let (clamped_scale, (rw, rh), clamped) = clamp_series_x_ffx_scale(0.75, Some((3840, 2160)));
+        assert!(clamped, "0.75 at 4K exceeds Series X FidelityFX RT pool cap");
+        assert!(clamped_scale < 0.75);
+        assert!(rw <= MAX_SERIES_X_FFX_RENDER.0 && rh <= MAX_SERIES_X_FFX_RENDER.1);
+        assert!(rw >= 2560 && rh >= 1440);
+
+        assert_eq!(clamp_series_x_ffx_scale(0.75, Some((2560, 1440))), (0.75, (1920, 1080), false));
+        assert_eq!(clamp_series_x_ffx_scale(1.0, Some((2560, 1440))), (1.0, (2560, 1440), false));
     }
 
     #[test]
