@@ -206,7 +206,9 @@ struct Launcher: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(opt.name).fontWeight(.medium)
                         let hint = opt.id == "RAYS" ? s.settings.lightingHint
-                            : opt.id == upscaler.id ? s.settings.upscalerHint(fsrInstalled: s.fsrInstalled) : opt.hint
+                            : opt.id == upscaler.id ? s.settings.upscalerHint(fsrInstalled: s.fsrInstalled)
+                            : opt.id == wineRuntime.id ? s.settings.runtimeHint(arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch)
+                            : opt.hint
                         if !hint.isEmpty { Text(hint).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                     }
                     Spacer()
@@ -223,10 +225,17 @@ struct Launcher: View {
                         let label = opt.id == "WINMAC_PROMPTS" ? s.settings.padDefault(opt) : opt.defaultLabel
                         Text(opt.id == upscaler.id ? s.settings.upscalerDefault(fsrInstalled: fsr) : label).tag(nil as String?)
                         ForEach(opt.id == upscaler.id ? s.settings.upscalerChoices : opt.choices, id: \.0) { value, label in
-                            Text(s.settings.upscalerLabel(value, label, fsrInstalled: fsr, reducedGrid: grid)).tag(Optional(value))
+                            let itemLabel = opt.id == wineRuntime.id
+                                ? s.settings.runtimeLabel(value, label, arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch)
+                                : s.settings.upscalerLabel(value, label, fsrInstalled: fsr, reducedGrid: grid)
+                            let runtimeDisabled = opt.id == wineRuntime.id && (
+                                (value == "arm64-crossarch" && (!s.arm64Installed || !s.arm64CrossArch))
+                                || (value == "arm64-fex" && !s.arm64Installed))
+                            Text(itemLabel).tag(Optional(value))
                                 .disabled((opt.id == "WINMAC_OUTPUT" && !s.settings.supportsOutput(value))
                                           || (!fsr && value.hasPrefix("fsr4-"))
-                                          || (!grid && Settings.needsReducedGrid(value)))
+                                          || (!grid && Settings.needsReducedGrid(value))
+                                          || runtimeDisabled)
                         }
                     }.labelsHidden().frame(width: 175).disabled(!active.contains(opt.id))
                 }.help(opt.id)
