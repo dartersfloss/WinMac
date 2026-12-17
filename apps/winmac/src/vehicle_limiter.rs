@@ -1,4 +1,5 @@
 //! Optional adaptive speed limiter for the Series 1.0.2.1 driving routine.
+#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 //! ABI, call sites and control flow adapted from Chris346logo/dualsense-ps5-parity
 //! b6f261739eca16390b3cd9b363324d51f6c1f2c7 (GPL-3.0), source-files/crates/
 //! larp-hle/src/modules/gameinput/dualsense/limiter.rs. The title owns the
@@ -45,10 +46,15 @@ fn gas(accel: f32, requested: f32, bounded: bool) -> f32 {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub(super) use title::install;
 
-#[cfg(windows)]
+#[cfg(all(windows, not(target_arch = "x86_64")))]
+pub(super) unsafe fn install(_image: &winmac_loader::LoadedImage, _trace: bool) -> anyhow::Result<()> {
+    anyhow::bail!("vehicle speed limiter requires x86_64 guest thunks")
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 mod title {
     use super::{Gate, decide, gas};
     use std::sync::{

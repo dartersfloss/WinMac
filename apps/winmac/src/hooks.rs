@@ -105,6 +105,7 @@ static SCALE_CROWD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 static SCALE_TRAFFIC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
 
 // The getter as it was, then its answer in xmm0 times the scale.
+#[cfg(target_arch = "x86_64")]
 macro_rules! density_hook {
     ($name:ident, $orig:ident, $scale:ident) => {
         #[unsafe(naked)]
@@ -124,11 +125,85 @@ macro_rules! density_hook {
     };
 }
 
+#[cfg(target_arch = "x86_64")]
 density_hook!(crowd_active_hook, ORIG_CROWD_ACTIVE, SCALE_CROWD_ACTIVE);
+#[cfg(target_arch = "x86_64")]
 density_hook!(crowd_hook, ORIG_CROWD, SCALE_CROWD);
+#[cfg(target_arch = "x86_64")]
 density_hook!(crowd_places_hook, ORIG_CROWD_PLACES, SCALE_CROWD);
+#[cfg(target_arch = "x86_64")]
 density_hook!(traffic_hook, ORIG_TRAFFIC, SCALE_TRAFFIC);
+#[cfg(target_arch = "x86_64")]
 density_hook!(traffic_parked_hook, ORIG_TRAFFIC_PARKED, SCALE_TRAFFIC);
+
+#[cfg(target_arch = "x86_64")]
+fn density_hook_addrs() -> [usize; 5] {
+    [
+        crowd_active_hook as *const () as usize,
+        crowd_hook as *const () as usize,
+        crowd_places_hook as *const () as usize,
+        traffic_hook as *const () as usize,
+        traffic_parked_hook as *const () as usize,
+    ]
+}
+
+/// On `arm64ec`, emit 5 tiny x86-64 stubs into executable memory so x86-64
+/// title callers scale `xmm0` without needing x86-64 `#[unsafe(naked)]`.
+#[cfg(not(target_arch = "x86_64"))]
+fn density_hook_addrs() -> [usize; 5] {
+    use std::sync::OnceLock;
+
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(addr: *const core::ffi::c_void, size: usize, ty: u32, prot: u32) -> *mut core::ffi::c_void;
+        fn VirtualProtect(addr: *const core::ffi::c_void, size: usize, prot: u32, old: *mut u32) -> i32;
+    }
+
+    const STRIDE: usize = 64;
+    static SLAB: OnceLock<usize> = OnceLock::new();
+    let base = *SLAB.get_or_init(|| {
+        let pairs: [(&AtomicUsize, &std::sync::atomic::AtomicU32); 5] = [
+            (&ORIG_CROWD_ACTIVE, &SCALE_CROWD_ACTIVE),
+            (&ORIG_CROWD, &SCALE_CROWD),
+            (&ORIG_CROWD_PLACES, &SCALE_CROWD),
+            (&ORIG_TRAFFIC, &SCALE_TRAFFIC),
+            (&ORIG_TRAFFIC_PARKED, &SCALE_TRAFFIC),
+        ];
+        let size = pairs.len() * STRIDE;
+        // SAFETY: allocates a private slab for 5 64-byte x86-64 stubs.
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+                as *mut u8;
+            assert!(!mem.is_null(), "VirtualAlloc failed for density hook stubs");
+            for (i, &(orig, scale)) in pairs.iter().enumerate() {
+                let mut stub = [0xCCu8; STRIDE];
+                // pushfq; sub rsp, 0x20
+                stub[0..5].copy_from_slice(&[0x9C, 0x48, 0x83, 0xEC, 0x20]);
+                // mov rax, imm64(&orig); call qword ptr [rax]
+                stub[5..7].copy_from_slice(&[0x48, 0xB8]);
+                stub[7..15].copy_from_slice(&((orig as *const AtomicUsize) as u64).to_le_bytes());
+                stub[15..17].copy_from_slice(&[0xFF, 0x10]);
+                // mov rax, imm64(&scale); mulss xmm0, dword ptr [rax]
+                stub[17..19].copy_from_slice(&[0x48, 0xB8]);
+                stub[19..27].copy_from_slice(
+                    &((scale as *const std::sync::atomic::AtomicU32) as u64).to_le_bytes(),
+                );
+                stub[27..31].copy_from_slice(&[0xF3, 0x0F, 0x59, 0x00]);
+                // add rsp, 0x20; popfq; ret
+                stub[31..37].copy_from_slice(&[0x48, 0x83, 0xC4, 0x20, 0x9D, 0xC3]);
+                std::ptr::copy_nonoverlapping(stub.as_ptr(), mem.add(i * STRIDE), STRIDE);
+            }
+            let mut old = 0;
+            VirtualProtect(mem.cast(), size, PAGE_EXECUTE_READ, &mut old);
+            mem as usize
+        }
+    });
+    [base, base + STRIDE, base + 2 * STRIDE, base + 3 * STRIDE, base + 4 * STRIDE]
+}
 
 type TitleHook<'a> = (&'a str, &'a winmac_game::hooks::Function, usize, &'a AtomicUsize);
 
@@ -175,14 +250,15 @@ pub fn population(base: usize) {
         tracing::warn!("hook: none in the table (the density getters): WINMAC_CROWD_DENSITY and WINMAC_TRAFFIC_DENSITY do nothing");
         return;
     };
+    let [h_crowd_active, h_crowd, h_crowd_places, h_traffic, h_traffic_parked] = density_hook_addrs();
     let crowd: [TitleHook; 3] = [
-        ("the crowd's active share", &p.crowd_active, crowd_active_hook as *const () as usize, &ORIG_CROWD_ACTIVE),
-        ("the crowd density", &p.crowd, crowd_hook as *const () as usize, &ORIG_CROWD),
-        ("the crowd density at set places", &p.crowd_places, crowd_places_hook as *const () as usize, &ORIG_CROWD_PLACES),
+        ("the crowd's active share", &p.crowd_active, h_crowd_active, &ORIG_CROWD_ACTIVE),
+        ("the crowd density", &p.crowd, h_crowd, &ORIG_CROWD),
+        ("the crowd density at set places", &p.crowd_places, h_crowd_places, &ORIG_CROWD_PLACES),
     ];
     let traffic: [TitleHook; 2] = [
-        ("the traffic density", &p.traffic, traffic_hook as *const () as usize, &ORIG_TRAFFIC),
-        ("the parked traffic density", &p.traffic_parked, traffic_parked_hook as *const () as usize, &ORIG_TRAFFIC_PARKED),
+        ("the traffic density", &p.traffic, h_traffic, &ORIG_TRAFFIC),
+        ("the parked traffic density", &p.traffic_parked, h_traffic_parked, &ORIG_TRAFFIC_PARKED),
     ];
     let crowd_ok = crowd_asked && group_matches(base, &crowd) && place_group(base, &crowd);
     let traffic_ok = traffic_asked && group_matches(base, &traffic) && place_group(base, &traffic);

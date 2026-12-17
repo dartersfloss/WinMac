@@ -482,7 +482,8 @@ pub use native_metal::{
 };
 #[cfg(windows)]
 pub use watch::{
-    Writing as KernelWrite, fault_tracking, rosetta, stores_need_patching, title_memory_aliased,
+    Writing as KernelWrite, crossarch, fault_tracking, native_arm64_wine, rosetta,
+    stores_need_patching, title_memory_aliased, wine_darwin,
     title_memory_aliased_many, title_memory_remapped, title_memory_written_pages, writing as kernel_will_write,
 };
 
