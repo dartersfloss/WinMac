@@ -3053,6 +3053,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             case K_DRAIN: {
                 if (len != 2) { ok = 0; break; }
                 M4_FLUSH_MID_CB(o[0] != 0);
+                if (!o[0] && drain_gpu_shared_enabled() && drain_shared_ev) {
+                    u64 _dv = ++drain_ev_seq;
+                    [q4 signalEvent:drain_shared_ev value:_dv];
+                    [q4 waitForEvent:drain_shared_ev value:_dv];
+                }
                 break;
             }
             default:

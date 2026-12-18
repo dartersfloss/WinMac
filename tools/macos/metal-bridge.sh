@@ -185,6 +185,26 @@ typedef uint64_t u64;
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
 static id<MTLSharedEvent> event;
+// Opt-in GPU-only inter-CB sync on K_DRAIN without CPU wait (`WINMAC_DRAIN_GPU=shared`).
+// Measured on Apple family 9 (M4 Max) only; off by default.
+static id<MTLSharedEvent> drain_shared_ev;
+static u64 drain_ev_seq;
+static os_unfair_lock drain_ev_lock = OS_UNFAIR_LOCK_INIT;
+static int drain_gpu_shared_env(const char *v)
+{
+    return v && (strcmp(v, "shared") == 0 || strcmp(v, "1") == 0);
+}
+static int drain_gpu_shared_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *v = getenv("WINMAC_DRAIN_GPU");
+        cached = drain_gpu_shared_env(v);
+        if (cached)
+            fprintf(stderr, "winmac_metal: K_DRAIN GPU-only MTLSharedEvent sync active (WINMAC_DRAIN_GPU=%s)\n", v);
+    }
+    return cached;
+}
 // Every resource is untracked, so Metal orders nothing by itself: every
 // encoder waits for this fence when it starts and updates it when it ends,
 // which keeps all work on the queue in order (to be relaxed later).
@@ -705,6 +725,7 @@ static NTSTATUS init(void *p)
             device = MTLCreateSystemDefaultDevice();
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
             event = [device newSharedEvent];
+            drain_shared_ev = [device newSharedEvent];
             fence = [device newFence];
             MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
             rd.label = @"winmac";
@@ -6247,6 +6268,8 @@ static NTSTATUS submit(void *p)
         }
         u64 previous_indirect_buffer = 0;
         int compute_wrote_since_enc = 0, ind_c_saw_barrier = 0;
+        int skip_fence_wait = 0;
+        int drain_gpu_shared = drain_gpu_shared_enabled();
         static id<MTLDepthStencilState> default_depth = nil;
         if (!default_depth) {
             MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
@@ -6290,11 +6313,13 @@ static NTSTATUS submit(void *p)
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute == 1 && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
             } \
             ENC_NOTED(compute, 'C') \
-            [compute waitForFence:fence]; }
+            if (!skip_fence_wait) [compute waitForFence:fence]; \
+            skip_fence_wait = 0; }
 #define BLIT if (!blit) { END_COMPUTE END_RENDER \
             blit = [commands blitCommandEncoder]; if (profile_cpu) atomic_fetch_add(&enc_blit, 1); \
             ENC_LABEL(blit, 'B') \
-            [blit waitForFence:fence]; }
+            if (!skip_fence_wait) [blit waitForFence:fence]; \
+            skip_fence_wait = 0; }
 #define END_ACCEL if (accel) { [accel updateFence:fence]; [accel endEncoding]; accel = nil; gt_cur = NULL; }
 // (WINMAC_METAL_GPU_TIMES: a structure encoder is timed as a compute encoder is, under the pipeline number GT_ACCEL;
 // the bridge's own kernels under GT_DECODE + pass, GT_POSITIONS and GT_VIEW: GT_OWN marks an encoder for one.)
@@ -6324,7 +6349,8 @@ static NTSTATUS submit(void *p)
                 accel = [commands accelerationStructureCommandEncoder]; \
             } \
             ENC_NOTED(accel, 'A') \
-            [accel waitForFence:fence]; }
+            if (!skip_fence_wait) [accel waitForFence:fence]; \
+            skip_fence_wait = 0; }
         // WINMAC_METAL_GPU_TIMES at 2 or more: bottom builds, bottom refits and top builds are timed apart
         // (pipeline numbers GT_ACCEL, +1 and +2), each kind in an encoder of its own.
 #define GT_ACCEL_KIND(tag) if (accel && gt_cur && gt_env_level() >= 2 && gt_cur->pipe != (tag)) { END_ACCEL } \
@@ -7624,7 +7650,8 @@ static NTSTATUS submit(void *p)
                 ENC_LABEL(render, 'R')
                 if (!render) { ok = 0; break; }
                 RESET_RENDER_CACHE();
-                [render waitForFence:fence beforeStages:ALL_RENDER];
+                if (!skip_fence_wait) [render waitForFence:fence beforeStages:ALL_RENDER];
+                skip_fence_wait = 0;
                 pass_w = o[48];
                 pass_h = o[49];
                 if (fg_pass_capture_enabled() && !fg_temporal_seen) {
@@ -7869,7 +7896,8 @@ static NTSTATUS submit(void *p)
                 ENC_LABEL(render, 'R')
                 if (!render) { ok = 0; break; }
                 RESET_RENDER_CACHE();
-                [render waitForFence:fence beforeStages:ALL_RENDER];
+                if (!skip_fence_wait) [render waitForFence:fence beforeStages:ALL_RENDER];
+                skip_fence_wait = 0;
                 END_RENDER
                 break;
             }
@@ -7901,7 +7929,8 @@ static NTSTATUS submit(void *p)
                     ENC_LABEL(render, 'R')
                     if (!render) { ok = 0; break; }
                     RESET_RENDER_CACHE();
-                    [render waitForFence:fence beforeStages:ALL_RENDER];
+                    if (!skip_fence_wait) [render waitForFence:fence beforeStages:ALL_RENDER];
+                    skip_fence_wait = 0;
                     [render setRenderPipelineState:cp];
                     [render setScissorRect:(MTLScissorRect){ cx, cy, rw, rh }];
                     [render setFragmentBytes:cv length:sizeof(cv) atIndex:0];
@@ -8281,6 +8310,43 @@ static NTSTATUS submit(void *p)
                 // An indirect dispatch whose group count GPU passes just before it fill
                 // in ran with a stale count in the same command buffer; what was encoded is committed here first.
                 if (len != 2) { ok = 0; break; }
+                if (!o[0] && drain_gpu_shared && drain_shared_ev) {
+                    // Order split command buffers on the GPU via MTLSharedEvent without
+                    // carrying the intra-CB MTLFence across the event boundary (stacking
+                    // updateFence + encodeSignalEvent + encodeWaitForEvent + waitForFence
+                    // stalls Apple9 to >200 ms).
+                    if (compute) { [compute endEncoding]; compute = nil; rt_run.buffer = 0; enc_is_decode = 0; compute_dirty = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; RESET_COMPUTE_CACHE(); }
+                    if (blit) { [blit endEncoding]; blit = nil; }
+                    if (render) { [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
+                    if (accel) { [accel endEncoding]; accel = nil; gt_cur = NULL; }
+                    os_unfair_lock_lock(&residency_lock);
+                    drain_pending_residency();
+                    if (residency_dirty) { pace_residency(residency); if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
+                    os_unfair_lock_unlock(&residency_lock);
+                    id<MTLCommandBuffer> _pre_cb = commands;
+                    u64 dseq = ++drain_ev_seq;
+                    [_pre_cb encodeSignalEvent:drain_shared_ev value:dseq];
+                    NSDictionary *pre_notes = enc_notes;
+                    if (enc_notes) { enc_notes = [NSMutableDictionary new]; enc_note = nil; }
+                    [_pre_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                        atomic_fetch_sub(&cb_inflight, 1); atomic_store(&cb_last_done_ns, now_ns());
+                        if (done.status == MTLCommandBufferStatusError) {
+                            if (error_word) { atomic_fetch_add(error_word, 1); report_error(done, 0, pre_notes); }
+                            os_unfair_lock_lock(&drain_ev_lock);
+                            if (drain_shared_ev.signaledValue < dseq) drain_shared_ev.signaledValue = dseq;
+                            os_unfair_lock_unlock(&drain_ev_lock);
+                        }
+                        if (gpu_word && done.status == MTLCommandBufferStatusCompleted
+                            && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0)
+                            atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
+                    }];
+                    atomic_fetch_add(&cb_inflight, 1); atomic_store(&cb_last_commit_ns, now_ns());
+                    commit_timed(_pre_cb);
+                    commands = cd ? [queue commandBufferWithDescriptor:cd] : [queue commandBufferWithUnretainedReferences];
+                    [commands encodeWaitForEvent:drain_shared_ev value:dseq];
+                    skip_fence_wait = 1;
+                    break;
+                }
                 id<MTLCommandBuffer> drain_prev = commands;
                 FLUSH_PRE_MFX();
                 if (o[0] && drain_prev != commands) [drain_prev waitUntilCompleted];
