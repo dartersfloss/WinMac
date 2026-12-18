@@ -36,6 +36,36 @@ for arch in x86_64 arm64; do
         -I"$ROOT" -c -x objective-c "$TMP/bridge.m" -o "$TMP/bridge-$arch.o"
 done
 
+# Fit a saved counter again when the interpolated drawable changes size.
+# Exercise the two call sites without opening a display or sampling FPS.
+{
+    printf '%s\n' '#import <Metal/Metal.h>' '#include <assert.h>' '#include <math.h>'
+    sed -n '/^static CGSize hud_window_points;/p; /^struct fps_hud_uniform {/,/^};/p; /^static void fit_fps_hud(/,/^}/p' "$TMP/bridge.m"
+    cat <<'OBJC'
+int main(void) {
+    struct fps_hud_uniform hud = {0};
+    hud.inv_target[2] = 2;
+    hud_window_points = (CGSize){1280, 800};
+    CGSize target = {2560, 1600}, viewport = {2560, 1440};
+OBJC
+    sed -n '/^[[:space:]]*fit_fps_hud(&hud,/p' "$ROOT/tools/metal/bridge/mtl4-fx.h"
+    cat <<'OBJC'
+    assert(fabsf(hud.inv_target[0] * 2560 - 1) < 1e-6f);
+    assert(fabsf(hud.inv_target[1] * 1440 - 1) < 1e-6f);
+    struct fps_hud_uniform fg_hud_last = hud;
+    hud_window_points = (CGSize){960, 540};
+    CGSize itarget = {960, 540}, iviewport = itarget;
+OBJC
+    sed -n '/^[[:space:]]*fit_fps_hud(&fg_hud_last,/p' "$ROOT/tools/metal/bridge/mtl4-fx.h"
+    cat <<'OBJC'
+    assert(fabsf(fg_hud_last.inv_target[0] * 960 - 0.5f) < 1e-6f);
+    assert(fabsf(fg_hud_last.inv_target[1] * 540 - 0.5f) < 1e-6f);
+}
+OBJC
+} > "$TMP/hud.m"
+/usr/bin/clang -Wall -Wextra -Werror "$TMP/hud.m" -o "$TMP/hud"
+"$TMP/hud"
+
 # 3. Live MetalFX 4 GPU test.
 {
     cat <<'HDR'
