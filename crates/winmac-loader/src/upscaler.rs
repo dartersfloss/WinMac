@@ -34,10 +34,11 @@ pub const MAX_SCALE: f32 = 2.0;
 /// Largest render dimensions permitted by a render scale override.
 pub const MAX_RENDER: (u32, u32) = (3840, 2160);
 /// Largest internal render dimensions that fit in the Series X FidelityFX
-/// render-target pool (`0x2c600000`, 710 MiB; `0.67` at `3840x2160` ->
-/// `2572x1447`). Larger internal dimensions under Series X type `7`
-/// (`metalfx`/`fsr`/`ffx`) exceed the pool cap and assert during init.
-pub const MAX_SERIES_X_FFX_RENDER: (u32, u32) = (2572, 1447);
+/// render-target pool (`0x2c600000`, 710 MiB; exact 16:9 1440p, even and
+/// 16-aligned). Larger internal dimensions under Series X type `7`
+/// (`metalfx`/`fsr`/`ffx`) risk exceeding the pool cap and asserting during
+/// init.
+pub const MAX_SERIES_X_FFX_RENDER: (u32, u32) = (2560, 1440);
 /// Default output size on Series X when `WINMAC_OUTPUT` is unset.
 pub const DEFAULT_SERIES_X_OUTPUT: (u32, u32) = (3840, 2160);
 /// Default output size on Series S when `WINMAC_OUTPUT` is unset.
@@ -176,6 +177,38 @@ pub fn parse_render_size(spec: &str, output: (u32, u32)) -> Option<f32> {
         .filter(|&s| (MIN_SCALE..=MAX_SCALE).contains(&s) && within_max_render(output, s))
 }
 
+/// Nudges a float render scale downward by at most a few pixels when needed
+/// so both truncated width and height are even (required by FSR 4 / Winograd
+/// and half-resolution passes). Scales that already yield even dimensions
+/// are returned unchanged.
+pub fn align_even_scale(output: (u32, u32), scale: f32) -> f32 {
+    if output.0 == 0 || output.1 == 0 {
+        return scale;
+    }
+    let (rw, rh) = render_size(output, scale);
+    if rw % 2 == 0 && rh % 2 == 0 {
+        return scale;
+    }
+    let start_w = rw & !1;
+    for step in 0..16u32 {
+        let Some(cand_w) = start_w.checked_sub(step * 2) else { break };
+        if cand_w < 2 {
+            break;
+        }
+        let base = cand_w as f32 / output.0 as f32;
+        for s in [base, base.next_up()] {
+            if !(MIN_SCALE..=MAX_SCALE).contains(&s) {
+                continue;
+            }
+            let (cw, ch) = render_size(output, s);
+            if cw == cand_w && cw <= rw && ch <= rh && ch % 2 == 0 {
+                return s;
+            }
+        }
+    }
+    scale
+}
+
 /// Resolves `WINMAC_RENDER_SIZE` and `WINMAC_RENDER_SCALE` into `(scale, render_size)`.
 /// Returns `None` when neither switch is set.
 pub fn wanted_render_scale(
@@ -206,7 +239,10 @@ pub fn wanted_render_scale(
                 DEFAULT_SERIES_X_OUTPUT
             });
             match parse_render_scale(spec).filter(|&s| within_max_render(eff_out, s)) {
-                Some(scale) => Some(Ok((scale, render_size(eff_out, scale)))),
+                Some(scale) => {
+                    let scale = align_even_scale(eff_out, scale);
+                    Some(Ok((scale, render_size(eff_out, scale))))
+                }
                 None => Some(Err(format!(
                     "{RENDER_SCALE_SWITCH}={spec}: expected {MIN_SCALE}..={MAX_SCALE} with render size at most {}x{} for output {}x{}",
                     MAX_RENDER.0, MAX_RENDER.1, eff_out.0, eff_out.1
@@ -218,13 +254,14 @@ pub fn wanted_render_scale(
 }
 
 /// Clamps `scale` for Series X FidelityFX (type `7`) so the resulting internal
-/// render dimensions stay within [`MAX_SERIES_X_FFX_RENDER`]. Returns
-/// `(effective_scale, render_size, was_clamped)`.
+/// render dimensions stay within [`MAX_SERIES_X_FFX_RENDER`] and are even.
+/// Returns `(effective_scale, render_size, was_clamped)`.
 pub fn clamp_series_x_ffx_scale(scale: f32, output: Option<(u32, u32)>) -> (f32, (u32, u32), bool) {
     let out = output.unwrap_or(DEFAULT_SERIES_X_OUTPUT);
     let (rw, rh) = render_size(out, scale);
     if rw <= MAX_SERIES_X_FFX_RENDER.0 && rh <= MAX_SERIES_X_FFX_RENDER.1 {
-        return (scale, (rw, rh), false);
+        let aligned = align_even_scale(out, scale);
+        return (aligned, render_size(out, aligned), false);
     }
     let mut clamped = (MAX_SERIES_X_FFX_RENDER.0 as f32 / out.0 as f32)
         .min(MAX_SERIES_X_FFX_RENDER.1 as f32 / out.1 as f32)
@@ -239,6 +276,7 @@ pub fn clamp_series_x_ffx_scale(scale: f32, output: Option<(u32, u32)>) -> (f32,
         }
         clamped = next;
     }
+    let clamped = align_even_scale(out, clamped);
     (clamped, render_size(out, clamped), true)
 }
 
@@ -516,32 +554,45 @@ mod tests {
 
     #[test]
     fn series_x_ffx_default_scale_maps_upscaler_mode() {
-        assert_eq!(series_x_ffx_default_scale(None, None), (0.67, render_size(DEFAULT_SERIES_X_OUTPUT, 0.67)));
-        assert_eq!(series_x_ffx_default_scale(Some("quality"), None), (0.67, (2572, 1447)));
-        assert_eq!(series_x_ffx_default_scale(Some("BALANCED"), None), (0.58, render_size((3840, 2160), 0.58)));
+        let (_, d_none) = series_x_ffx_default_scale(None, None);
+        assert_eq!(d_none, (2560, 1440));
+        let (_, d_qual) = series_x_ffx_default_scale(Some("quality"), None);
+        assert_eq!(d_qual, (2560, 1440));
+        let (_, (bw, bh)) = series_x_ffx_default_scale(Some("BALANCED"), None);
+        assert_eq!((bw % 2, bh % 2), (0, 0));
+        assert!(bw <= 2228 && bh <= 1254);
         assert_eq!(series_x_ffx_default_scale(Some("performance"), None), (0.50, (1920, 1080)));
-        assert_eq!(
-            series_x_ffx_default_scale(Some("62%"), Some((2560, 1440))),
-            (0.62, render_size((2560, 1440), 0.62))
-        );
-        assert_eq!(series_x_ffx_default_scale(Some("invalid"), None), (0.67, (2572, 1447)));
-        assert_eq!(series_x_ffx_default_scale(Some("100%"), None), (0.67, (2572, 1447)));
+        let (_, (w62, h62)) = series_x_ffx_default_scale(Some("62%"), Some((2560, 1440)));
+        assert_eq!((w62 % 2, h62 % 2), (0, 0));
+        assert_eq!(series_x_ffx_default_scale(Some("invalid"), None).1, (2560, 1440));
+        assert_eq!(series_x_ffx_default_scale(Some("100%"), None).1, (2560, 1440));
         let (_, (w75_4k, h75_4k)) = series_x_ffx_default_scale(Some("75%"), None);
-        assert!(w75_4k <= MAX_SERIES_X_FFX_RENDER.0 && h75_4k <= MAX_SERIES_X_FFX_RENDER.1);
+        assert_eq!((w75_4k, h75_4k), (2560, 1440));
         assert_eq!(series_x_ffx_default_scale(Some("75%"), Some((2560, 1440))), (0.75, (1920, 1080)));
+
+        // 1080p Series X modes must not yield odd render dimensions (e.g. 1286x723 or 1113x626).
+        let (_, (qw, qh)) = series_x_ffx_default_scale(Some("quality"), Some((1920, 1080)));
+        assert_eq!((qw, qh), (1284, 722));
+        let (_, (rw58, rh58)) = wanted_render_scale(None, Some("0.58"), Some((1920, 1080)), false).unwrap().unwrap();
+        assert_eq!((rw58, rh58), (1110, 624));
+        // Already-even scales stay exact.
+        let (s625, d625) = wanted_render_scale(None, Some("0.625"), Some((2560, 1440)), false).unwrap().unwrap();
+        assert_eq!((s625, d625), (0.625, (1600, 900)));
     }
 
     #[test]
     fn clamp_series_x_ffx_scale_caps_4k_above_pool_limit() {
-        assert_eq!(clamp_series_x_ffx_scale(0.67, None), (0.67, (2572, 1447), false));
+        let (_, (q_w, q_h), q_clamped) = clamp_series_x_ffx_scale(0.67, None);
+        assert!(q_clamped, "0.67 at 4K (2572x1447) clamps cleanly to 2560x1440");
+        assert_eq!((q_w, q_h), (2560, 1440));
+
         let exact_1440 = parse_render_size("2560x1440", (3840, 2160)).unwrap();
         assert_eq!(clamp_series_x_ffx_scale(exact_1440, Some((3840, 2160))), (exact_1440, (2560, 1440), false));
 
         let (clamped_scale, (rw, rh), clamped) = clamp_series_x_ffx_scale(0.75, Some((3840, 2160)));
         assert!(clamped, "0.75 at 4K exceeds Series X FidelityFX RT pool cap");
         assert!(clamped_scale < 0.75);
-        assert!(rw <= MAX_SERIES_X_FFX_RENDER.0 && rh <= MAX_SERIES_X_FFX_RENDER.1);
-        assert!(rw >= 2560 && rh >= 1440);
+        assert_eq!((rw, rh), (2560, 1440));
 
         assert_eq!(clamp_series_x_ffx_scale(0.75, Some((2560, 1440))), (0.75, (1920, 1080), false));
         assert_eq!(clamp_series_x_ffx_scale(1.0, Some((2560, 1440))), (1.0, (2560, 1440), false));
