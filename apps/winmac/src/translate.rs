@@ -563,9 +563,14 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
             let discovered = AtomicUsize::new(0);
             let path = entry.path();
             std::thread::scope(|s| {
+                // No messages per container. The last sender drops when discovery
+                // and all workers finish, waking the reporter even for empty files.
+                let (running, finished) = std::sync::mpsc::channel();
                 let workers: Vec<_> = (0..threads.max(1))
                     .map(|_| {
+                        let worker = running.clone();
                         s.spawn(|| {
+                            let _running = worker;
                             loop {
                                 let bytes = match lock(&rx).recv() {
                                     Ok(bytes) => bytes,
@@ -639,7 +644,8 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                         })
                     })
                     .collect();
-                let producer = s.spawn(|| {
+                s.spawn(|| {
+                    let _running = running;
                     let _ = crate::discovery::visit_with_total(
                         path,
                         |est| total.store(est, Ordering::Release),
@@ -658,7 +664,7 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                     "containers",
                     &taken,
                     started,
-                    &producer,
+                    &finished,
                     &workers,
                     || {
                         let n = |a: &AtomicUsize| a.load(Ordering::Relaxed);
@@ -772,14 +778,14 @@ pub(crate) fn report<T>(
 /// Like [`report`], but runs concurrently with a streaming discovery producer
 /// so progress lines (and the macOS prewarm progress window) update while the
 /// bounded channel is still being fed.
-fn report_streaming<P, T>(
+fn report_streaming<T>(
     file: &Path,
     total: &AtomicUsize,
     discovered: &AtomicUsize,
     what: &str,
     next: &AtomicUsize,
     started: std::time::Instant,
-    producer: &std::thread::ScopedJoinHandle<'_, P>,
+    finished: &std::sync::mpsc::Receiver<()>,
     workers: &[std::thread::ScopedJoinHandle<'_, T>],
     extra: impl Fn() -> String,
 ) {
@@ -824,23 +830,45 @@ fn report_streaming<P, T>(
             extra()
         ))
     };
-    let mut shown = std::time::Instant::now();
-    while !producer.is_finished() || !workers.iter().all(|w| w.is_finished()) {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        if shown.elapsed() >= every {
-            shown = std::time::Instant::now();
-            if let Some(line) = format_line(false) {
-                if terminal {
-                    eprint!("\r{line}");
-                } else {
-                    eprintln!("{line}");
-                }
+    while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = finished.recv_timeout(every) {
+        if let Some(line) = format_line(false) {
+            if terminal {
+                eprint!("\r{line}");
+            } else {
+                eprintln!("{line}");
             }
         }
     }
     if let Some(line) = format_line(true) {
         eprintln!("{}{line}", if terminal { "\r" } else { "" });
     }
+}
+
+#[test]
+fn streaming_report_wakes_on_completion_before_threads_exit() {
+    use std::sync::mpsc::channel;
+    let (running, finished) = channel();
+    let (release, wait) = channel();
+    let reports = std::cell::Cell::new(0);
+    let jobs = AtomicUsize::new(1);
+    std::thread::scope(|s| {
+        let worker = s.spawn(move || {
+            // Hold the thread open after its work ends. A reporter waiting on
+            // thread exit instead of completion would leave us waiting here.
+            drop(running);
+            wait.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        });
+        report_streaming(
+            Path::new("fixture"), &jobs, &jobs, "containers", &jobs,
+            std::time::Instant::now(), &finished, &[worker],
+            || {
+                reports.set(reports.get() + 1);
+                String::new()
+            },
+        );
+        release.send(()).unwrap();
+    });
+    assert_eq!(reports.get(), 1);
 }
 
 #[cfg(windows)]
