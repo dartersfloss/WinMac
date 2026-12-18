@@ -31,6 +31,18 @@ run_repro() {
     env -i PATH="$PATH" RAYS=0 "$@" bash "$root/tools/macos/repro-native.sh" test.exe 2>/dev/null
 }
 
+# Probe a user install even on Macs with a system converter. Keep the real file
+# command on PATH for the Wine architecture checks below.
+cat > "$root/arm64-path/file" <<'FAKE'
+#!/bin/sh
+echo 'Mach-O 64-bit dynamically linked shared library x86_64'
+FAKE
+chmod +x "$root/arm64-path/file"
+case "$(run_repro PATH="$root/arm64-path:$PATH" WINMAC_WINE_ARM64=1)" in
+    '1|'*'\aarch64-windows\winmac_metal.dll') ;;
+    *) echo "ARM64 discovery failed without HOME" >&2; exit 1 ;;
+esac
+
 # WINMAC_AUDIO_STEADY defaults to 1 on both Rosetta and ARM64; explicit 0 still wins.
 test "$(run_play)" = '1|_'
 test "$(run_play WINMAC_AUDIO_STEADY=0)" = '0|_'
@@ -67,3 +79,14 @@ if file -bL /usr/bin/true 2>/dev/null | head -n 1 | grep -q 'arm64'; then
         *) echo "arm64 WINE binary did not select ARM64 mode: $(run_repro WINE=/usr/bin/true)" >&2; exit 1 ;;
     esac
 fi
+
+# A clean environment has neither a compiler cache nor a default FSR runtime.
+# Exercise cold bridge selection with a stub, without invoking a compiler.
+rm "$root/target/metal-arm64/aarch64-unix/winmac_metal.so"
+cat > "$root/tools/macos/metal-bridge.sh" <<'STUB'
+test "$2" = arm64ec-w64-mingw32-clang
+STUB
+case "$(run_repro WINMAC_WINE_ARM64=1 WINMAC_FSR4=1)" in
+    '1|'*'\aarch64-windows\winmac_metal.dll') ;;
+    *) echo "ARM64 fallback failed without HOME" >&2; exit 1 ;;
+esac

@@ -59,7 +59,9 @@ case "${WINMAC_FSR4:-0}" in
         # The runtime folder install.sh built the bridge against (an install from before it noted one used the
         # folder below).
         fsr_root=$(cat "$REPO/target/$fsr_dir/fsr4-root" 2>/dev/null || cat "$REPO/target/metal-fsr4/fsr4-root" 2>/dev/null || true)
-        export WINMAC_FSR4_ROOT="${WINMAC_FSR4_ROOT:-${fsr_root:-$HOME/Library/Application Support/fsr4-native-macos}}"
+        if [ -n "$fsr_root" ] || [ -n "${HOME:-}" ]; then
+            export WINMAC_FSR4_ROOT="${WINMAC_FSR4_ROOT:-${fsr_root:-$HOME/Library/Application Support/fsr4-native-macos}}"
+        fi
         ;;
 esac
 d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
@@ -79,7 +81,7 @@ if [ "$WINE_IS_ARM64" = 1 ]; then
             CC_WIN="$WINMAC_LLVM_MINGW/bin/arm64ec-w64-mingw32-clang"
         elif [ -x "$REPO/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang" ]; then
             CC_WIN="$REPO/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang"
-        elif [ -x "$HOME/Library/Caches/winmac-macos-arm64/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang" ]; then
+        elif [ -n "${HOME:-}" ] && [ -x "$HOME/Library/Caches/winmac-macos-arm64/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang" ]; then
             CC_WIN="$HOME/Library/Caches/winmac-macos-arm64/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang"
         else
             CC_WIN="arm64ec-w64-mingw32-clang"
@@ -92,7 +94,8 @@ if [ "$WINE_IS_ARM64" = 1 ]; then
         if [ -f /usr/local/lib/libmetalirconverter.dylib ] && file -bL /usr/local/lib/libmetalirconverter.dylib 2>/dev/null | head -n 1 | grep -q 'arm64'; then
             export WINMAC_MSC_LIB=/usr/local/lib/libmetalirconverter.dylib
         else
-            for _cx_app in "/Applications/CrossOver Preview.app" "$HOME/Applications/CrossOver Preview.app"; do
+            for _cx_app in "/Applications/CrossOver Preview.app" "${HOME:+$HOME/Applications/CrossOver Preview.app}"; do
+                [ -n "$_cx_app" ] || continue
                 _cx_msc="$_cx_app/Contents/SharedSupport/CrossOver/lib/apple_gptk/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
                 if [ -f "$_cx_msc" ] && file -bL "$_cx_msc" 2>/dev/null | head -n 1 | grep -q 'arm64'; then
                     export WINMAC_MSC_LIB="$_cx_msc"
