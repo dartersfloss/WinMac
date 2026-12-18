@@ -750,7 +750,10 @@ pub fn run(
         let mode = prompt_mode.unwrap_or_default();
         let renderer: Option<(Vec<Style>, hook::Pick)> = if prompts && mode == "auto" {
             input::prompts::enable();
-            Some((vec![Style::PlayStation, Style::KeyCaps, Style::MenuKeys], Box::new(input::prompts::current)))
+            Some((
+                vec![Style::PlayStation, Style::Nintendo, Style::KeyCaps, Style::MenuKeys],
+                Box::new(input::prompts::current),
+            ))
         } else {
             let style = match mode.as_str() {
                 "xbox" => None,
