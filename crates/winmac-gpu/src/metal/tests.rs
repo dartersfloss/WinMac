@@ -3696,3 +3696,158 @@ fn halves_group_skip_matches_flattened_walk_bit_for_bit() {
         m.release(h);
     }
 }
+
+#[test]
+fn fma_f16_lowerings_match_single_rounding_on_metal() {
+    use crate::descriptor::metal::Entry;
+    use winmac_shader::emit::{self, Options};
+    use winmac_shader::emit::root::{Visibility, with_root_signature};
+    use winmac_shader::native::{ComputeIo, StageIo};
+    use winmac_shader::{Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
+
+    let name = "fma_f16_lowerings_match_single_rounding_on_metal";
+    let Some(m) = bridge(name) else { return };
+
+    // One synthetic wave64 kernel. Each lane varies the first operand's
+    // bits and writes the low half of v1 to its own four-byte slot.
+    let words: [u32; 12] = [
+        0xBE85_0380,                         // s5 = 0
+        0xF408_0202, 125 << 25,             // s[8:11] = descriptor at s[4:5]
+        0x3404_0082,                         // v2 = tid * 4
+        0x4A06_0000,                         // v3 = tid + s0
+        0x7E08_0201, 0x7E0A_0202,           // v4 = s1, v5 = s2
+        0xD74B_0001, 0x103 | (0x104 << 9) | (0x105 << 18), // v_fma_f16 v1, v3, v4, v5
+        0xE070_1000, 0x8002_0102,           // buffer_store_dword v1, v2, s[8:11]
+        0xBF81_0000,
+    ];
+    let mut empty_dxbc = Vec::new();
+    empty_dxbc.extend_from_slice(b"DXBC");
+    empty_dxbc.extend_from_slice(&[0u8; 16]);
+    empty_dxbc.extend_from_slice(&1u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&32u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&0u32.to_le_bytes());
+    let container_in = Container::parse(&empty_dxbc).expect("empty dxbc");
+
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 3, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ],
+        used: vec![
+            UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+        ],
+        io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [128, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let ir = winmac_shader::ir::build(&native.code, true, 16).expect("ir");
+    let st = winmac_shader::structure::structure(&ir).expect("st");
+    let res = winmac_shader::resource::track(&ir, &native.layout, HwStage::Cs, Some(&st)).expect("res");
+    let io = winmac_shader::io::raise(&ir, &native).expect("io");
+
+    let build_pipe = |mode: u32| -> Option<(ComputePipeline, Vec<u8>)> {
+        let opts = Options {
+            host_wave32: true,
+            narrow_waves: true,
+            halves_exchange: true,
+            halves_walk: true,
+            halves_whole_wave: true,
+            halves_fast_first: true,
+            f16_lean: mode == 1, native_f16: mode == 2,
+            ..Default::default()
+        };
+        let sh = emit::emit_with(&container_in, &native, &ir, &st, &io, &res, opts).expect("emit");
+        let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
+        let cont = with_root_signature(&sh.dxil, &built.root.serialize()).expect("sig");
+        let pipe = match m.compute_pipeline(&cont) {
+            Ok(p) => p,
+            Err(e) if e.contains("WINMAC_MSC_LIB") => {
+                println!("SKIPPED {name}: {e}");
+                return None;
+            }
+            Err(e) => panic!("pipeline failed (mode={mode}): {e}"),
+        };
+        Some((pipe, sh.dxil))
+    };
+    let Some((base, plain)) = build_pipe(0) else { return };
+    let Some((lean, shorter)) = build_pipe(1) else { return };
+    let Some((native, half)) = build_pipe(2) else { return };
+    assert!(plain != shorter && shorter != half && plain != half, "expected distinct FMA lowerings");
+
+    const N: usize = 128;
+    let heap = Memory::new(0x1_0000);
+    let wh = m.wrap(heap.at, heap.len).expect("wrap heap");
+    let out = m.new_buffer(N * 4).expect("UAV");
+    let run = |pipe: ComputePipeline, args: [u32; 3]| -> Vec<u32> {
+        let (out_gpu, out_cpu) = (out.gpu, out.cpu);
+        // SAFETY: `heap` holds at least 1 Entry and `out_cpu` holds N u32s.
+        unsafe {
+            heap.at.cast::<Entry>().write(Entry { gpu: out_gpu, view: 0, metadata: (N * 4) as u64 });
+            std::ptr::write_bytes(out_cpu as *mut u8, 0xa5, N * 4);
+        }
+        let mut root_ud = [0u32; 16];
+        root_ud[..3].copy_from_slice(&args);
+        let ud_bytes: &[u8] = unsafe { std::slice::from_raw_parts(root_ud.as_ptr().cast(), 64) };
+        let mut s = Stream::default();
+        s.dispatch(pipe.handle, pipe.threads, (wh.handle, 0), ud_bytes, [1, 1, 1]);
+        s.barrier();
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "GPU timed out for inputs {args:?}");
+        assert_eq!(m.errors(), 0, "GPU errors for inputs {args:?}");
+        // SAFETY: GPU finished writing N u32s.
+        unsafe { std::slice::from_raw_parts(out_cpu as *const u32, N) }.to_vec()
+    };
+
+    // Finite binary16 operands are integer multiples of 2^-24. Compute a*b+c
+    // exactly at scale 2^-48, then round once, ties to even. Inputs here
+    // exclude infinities, NaNs and additions of two negative zeros.
+    fn units(bits: u32) -> i128 {
+        let e = (bits >> 10) & 31;
+        let f = i128::from(bits & 1023);
+        assert!(e < 31);
+        let magnitude = if e == 0 { f } else { (1024 + f) << (e - 1) };
+        if bits & 0x8000 == 0 {
+            magnitude
+        } else {
+            -magnitude
+        }
+    }
+
+    fn reference(a: u32, b: u32, c: u32) -> u16 {
+        let value = units(a) * units(b) + (units(c) << 24);
+        let sign = if value < 0 { 0x8000 } else { 0 };
+        let abs = value.unsigned_abs();
+        if abs == 0 {
+            return 0;
+        }
+        let shift = (abs.ilog2().saturating_sub(10)).max(24);
+        let kept = abs >> shift;
+        let tail = abs - (kept << shift);
+        let half = 1u128 << (shift - 1);
+        let round_up = tail > half || (tail == half && kept & 1 != 0);
+        let encoded = ((shift - 24) << 10) + kept as u32 + u32::from(round_up);
+        sign | encoded.min(0x7c00) as u16
+    }
+    // Sweep subnormals, the boundary at the smallest normal, values on
+    // either side of one, cancellation, rounding ties and overflow.
+    let mut checked = 0;
+    for (b, c) in [(0x3c00, 0), (0x3bff, 0x8001), (0x3c01, 0xbc00), (0x0400, 1),
+                   (0x3555, 1), (0x7bff, 0x0400), (0x3c00, 0x1000)] {
+        for first in [0, 0x0380, 0x0400, 0x1800, 0x37c0, 0x3bc0, 0x3c00, 0x4000, 0x7b80, 0x8400, 0xbbc0] {
+            for (variant, pipe) in [("default", base), ("lean", lean), ("native", native)] {
+                let result = run(pipe, [first, b, c]);
+                for (lane, bits) in result.into_iter().enumerate() {
+                    let a = first + lane as u32;
+                    assert_eq!(bits as u16, reference(a, b, c), "{variant}: {a:04x} * {b:04x} + {c:04x}");
+                    checked += 1;
+                }
+            }
+        }
+    }
+    for h in [wh.handle, out.handle, base.handle, lean.handle, native.handle] {
+        m.release(h);
+    }
+    assert_eq!(checked, 3 * 9856);
+}
