@@ -211,6 +211,36 @@ int main(int argc, char **argv) {
             return 16;
         }
 
+        // Stream 2: exercises post-queue-replacement execution when WINMAC_MTL4_TEST_QUEUE_REPLACE=1.
+        u64 s2[32];
+        u64 n2 = 0;
+        // K_FILL(A, 0xA5, 512 bytes) + K_BARRIER + K_COPY(A -> B, 512 bytes)
+        s2[n2++] = 4ull | (5ull << 16); s2[n2++] = ba.handle; s2[n2++] = 0; s2[n2++] = 512; s2[n2++] = 0xA5;
+        s2[n2++] = 2ull | (1ull << 16);
+        s2[n2++] = 3ull | (6ull << 16); s2[n2++] = ba.handle; s2[n2++] = 0; s2[n2++] = bb.handle; s2[n2++] = 0; s2[n2++] = 512;
+        struct submit_args sa2 = { .stream = (u64)(uintptr_t)s2, .words = n2 };
+        if (calls[7](&sa2) || !sa2.ok) {
+            fprintf(stderr, "submit 2 failed at word %llu\n", sa2.bad);
+            return 17;
+        }
+        struct wait_args wa2 = { .serial = sa2.serial, .timeout_ms = 5000 };
+        if (calls[8](&wa2) || wa2.done < sa2.serial) {
+            fprintf(stderr, "wait 2 failed: done=%llu serial=%llu\n", wa2.done, sa2.serial);
+            return 18;
+        }
+        for (int i = 0; i < 100 && atomic_load(&comp) < sa2.serial; i++) usleep(1000);
+        if (atomic_load(&comp) < sa2.serial) {
+            fprintf(stderr, "completion_word 2 did not advance: %llu < %llu\n", atomic_load(&comp), sa2.serial);
+            return 19;
+        }
+        if (atomic_load(&errs) != 0) {
+            fprintf(stderr, "GPU error count 2 non-zero: %llu\n", atomic_load(&errs));
+            return 20;
+        }
+        for (int i = 0; i < 512; i++) {
+            if (bptr[i] != 0xA5) { fprintf(stderr, "B2[%d] = 0x%02x != 0xA5\n", i, bptr[i]); return 21; }
+        }
+
         // Release handles cleanly.
         u64 handles[] = { ba.handle, bb.handle, bc.handle, t_src.handle, t_dst.handle, t_msaa.handle, t_res.handle };
         for (size_t i = 0; i < sizeof(handles) / sizeof(handles[0]); i++) {
@@ -238,4 +268,17 @@ if grep -qE 'mtl4 .* failed|MTL4CommandQueueError' "$TMP/smoke.log"; then
     exit 1
 fi
 
-echo "mtl4-cmd.sh: dual-arch build, WINMAC_HAVE_MTL4=0 check, and live Metal 4 GPU smoke test passed"
+# 4. Live Metal 4 queue-replacement test (WINMAC_MTL4_TEST_QUEUE_REPLACE=1).
+WINMAC_METAL4_CMD=1 WINMAC_MTL4_TEST_QUEUE_REPLACE=1 WINMAC_METAL_NO_CACHE=1 \
+    "$TMP/smoke" "$TMP/out/arm64-unix/winmac_metal.dylib" > "$TMP/recover.log" 2>&1 || {
+    cat "$TMP/recover.log"
+    exit 1
+}
+
+grep -q 'mtl4 replaced command queue #1 (reason=test-replace, at_serial=1, probe=ran)' "$TMP/recover.log"
+if grep -qE 'mtl4 .* failed|MTL4CommandQueueError' "$TMP/recover.log"; then
+    cat "$TMP/recover.log"
+    exit 1
+fi
+
+echo "mtl4-cmd.sh: dual-arch build, WINMAC_HAVE_MTL4=0 check, live Metal 4 GPU smoke, and queue-recovery test passed"

@@ -218,6 +218,8 @@ static void mtl4_wake_all_waiters(void)
     }
 }
 
+#include "mtl4-queue-recovery.h"
+
 static int mtl4_note_fault(const char *where, u64 serial, NSError *err) API_AVAILABLE(macos(26.0))
 {
     if (!err) return 0;
@@ -232,6 +234,7 @@ static int mtl4_note_fault(const char *where, u64 serial, NSError *err) API_AVAI
         fprintf(stderr, "winmac_metal: mtl4 %s serial %llu failed: domain=%s code=%ld iogpu=%ld (%s)\n",
                 where ?: "?", serial, err.domain.UTF8String ?: "?", code, iogpu,
                 err.localizedDescription.UTF8String ?: "?");
+        if (mtl4_gpu_trail_on()) mtl4_log_trail(where, serial);
     }
 
     if (!mtl4_halt_on_fault()) {
@@ -260,6 +263,19 @@ static int mtl4_note_fault(const char *where, u64 serial, NSError *err) API_AVAI
     }
 
     if (halt_now) {
+        int is_disp = where && (!strcmp(where, "present_fg_disp") || !strcmp(where, "present_real"));
+        if (mtl4_queue_recovery_on()) {
+            if (is_disp && mtl4_disp_replaces < MTL4_MAX_QUEUE_REPLACES) {
+                atomic_store(&mtl4_disp_recover_pending, fatal ? 2 : 1);
+                atomic_store(&mtl4_post_fault_bar, 1);
+                return 0;
+            }
+            if (!is_disp && mtl4_queue_replaces < MTL4_MAX_QUEUE_REPLACES) {
+                atomic_store(&mtl4_recover_pending, fatal ? 2 : 1);
+                atomic_store(&mtl4_post_fault_bar, 1);
+                return 0;
+            }
+        }
         if (!atomic_exchange(&mtl4_gpu_halted, 1)) {
             fprintf(stderr, "winmac_metal: mtl4 halting further submissions after %s (code=%ld iogpu=%ld)\n",
                     fatal ? "fatal GPU fault" : "repeated GPU timeouts", code, iogpu);
@@ -841,10 +857,12 @@ static void mtl4_cmd_init(void)
         mtl4_xev = xev;
         mtl4_fence = f4;
         mtl4_rfence = rf4;
+        mtl4_recovery_init();
         mtl4_fx_init();
         mtl4_cmd_is_active = 1;
-        fprintf(stderr, "winmac_metal: Metal 4 command path active (WINMAC_METAL4_CMD=1, ring=%d, tbdr=%d, coalesce=%d, gpu_times=%d, fx4=%d)\n",
-                MTL4_CMD_RING, mtl4_tbdr_pipe_on(), mtl4_blit_coalesce_mode(), gt_env_level(), mtl4_fx_enabled());
+        fprintf(stderr, "winmac_metal: Metal 4 command path active (WINMAC_METAL4_CMD=1, ring=%d, tbdr=%d, coalesce=%d, gpu_times=%d, fx4=%d, recovery=%d, trail=%d)\n",
+                MTL4_CMD_RING, mtl4_tbdr_pipe_on(), mtl4_blit_coalesce_mode(), gt_env_level(), mtl4_fx_enabled(),
+                mtl4_queue_recovery_on(), mtl4_gpu_trail_on());
     } else {
         fprintf(stderr, "winmac_metal: WINMAC_METAL4_CMD=1 requires macOS 26+; using Metal 3\n");
     }

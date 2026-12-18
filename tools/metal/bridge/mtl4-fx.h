@@ -320,6 +320,8 @@ static BOOL present_mtl4_body_impl(
     u64 start, u64 before_fg, u64 before_real, u64 real_ns) API_AVAILABLE(macos(26.0))
 {
     if (!mtl4_fx_is_ready || !mtl4_disp_queue) return NO;
+    mtl4_check_queue_health_locked();
+    mtl4_check_disp_queue_health_locked(&mtl4_disp_queue, &mtl4_disp_fence, &mtl4_disp_fence_armed, &mtl4_disp_done_val);
     if (atomic_load(&mtl4_gpu_halted)) {
         pthread_mutex_unlock(&submit_lock);
         a->width = target.width;

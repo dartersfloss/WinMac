@@ -631,6 +631,21 @@ measurement of time blocked on compilation.
   cross-queue handoffs during upscaling and presentation, while keeping
   `WINMAC_FSR4=1` on its shared-event Metal 3 bridge). Set `WINMAC_MTL4_FX=0`
   to force the Metal 3 MetalFX fallback for A/B testing.
+- **`WINMAC_MTL4_QUEUE_RECOVERY`** *(default `1` when `WINMAC_METAL4_CMD=1`)*:
+  Replaces a Metal 4 command queue (`mtl4_queue` or `mtl4_disp_queue`) with a
+  fresh `MTL4CommandQueue` on the same device when macOS revokes it, hits
+  repeated timeouts, or silently ignores submitted work while advancing fences
+  (capped at 32 replacements before falling back to the halt breaker). Adapted
+  from earlier GPL-3.0-or-later projects (see `NOTICE`). Set `0`
+  to disable queue replacement and keep the immediate halt breaker.
+- **`WINMAC_MTL4_GPU_TRAIL`** *(default `1` when `WINMAC_METAL4_CMD=1`)*:
+  Stamps a lightweight GPU breadcrumb serial at the end of each Metal 4
+  submission and keeps a 64-entry ring of bound pipeline handles and
+  draw/dispatch/RT counts so any fault or silent queue skip logs the first
+  uncompleted submission. Set `0` to disable.
+- **`WINMAC_MTL4_TEST_QUEUE_REPLACE`** *(default `0`, test-only)*: When set to
+  a positive submission count `N`, forces a live `MTL4CommandQueue`
+  replacement once `last_serial >= N` and probes the replacement queue.
 - **Note on `WINMAC_METAL_GPU_TIMES` with `WINMAC_METAL4_CMD=1`:** Metal 4
   `MTL4CounterHeap` timestamps (`writeTimestampIntoHeap:`) drain prior GPU work
   in the command buffer; use `WINMAC_METAL_GPU_TIMES=1..4` for pass attribution

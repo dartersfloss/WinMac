@@ -168,6 +168,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
         pthread_mutex_lock(&submit_lock);
         if (fg_composite_target && !fg_read_only_tail(w, 0, a->words)) fg_composite_target = nil;
+        mtl4_check_queue_health_locked();
 
         if (atomic_load(&mtl4_gpu_halted)) {
             a->serial = last_serial;
@@ -177,6 +178,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         }
 
         id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)mtl4_queue;
+        struct mtl4_trail_entry *cur_trail = mtl4_gpu_trail_on() ? mtl4_trail_begin(last_serial + 1) : NULL;
         id<MTL4ArgumentTable> at_c = (id<MTL4ArgumentTable>)mtl4_at_c;
         id<MTL4ArgumentTable> at_r0 = (id<MTL4ArgumentTable>)mtl4_at_r[0];
         id<MTL4ArgumentTable> at_r1 = (id<MTL4ArgumentTable>)mtl4_at_r[1];
@@ -659,6 +661,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             switch (kind) {
             case K_DISPATCH: {
                 if (len != 12) { ok = 0; break; }
+                if (cur_trail) { cur_trail->dispatches++; mtl4_trail_add_pipe(cur_trail, o[0]); }
                 if (profile_cpu) atomic_fetch_add(&disp_n, 1);
                 FP_COUNT(o[0]);
                 M4_GT_OWN(o[0]);
@@ -1419,6 +1422,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 break;
             case K_RENDER_PIPELINE:
                 if (len != 3 || !r4) { ok = 0; break; }
+                if (cur_trail) mtl4_trail_add_pipe(cur_trail, o[0]);
                 fp_rp = o[0];
                 if (cur_rpipe != o[0]) { [r4 setRenderPipelineState:OBJ(o[0])]; cur_rpipe = o[0]; }
                 if (cur_rdstate != o[1]) {
@@ -1538,6 +1542,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             }
             case K_DRAW:
                 if (len != 6 || !r4) { ok = 0; break; }
+                if (cur_trail) cur_trail->draws++;
                 render_dirty = 1; r_draws++;
                 FP_COUNT(fp_rp); FP_ADD(fp_rp, o[3]);
                 [r4 drawPrimitives:(MTLPrimitiveType)o[0]
@@ -1548,6 +1553,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 break;
             case K_DRAW_INDEXED: {
                 if (len != 9 || !r4) { ok = 0; break; }
+                if (cur_trail) cur_trail->draws++;
                 render_dirty = 1; r_draws++;
                 FP_COUNT(fp_rp); FP_ADD(fp_rp, o[5]);
                 __unsafe_unretained id<MTLBuffer> ib = OBJ(o[3]);
@@ -1568,6 +1574,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             }
             case K_DRAW_MESH:
                 if (len != 7 || !r4) { ok = 0; break; }
+                if (cur_trail) cur_trail->draws++;
                 render_dirty = 1; r_draws++;
                 FP_COUNT(fp_rp); FP_ADD(fp_rp, o[0] * o[1] * o[2]);
                 M4_MESH_DIRTY_WAR(0);
@@ -1577,6 +1584,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 break;
             case K_DRAW_GEOMETRY: {
                 if (len != 11 || !r4) { ok = 0; break; }
+                if (cur_trail) cur_trail->draws++;
                 render_dirty = 1; r_draws++;
                 FP_COUNT(fp_rp); FP_ADD(fp_rp, o[3]);
                 uint32_t vertices = (uint32_t)o[7], prims = (uint32_t)o[8];
@@ -1884,6 +1892,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             }
             case K_BUILD_BOTTOM: {
                 if (len < 6 || len != 6 + o[3] * RT_GEOMETRY_WORDS || !o[0] || !o[3] || !rt_scratch) { ok = 0; break; }
+                if (cur_trail) cur_trail->rt_ops++;
                 u64 rt_need = (o[2] + 255ull) & ~255ull;
                 if (rt_scratch_used + rt_need > rt_scratch.length) {
                     M4_END_CE4();
@@ -1923,6 +1932,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             }
             case K_BUILD_TOP: {
                 if (len != 9 || !o[0] || !o[3] || !o[5] || !rt_scratch) { ok = 0; break; }
+                if (cur_trail) cur_trail->rt_ops++;
                 u64 rt_need = (o[2] + 255ull) & ~255ull;
                 if (rt_scratch_used + rt_need > rt_scratch.length) {
                     M4_END_CE4();
@@ -1950,6 +1960,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             }
             case K_RT_COPY: {
                 if (len != 4 || !o[0] || !o[1] || o[0] == o[1]) { ok = 0; break; }
+                if (cur_trail) cur_trail->rt_ops++;
                 M4_GT_OWN(GT_ACCEL);
                 M4_PREP_ACCEL();
                 if (!ok) break;
@@ -2751,6 +2762,24 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             at += len;
         }
 
+        int stamped_mark = 0;
+        if (ok && mtl4_gpu_trail_on() && mtl4_mark_buf && mtl4_mark_src) {
+            u64 mark_val = last_serial + 1;
+            ((u64 *)mtl4_mark_src.contents)[slot] = mark_val;
+            M4_PREP_BLIT();
+            if (ok) {
+                if (ce4_stages_dirty & M4_CE_ALL3) {
+                    [ce4 barrierAfterEncoderStages:(ce4_stages_dirty & M4_CE_ALL3)
+                               beforeEncoderStages:MTLStageBlit
+                                 visibilityOptions:MTL4VisibilityOptionDevice];
+                }
+                [ce4 copyFromBuffer:mtl4_mark_src sourceOffset:(NSUInteger)(slot * sizeof(u64))
+                           toBuffer:mtl4_mark_buf destinationOffset:0 size:sizeof(u64)];
+                ce4_stages_dirty |= MTLStageBlit;
+                stamped_mark = 1;
+            }
+        }
+
         M4_END_CE4();
         M4_END_R4();
         free(clamped_at);
@@ -2816,6 +2845,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         atomic_store(&cb_last_commit_ns, now_ns());
         [q4 commit:&cb4 count:1 options:opts];
         [q4 signalEvent:event value:serial];
+        if (stamped_mark) mtl4_mark_expected = serial;
         mtl4_last_on_m3 = 0;
 
         a->serial = serial;
