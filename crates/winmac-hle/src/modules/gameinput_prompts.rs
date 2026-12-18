@@ -2,6 +2,8 @@
 //! The UI callback reads one atomic. It never polls a controller or takes a hub lock.
 use super::{KeyState, PADS, PadState};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+#[cfg(any(windows, test))]
+use std::time::{Duration, Instant};
 use winmac_game::prompts::{self, Style};
 
 static AUTO: AtomicBool = AtomicBool::new(false);
@@ -9,6 +11,15 @@ static LAST: AtomicU8 = AtomicU8::new(0);
 const XBOX: u8 = 0;
 const NATIVE: u8 = 1;
 const KEYS: u8 = 2;
+const NINTENDO: u8 = 3;
+
+const VENDOR_SONY: u32 = 0x054C;
+const VENDOR_NINTENDO: u32 = 0x057E;
+
+const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
+const HID_USAGE_JOYSTICK: u16 = 0x04;
+const HID_USAGE_GAMEPAD: u16 = 0x05;
+const HID_USAGE_MULTI_AXIS: u16 = 0x08;
 
 pub fn enable() {
     if let Some((keys, menu)) = super::bound_keys() {
@@ -27,10 +38,144 @@ pub fn current() -> Option<Style> {
 fn style(last: u8, menu: bool) -> Option<Style> {
     match last {
         NATIVE => Some(Style::PlayStation),
+        NINTENDO => Some(Style::Nintendo),
         KEYS if menu => Some(Style::MenuKeys),
         KEYS => Some(Style::KeyCaps),
         _ => None,
     }
+}
+
+/// Whether a HID top-level collection is a game controller (Generic Desktop
+/// joystick, gamepad, or multi-axis controller).
+#[cfg(any(windows, test))]
+fn is_hid_gamepad(usage_page: u16, usage: u16) -> bool {
+    usage_page == HID_USAGE_PAGE_GENERIC
+        && matches!(usage, HID_USAGE_JOYSTICK | HID_USAGE_GAMEPAD | HID_USAGE_MULTI_AXIS)
+}
+
+/// Classifies connected HID gamepads' USB vendor IDs into a prompt family.
+#[cfg(any(windows, test))]
+fn family_from_vendors(vendors: impl IntoIterator<Item = u32>) -> u8 {
+    let mut family = XBOX;
+    for vid in vendors {
+        match vid {
+            VENDOR_SONY => return NATIVE,
+            VENDOR_NINTENDO => family = NINTENDO,
+            _ => {}
+        }
+    }
+    family
+}
+
+/// Rate-limited detector that queries HID vendor IDs only when XInput slot
+/// connectivity changes, plus one delayed retry if the initial probe falls back
+/// to Xbox (in case Wine's HID RawInput list lags behind `WINEXINPUT`).
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct HidDetector {
+    last_mask: u8,
+    cached: u8,
+    retry_at: Option<Instant>,
+}
+
+#[cfg(any(windows, test))]
+impl HidDetector {
+    fn update(
+        &mut self,
+        connected_mask: u8,
+        now: Instant,
+        probe: impl FnOnce() -> u8,
+    ) -> u8 {
+        if connected_mask == 0 {
+            self.last_mask = 0;
+            self.cached = XBOX;
+            self.retry_at = None;
+            return XBOX;
+        }
+        let mask_changed = connected_mask != self.last_mask;
+        let retry_due = self.retry_at.is_some_and(|at| now >= at);
+        if !mask_changed && !retry_due {
+            return self.cached;
+        }
+        self.last_mask = connected_mask;
+        let family = probe();
+        self.cached = family;
+        self.retry_at = if mask_changed && family == XBOX {
+            Some(now + Duration::from_millis(2500))
+        } else {
+            None
+        };
+        family
+    }
+}
+
+/// Queries Win32 Raw Input for connected HID gamepads and classifies their vendor IDs.
+#[cfg(windows)]
+fn query_hid_family() -> u8 {
+    use std::ffi::c_void;
+    use windows_sys::Win32::UI::Input::{
+        GetRawInputDeviceInfoW, GetRawInputDeviceList, RAWINPUTDEVICELIST, RID_DEVICE_INFO,
+        RIDI_DEVICEINFO, RIM_TYPEHID,
+    };
+
+    const MAX_DEVICES: usize = 256;
+    let entry_size = size_of::<RAWINPUTDEVICELIST>() as u32;
+    let mut devices = Vec::new();
+    let mut written = 0usize;
+
+    for _ in 0..2 {
+        let mut count = 0u32;
+        // SAFETY: null list with valid count pointer queries the device count.
+        if unsafe { GetRawInputDeviceList(std::ptr::null_mut(), &mut count, entry_size) }
+            == u32::MAX
+            || count == 0
+        {
+            return XBOX;
+        }
+        let capped = (count as usize).min(MAX_DEVICES);
+        let mut buf_count = capped as u32;
+        devices.resize(capped, RAWINPUTDEVICELIST::default());
+        // SAFETY: `devices` has space for `buf_count` entries of `entry_size` bytes each.
+        let ret = unsafe {
+            GetRawInputDeviceList(devices.as_mut_ptr(), &mut buf_count, entry_size)
+        };
+        if ret != u32::MAX {
+            written = (ret as usize).min(devices.len());
+            break;
+        }
+    }
+
+    let mut vendors = Vec::new();
+    for device in &devices[..written] {
+        if device.dwType != RIM_TYPEHID {
+            continue;
+        }
+        let mut info = RID_DEVICE_INFO {
+            cbSize: size_of::<RID_DEVICE_INFO>() as u32,
+            ..Default::default()
+        };
+        let mut size = size_of::<RID_DEVICE_INFO>() as u32;
+        // SAFETY: `info` is a valid `RID_DEVICE_INFO` buffer of `size` bytes.
+        let ret = unsafe {
+            GetRawInputDeviceInfoW(
+                device.hDevice,
+                RIDI_DEVICEINFO,
+                (&mut info as *mut RID_DEVICE_INFO).cast::<c_void>(),
+                &mut size,
+            )
+        };
+        if ret == u32::MAX {
+            continue;
+        }
+        if info.dwType == RIM_TYPEHID {
+            // SAFETY: `info.dwType == RIM_TYPEHID` selects the `hid` union variant.
+            let hid = unsafe { info.Anonymous.hid };
+            if is_hid_gamepad(hid.usUsagePage, hid.usUsage) {
+                vendors.push(hid.dwVendorId);
+            }
+        }
+    }
+    family_from_vendors(vendors)
 }
 
 fn moved(before: PadState, after: PadState) -> bool {
@@ -57,7 +202,10 @@ pub(super) struct Tracker {
     mouse: PadState,
     keys: Vec<u8>,
     connection: u64,
+    family: u8,
     last: u8,
+    #[cfg(windows)]
+    hid: HidDetector,
 }
 
 impl Tracker {
@@ -70,11 +218,23 @@ impl Tracker {
         scripted: &[u8],
     ) {
         if AUTO.load(Ordering::Relaxed) {
-            self.update(pads, keys, mouse, connection, scripted);
+            #[cfg(windows)]
+            let xinput_family = if connection == 0 {
+                let connected_mask = pads.iter().enumerate().fold(0u8, |mask, (i, pad)| {
+                    if pad.is_some() { mask | (1u8 << i) } else { mask }
+                });
+                self.hid.update(connected_mask, Instant::now(), query_hid_family)
+            } else {
+                XBOX
+            };
+            #[cfg(not(windows))]
+            let xinput_family = XBOX;
+            self.update_with_family(pads, keys, mouse, connection, scripted, xinput_family);
             LAST.store(self.last, Ordering::Relaxed);
         }
     }
 
+    #[cfg(test)]
     fn update(
         &mut self,
         pads: [Option<PadState>; PADS],
@@ -83,10 +243,27 @@ impl Tracker {
         connection: u64,
         scripted: &[u8],
     ) {
-        let family = if connection == 0 { XBOX } else { NATIVE };
-        if connection != self.connection {
+        self.update_with_family(pads, keys, mouse, connection, scripted, XBOX);
+    }
+
+    fn update_with_family(
+        &mut self,
+        pads: [Option<PadState>; PADS],
+        keys: &[KeyState],
+        mouse: PadState,
+        connection: u64,
+        scripted: &[u8],
+        xinput_family: u8,
+    ) {
+        let family = if connection == 0 { xinput_family } else { NATIVE };
+        let conn_changed = connection != self.connection;
+        let family_changed = family != self.family;
+        if conn_changed {
             self.connection = connection;
             self.pads = [None; PADS];
+        }
+        if conn_changed || family_changed {
+            self.family = family;
             if self.last != KEYS {
                 self.last = family;
             }
@@ -121,8 +298,90 @@ mod tests {
         assert_eq!(style(KEYS, false), Some(Style::KeyCaps));
         for menu in [true, false] {
             assert_eq!(style(NATIVE, menu), Some(Style::PlayStation));
+            assert_eq!(style(NINTENDO, menu), Some(Style::Nintendo));
             assert_eq!(style(XBOX, menu), None);
         }
+    }
+
+    #[test]
+    fn hid_gamepad_and_vendor_classification() {
+        assert!(is_hid_gamepad(HID_USAGE_PAGE_GENERIC, HID_USAGE_JOYSTICK));
+        assert!(is_hid_gamepad(HID_USAGE_PAGE_GENERIC, HID_USAGE_GAMEPAD));
+        assert!(is_hid_gamepad(HID_USAGE_PAGE_GENERIC, HID_USAGE_MULTI_AXIS));
+        assert!(!is_hid_gamepad(HID_USAGE_PAGE_GENERIC, 0x02)); // mouse
+        assert!(!is_hid_gamepad(HID_USAGE_PAGE_GENERIC, 0x06)); // keyboard
+        assert!(!is_hid_gamepad(0x0C, HID_USAGE_GAMEPAD));
+
+        assert_eq!(family_from_vendors([]), XBOX);
+        assert_eq!(family_from_vendors([0x045E]), XBOX);
+        assert_eq!(family_from_vendors([VENDOR_NINTENDO]), NINTENDO);
+        assert_eq!(family_from_vendors([VENDOR_SONY]), NATIVE);
+        assert_eq!(family_from_vendors([VENDOR_NINTENDO, VENDOR_SONY]), NATIVE);
+    }
+
+    #[test]
+    fn hid_detector_rate_limits_and_retries_once_on_xbox_fallback() {
+        let mut detector = HidDetector::default();
+        let t0 = Instant::now();
+        let mut calls = 0u32;
+
+        // First arrival falls back to Xbox and schedules a single delayed retry.
+        assert_eq!(detector.update(0b0001, t0, || { calls += 1; XBOX }), XBOX);
+        assert_eq!(calls, 1);
+
+        // Steady-state polls before retry window do not re-probe.
+        assert_eq!(
+            detector.update(0b0001, t0 + Duration::from_secs(1), || { calls += 1; NINTENDO }),
+            XBOX
+        );
+        assert_eq!(calls, 1);
+
+        // Delayed retry runs once and picks up the late-registered Nintendo HID device.
+        assert_eq!(
+            detector.update(0b0001, t0 + Duration::from_millis(2600), || { calls += 1; NINTENDO }),
+            NINTENDO
+        );
+        assert_eq!(calls, 2);
+
+        // No further probes while mask stays unchanged.
+        assert_eq!(
+            detector.update(0b0001, t0 + Duration::from_secs(10), || { calls += 1; NATIVE }),
+            NINTENDO
+        );
+        assert_eq!(calls, 2);
+
+        // Disconnect resets back to Xbox without calling probe.
+        assert_eq!(
+            detector.update(0, t0 + Duration::from_secs(11), || { calls += 1; NATIVE }),
+            XBOX
+        );
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn tracker_uses_detected_hid_family_over_xinput_and_prefers_native_dualsense() {
+        let mut t = Tracker::default();
+        let rest = PadState::default();
+        let mut pads = [None; PADS];
+        pads[0] = Some(rest);
+
+        // Nintendo pad connected over XInput updates controller prompts automatically.
+        t.update_with_family(pads, &[], rest, 0, &[], NINTENDO);
+        assert_eq!(t.last, NINTENDO);
+
+        // Pressing a physical key switches to keyboard prompts.
+        let keys = [KeyState { virtual_key: b'W', ..KeyState::default() }];
+        t.update_with_family(pads, &keys, rest, 0, &[], NINTENDO);
+        assert_eq!(t.last, KEYS);
+
+        // Deliberate pad input switches back to the detected Nintendo family.
+        pads[0].as_mut().unwrap().buttons = super::super::A;
+        t.update_with_family(pads, &keys, rest, 0, &[], NINTENDO);
+        assert_eq!(t.last, NINTENDO);
+
+        // Native DualSense connection always takes PlayStation prompts regardless of XInput HID.
+        t.update_with_family(pads, &[], rest, 5, &[], NINTENDO);
+        assert_eq!(t.last, NATIVE);
     }
 
     #[test]
