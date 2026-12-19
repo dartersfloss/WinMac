@@ -3937,7 +3937,9 @@ static NTSTATUS make_graphics(void *p)
                         d4.rasterizationEnabled = YES;
                         d4.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology;
                         if (vdesc) d4.vertexDescriptor = vdesc;
-                        pipeline = mtl4_build_render_pipeline(ARCHIVE_KIND_RENDER, "render-mtl4", d4, &error);
+                        u64 in_n = a->inputs < 16 ? a->inputs : 16;
+                        NSData *fkey = mtl4_flex_pso_on() ? MTL4_FLEX_BASE_KEY(a, 1, a->topology, 0, 0, in_n ? a->input : NULL, in_n * sizeof(a->input[0])) : nil;
+                        pipeline = mtl4_build_render_pipeline_flex(ARCHIVE_KIND_RENDER, "render-mtl4", d4, fkey, a->colors, dual, &error);
                         if (pipeline && prebuild_mode()) {
                             a->build_us = (now_ns() - t) / 1000;
                             a->handle = 0;
@@ -4020,7 +4022,8 @@ static NTSTATUS make_graphics(void *p)
                             if ((threads & 31) == 0) d4.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = YES;
                             apply_mesh_req_tpg(d4, mx, my, mz);
                         }
-                        pipeline = mtl4_build_render_pipeline(ARCHIVE_KIND_MESH, "mesh-mtl4", d4, &error);
+                        NSData *fkey = mtl4_flex_pso_on() ? MTL4_FLEX_BASE_KEY(a, 2, mx, my, mz, NULL, 0) : nil;
+                        pipeline = mtl4_build_render_pipeline_flex(ARCHIVE_KIND_MESH, "mesh-mtl4", d4, fkey, a->colors, dual, &error);
                         if (pipeline && prebuild_mode()) {
                             a->build_us = (now_ns() - t) / 1000;
                             a->handle = 0;
@@ -4105,7 +4108,8 @@ static NTSTATUS make_graphics(void *p)
                         d4.rasterSampleCount = a->samples ? a->samples : 1;
                         d4.alphaToCoverageState = a->alpha_to_coverage ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
                         d4.rasterizationEnabled = YES;
-                        pipeline = mtl4_build_render_pipeline(ARCHIVE_KIND_GEOM, "geom-mtl4", d4, &error);
+                        NSData *fkey = mtl4_flex_pso_on() ? MTL4_FLEX_BASE_KEY(a, 3, (u64)vertex_output, (u64)payload, (u64)prims, NULL, 0) : nil;
+                        pipeline = mtl4_build_render_pipeline_flex(ARCHIVE_KIND_GEOM, "geom-mtl4", d4, fkey, a->colors, dual, &error);
                         if (pipeline && prebuild_mode()) {
                             a->build_us = (now_ns() - t) / 1000;
                             a->handle = 0;
