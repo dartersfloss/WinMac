@@ -263,6 +263,23 @@ int main(int argc, char **argv) {
                     return 23;
                 }
             }
+            id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+            if (![dev supportsFamily:MTLGPUFamilyApple9]) {
+                MTLIndirectInstanceAccelerationStructureDescriptor *ref =
+                    [MTLIndirectInstanceAccelerationStructureDescriptor descriptor];
+                ref.instanceDescriptorStride = sizeof(MTLIndirectAccelerationStructureInstanceDescriptor);
+                ref.maxInstanceCount = rds[2].count;
+                ref.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirect;
+                ref.instanceTransformationMatrixLayout = MTLMatrixLayoutRowMajor;
+                MTLAccelerationStructureSizes expected = [dev accelerationStructureSizesWithDescriptor:ref];
+                if (rds[2].size != expected.accelerationStructureSize ||
+                    rds[2].scratch != expected.buildScratchBufferSize ||
+                    rds[2].refit_scratch != expected.refitScratchBufferSize) {
+                    fprintf(stderr, "software TLAS sizing differs from the indirect descriptor\n");
+                    return 24;
+                }
+                printf("software TLAS sizes: %llu %llu %llu\n", rds[2].size, rds[2].scratch, rds[2].refit_scratch);
+            }
         }
 
         // Release handles cleanly.
@@ -286,6 +303,7 @@ WINMAC_METAL4_CMD=1 WINMAC_METAL_GPU_TIMES=1 WINMAC_METAL_NO_CACHE=1 \
     exit 1
 }
 
+grep '^software TLAS sizes:' "$TMP/smoke.log" || true
 grep -q 'Metal 4 command path active' "$TMP/smoke.log"
 if grep -qE 'mtl4 .* failed|MTL4CommandQueueError' "$TMP/smoke.log"; then
     cat "$TMP/smoke.log"
