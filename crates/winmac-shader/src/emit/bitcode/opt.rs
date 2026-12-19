@@ -182,13 +182,24 @@ pub(super) enum Effect {
     Writes,
 }
 
-pub(super) fn effect(f: &Func) -> Effect {
+pub(super) fn effect(f: &Func, read_only_textures: bool) -> Effect {
     let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
     match f.attr {
         Some(Attr::ReadNone) => Effect::Pure,
         // A shader cannot write a constant buffer or resize a resource.
         Some(Attr::ReadOnly)
             if name.starts_with("cbufferLoadLegacy") || name.starts_with("getDimensions") =>
+        {
+            Effect::Pure
+        }
+        // Explicit-LOD texture reads are invariant across buffer stores and
+        // barriers when the shader performs no texture UAV writes. Implicit-LOD
+        // `sample`/`sampleBias` depend on quad derivatives and stay `Reads`.
+        Some(Attr::ReadOnly)
+            if read_only_textures
+                && (name.starts_with("textureLoad")
+                    || name.starts_with("sampleLevel")
+                    || name.starts_with("sampleGrad")) =>
         {
             Effect::Pure
         }
@@ -225,7 +236,8 @@ impl Module {
 
     /// Per function: what a call of it does.
     pub(super) fn effects(&self) -> Vec<Effect> {
-        self.funcs.iter().map(effect).collect()
+        let ro_tex = self.read_only_textures;
+        self.funcs.iter().map(|f| effect(f, ro_tex)).collect()
     }
 
     /// The blocks reached from the entry.
@@ -1964,5 +1976,80 @@ mod tests {
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    #[test]
+    fn read_only_textures_deduplicates_and_hoists_explicit_lod_reads_only() {
+        for (name, expect_pure) in [
+            ("dx.op.textureLoad.f32", true),
+            ("dx.op.sampleLevel.f32", true),
+            ("dx.op.sampleGrad.f32", true),
+            ("dx.op.sample.f32", false),
+            ("dx.op.sampleBias.f32", false),
+        ] {
+            for ro_tex in [false, true] {
+                let mut k = kit();
+                k.m.read_only_textures = ro_tex;
+                let i32t = k.m.int(32);
+                let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
+                let tex_fn = k.m.function(name, fty, Some(Attr::ReadOnly), false);
+                let pre = k.b;
+                let head = k.m.new_block();
+                let exit = k.m.new_block();
+                let (h, coord) = (k.m.i32(7), k.m.i32(3));
+                let first = k.m.call(pre, tex_fn, vec![h, coord]);
+                // Intervening buffer store in preheader: must NOT block GVN when Pure.
+                k.m.call(pre, k.writes, vec![first, first]);
+                let second = k.m.call(pre, tex_fn, vec![h, coord]);
+                k.m.terminate(pre, Term::Br(head));
+                // Loop header with an identical invariant texture read + store.
+                let iter = k.m.phi(head, i32t);
+                let in_loop = k.m.call(head, tex_fn, vec![h, coord]);
+                let sum = k.m.bin(head, Bin::Add, second, in_loop);
+                k.m.call(head, k.writes, vec![iter, sum]);
+                let one = k.m.i32(1);
+                let next = k.m.bin(head, Bin::Add, iter, one);
+                let lim = k.m.i32(4);
+                let more = k.m.cmp(head, pred::IULT, next, lim);
+                k.m.terminate(head, Term::CondBr(more, head, exit));
+                let zero = k.m.i32(0);
+                k.m.set_phi(iter, vec![(zero, pre), (next, head)]);
+                k.m.terminate(exit, Term::Ret);
+
+                k.m.optimise(ALL);
+                let calls_in = |b: usize| {
+                    k.m.blocks[b]
+                        .body
+                        .iter()
+                        .filter(|&&i| {
+                            matches!(&k.m.insts[i as usize].op, Op::Call(f, _) if k.m.funcs[*f as usize].name == name)
+                        })
+                        .count()
+                };
+                if ro_tex && expect_pure {
+                    assert_eq!(
+                        calls_in(pre),
+                        1,
+                        "{name} with read_only_textures=true should GVN across store in preheader"
+                    );
+                    assert_eq!(
+                        calls_in(head),
+                        0,
+                        "{name} with read_only_textures=true should be hoisted/reused out of loop header"
+                    );
+                } else {
+                    assert_eq!(
+                        calls_in(pre),
+                        2,
+                        "{name} (ro_tex={ro_tex}) must not GVN across store"
+                    );
+                    assert_eq!(
+                        calls_in(head),
+                        1,
+                        "{name} (ro_tex={ro_tex}) must stay inside loop header"
+                    );
+                }
+            }
+        }
     }
 }

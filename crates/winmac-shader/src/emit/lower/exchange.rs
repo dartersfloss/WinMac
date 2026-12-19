@@ -693,6 +693,7 @@ impl Lower<'_> {
     /// wave of the thread group so all threads take `stay` or `exit` together.
     pub(super) fn lockstep_stay(
         &mut self,
+        block: usize,
         gb: super::super::lockstep::GroupBranch,
     ) -> Result<V, Why> {
         use super::super::lockstep::GroupCond;
@@ -707,17 +708,24 @@ impl Lower<'_> {
             .product();
         let host_waves = threads.div_ceil(32);
         let i32t = self.s.t.i32;
-        let slots = match self.exchange.lockstep_slots {
-            Some(g) => g,
-            None => {
-                if !self.exchange_takes(host_waves * 4) {
-                    return Err("lockstep branch shared memory exceeds 32 KiB");
+        let looped = self.lockstep.is_none_or(|l| l.looped[block]);
+        let (slots, need_post_barrier) = if !looped && self.exchange_takes(host_waves * 4) {
+            let arr = self.s.m.array(host_waves, i32t);
+            (self.s.m.global(&format!("lockstep_{block}"), arr, 3), false)
+        } else {
+            let g = match self.exchange.lockstep_slots {
+                Some(g) => g,
+                None => {
+                    if !self.exchange_takes(host_waves * 4) {
+                        return Err("lockstep branch shared memory exceeds 32 KiB");
+                    }
+                    let arr = self.s.m.array(host_waves, i32t);
+                    let g = self.s.m.global("lockstep", arr, 3);
+                    self.exchange.lockstep_slots = Some(g);
+                    g
                 }
-                let arr = self.s.m.array(host_waves, i32t);
-                let g = self.s.m.global("lockstep", arr, 3);
-                self.exchange.lockstep_slots = Some(g);
-                g
-            }
+            };
+            (g, true)
         };
         let c = self.cur;
         let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
@@ -802,9 +810,52 @@ impl Lower<'_> {
                 combined = self.s.m.bin(c, Bin::Or, combined, v);
             }
         }
-        // Finish all loads before the next lockstep branch or loop round stores.
-        self.exchange_barrier(c);
+        // Finish all loads before the next lockstep branch or loop round stores
+        // (skipped when this non-looped branch owns a dedicated slot).
+        if need_post_barrier {
+            self.exchange_barrier(c);
+        }
         let rhs = self.s.m.i32(cmp_rhs);
         Ok(self.s.m.cmp(c, cmp_pred, combined, rhs))
+    }
+
+    /// True if `p` contains any image/texture UAV store or atomic instruction.
+    pub(super) fn has_tex_uav_writes(p: &crate::ir::Program) -> bool {
+        p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(i.fields, crate::gfx10::Fields::Image { .. })
+                && (i.name().contains("store") || i.name().contains("atomic"))
+        })
+    }
+
+    /// Whether a descriptor comes from the resource heap itself (root type
+    /// 5, not a table) on some path.
+    pub(super) fn is_heap_direct(&self, src: &crate::resource::Source) -> bool {
+        src.leaves().iter().any(|l| match l {
+            crate::resource::Source::Loaded { load, .. }
+            | crate::resource::Source::Fetched { load, .. } => self
+                .scalar
+                .get(load)
+                .and_then(|a| self.x.native.layout.get(a.param))
+                .is_some_and(|p| p.root == crate::native::RootType::ResourceHeap),
+            _ => false,
+        })
+    }
+
+    /// Records a heap-direct descriptor access and its DXIL resource domain
+    /// (bit 0 buf read, bit 1 tex read, bit 2 buf write, bit 3 tex write) so
+    /// buffer-only heap writes do not disable `Module::read_only_textures`.
+    pub(super) fn record_heap_direct(&mut self, props: (u32, u32)) {
+        let rk = props.0 & 0xff;
+        let dom = match rk {
+            1..=9 => 2u8,        // Texture1D..CubeArray
+            10..=13 | 16 => 1u8, // TypedBuffer, RawBuffer, StructuredBuffer, CBuffer, RTAS
+            _ => 3u8,
+        };
+        self.heap[0] = true;
+        self.heap_domains |= dom;
+        if props.0 & 0x1000 != 0 {
+            self.heap[1] = true;
+            self.heap_domains |= dom << 2;
+        }
     }
 }

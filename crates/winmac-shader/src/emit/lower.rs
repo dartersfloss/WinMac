@@ -211,6 +211,8 @@ pub(crate) struct Lowered {
     /// Mac: the written raw buffer loads' offset (where a constant) and
     /// mask of the dwords each reads.
     #[cfg(test)]
+    pub read_only_textures: bool,
+    #[cfg(test)]
     pub raw_load_args: Vec<(Option<u32>, Option<u32>)>,
 }
 
@@ -477,6 +479,7 @@ struct Lower<'a> {
     tail: Vec<Option<usize>>,
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
+    writes_tex_uavs: bool,
     /// The program synchronizes across threadgroups through device memory
     /// (globally coherent loads/stores, cache invalidations, or standalone
     /// `s_waitcnt_vscnt 0` with buffer/global atomics): UAV accesses use
@@ -484,6 +487,7 @@ struct Lower<'a> {
     device_sync: bool,
     /// [`Lowered::heap`], [`Lowered::heap_writes`].
     heap: [bool; 2],
+    heap_domains: u8,
     /// Any UAV handle (root, table, or heap-direct) created by the program.
     uav_handle: bool,
     /// Pixel: `dx.op.discard` was emitted.
@@ -888,6 +892,7 @@ impl<'a> Lower<'a> {
                 Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. }
             ) && (i.name().contains("store") || i.name().contains("atomic"))
         });
+        let writes_tex_uavs = Lower::has_tex_uav_writes(p);
         let device_sync = barriers::needs_device_sync(p, writes_uavs);
         let root_memory = x.res.scalar.iter().any(|s| matches!(s.1.param, MEMORY | USER_DATA))
             || insts().any(|i| i.name().starts_with("image_bvh"))
@@ -1127,8 +1132,10 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs,
+            writes_tex_uavs,
             device_sync,
             heap: [false; 2],
+            heap_domains: 0,
             uav_handle: false,
             has_discard: false,
             src0: None,
@@ -1999,6 +2006,11 @@ impl<'a> Lower<'a> {
         {
             self.s.flags |= flags::EARLY_DEPTH_STENCIL;
         }
+        let heap_writes_tex =
+            (self.heap_domains & 8) != 0 || (self.heap[1] && self.heap_domains == 0);
+        self.s.m.read_only_textures = !self.writes_tex_uavs && !heap_writes_tex;
+        #[cfg(test)]
+        let read_only_textures = self.s.m.read_only_textures;
         #[cfg(test)]
         let raw_loads = {
             let (m, name) = (&self.s.m, "dx.op.rawBufferLoad.f32");
@@ -2111,6 +2123,8 @@ impl<'a> Lower<'a> {
             raw_loads,
             #[cfg(test)]
             guarded_half_decodes: self.s.m.guarded_call_count("dx.op.legacyF16ToF32"),
+            #[cfg(test)]
+            read_only_textures,
             #[cfg(test)]
             raw_load_args,
             dxil: {
@@ -6463,11 +6477,8 @@ impl<'a> Lower<'a> {
         if !sampler && props.0 & 0x1000 != 0 {
             self.uav_handle = true;
         }
-        // A descriptor from the resource heap itself: the host cannot tell
-        // which slots the program reads, or writes through unordered access.
         if !sampler && self.is_heap_direct(src) {
-            self.heap[0] = true;
-            self.heap[1] |= props.0 & 0x1000 != 0;
+            self.record_heap_direct(props);
         }
         match src {
             Source::Loaded { load, first }
@@ -6684,19 +6695,6 @@ impl<'a> Lower<'a> {
         let null = super::NULL_BUFFER_VIEW - u32::from(props.0 & 0x1000 != 0);
         let null = self.s.m.i32(null);
         self.s.m.select(c, none, null, index)
-    }
-
-    /// Whether a descriptor comes from the resource heap itself (root type
-    /// 5, not a table) on some path.
-    fn is_heap_direct(&self, src: &Source) -> bool {
-        src.leaves().iter().any(|l| match l {
-            Source::Loaded { load, .. } | Source::Fetched { load, .. } => self
-                .scalar
-                .get(load)
-                .and_then(|a| self.x.native.layout.get(a.param))
-                .is_some_and(|p| p.root == RootType::ResourceHeap),
-            _ => false,
-        })
     }
 
     /// The address of the descriptor load at `load` when root parameters
@@ -11312,7 +11310,7 @@ impl<'a> Lower<'a> {
                 let (cond, taken, not_taken) =
                     if let Some(&gb) = self.lockstep.and_then(|l| l.branches.get(&b)) {
                         let stay = self
-                            .lockstep_stay(gb)
+                            .lockstep_stay(b, gb)
                             .map_err(|w| unsupported(offset, w))?;
                         (stay, gb.stay, gb.exit)
                     } else {
