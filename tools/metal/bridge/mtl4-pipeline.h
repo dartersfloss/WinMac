@@ -250,16 +250,7 @@ static int use_mtl4_archive_kind(int kind)
 
 static u64 mtl4_flush_batch(void)
 {
-    static u64 batch = 0;
-    if (!batch) {
-        const char *e = getenv("WINMAC_METAL_MTL4_FLUSH_BATCH");
-        long def = prebuild_mode() ? 512 : 256;
-        long v = (e && e[0]) ? strtol(e, NULL, 10) : def;
-        if (v < 1) v = 1;
-        if (v > 4096) v = 4096;
-        batch = (u64)v;
-    }
-    return batch;
+    return prebuild_mode() ? 512ull : 256ull;
 }
 
 static u64 mtl4_timer_min_pipelines(void)

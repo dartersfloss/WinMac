@@ -656,20 +656,8 @@ measurement of time blocked on compilation.
 - **`WINMAC_MTL4_TBDR_PIPE`** *(default `1`)*: Fragment-only `MTLFence`
   pipelining between consecutive render passes (`0` forces full render-stage
   waits).
-- **`WINMAC_MTL4_BLIT_COALESCE`** *(default `1`)*: Coalesces disjoint buffer
-  and texture blit barriers (`0` disables, `1` uses 64×64 tile-rounded texture
-  regions, `2` uses exact texture boxes).
-- **`WINMAC_MTL4_HALT_ON_FAULT`** *(default `1`)*: Halts further Metal 4
-  submissions on fatal GPU faults (`AccessRevoked` / `iogpu=11`) or repeated
-  timeouts (3 in 15 s) to protect WindowServer.
 - **`WINMAC_MTL4_WAIT_SECS`** *(default `20`, range `6`–`60`)*: Bounded wait
   before tripping the Metal 4 halt breaker on a stalled ring slot.
-- **`WINMAC_MTL4_MESH_WAR`** *(default `1`)*: Toggles an unused mesh/object
-  argument-table slot before mesh draws to work around macOS 26 dirty-tracking
-  issues.
-- **`WINMAC_MTL4_RT_SPLIT`** *(default `0`, disabled)*: Optionally splits
-  compute encoders after N indirect compute dispatches to aid debugging
-  long-running IOGPU command buffers.
 - **`WINMAC_MTL4_FX`** *(default `1` when `WINMAC_METAL4_CMD=1`)*: Encodes
   `MTL4FXTemporalScaler`, `MTL4FXSpatialScaler`, and
   `MTL4FXFrameInterpolator` inline on the Metal 4 command queue (eliminating
@@ -680,14 +668,11 @@ measurement of time blocked on compilation.
   Replaces a Metal 4 command queue (`mtl4_queue` or `mtl4_disp_queue`) with a
   fresh `MTL4CommandQueue` on the same device when macOS revokes it, hits
   repeated timeouts, or silently ignores submitted work while advancing fences
-  (capped at 32 replacements before falling back to the halt breaker). Adapted
-  from earlier GPL-3.0-or-later projects (see NOTICE). Set `0`
-  to disable queue replacement and keep the immediate halt breaker. Not measured on any Apple family yet.
-- **`WINMAC_MTL4_GPU_TRAIL`** *(default `1` when `WINMAC_METAL4_CMD=1`)*:
-  Stamps a lightweight GPU breadcrumb serial at the end of each Metal 4
-  submission and keeps a 64-entry ring of bound pipeline handles and
-  draw/dispatch/RT counts so any fault or silent queue skip logs the first
-  uncompleted submission. Set `0` to disable. Not measured on any Apple family yet.
+  (capped at 32 replacements before falling back to the halt breaker), and
+  records a lightweight 64-entry GPU submission trail for fault diagnostics.
+  Adapted from earlier GPL-3.0-or-later projects (see NOTICE). Set `0`
+  to disable queue replacement and trail recording and keep the immediate halt
+  breaker. Not measured on any Apple family yet.
 - **`WINMAC_MTL4_TEST_QUEUE_REPLACE`** *(default `0`, test-only)*: When set to
   a positive submission count `N`, forces a live `MTL4CommandQueue`
   replacement once `last_serial >= N` and probes the replacement queue.
