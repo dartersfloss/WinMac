@@ -1539,8 +1539,29 @@ fn hot_open_rule(value: Option<&str>) -> Option<u32> {
     value?.trim().parse().ok().filter(|k| (2..=64).contains(k))
 }
 
-/// Takes of an open page after which it is guarded again.
-const RECHECK: u32 = 64;
+/// Default takes of an open page after which it is guarded again.
+const DEFAULT_RECHECK: u32 = 64;
+
+fn parse_recheck(value: Option<&str>) -> u32 {
+    value
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map(|n| n.clamp(8, 4096))
+        .unwrap_or(DEFAULT_RECHECK)
+}
+
+/// Takes of an open page after which it is guarded again
+/// (`WINMAC_WATCH_RECHECK`, default `64`, clamped `8..=4096`).
+fn recheck_takes() -> u32 {
+    static VAL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        let raw = std::env::var("WINMAC_WATCH_RECHECK").ok();
+        let v = parse_recheck(raw.as_deref());
+        if raw.is_some() {
+            tracing::info!(takes = v, "WINMAC_WATCH_RECHECK active");
+        }
+        v
+    })
+}
 
 /// Pages open now, and since the last frame line pages opened and closed
 /// and takes of open pages.
@@ -1623,7 +1644,7 @@ fn keep_open(g: &mut Guards, whole: &mut Vec<usize>, hot: &[usize]) -> Vec<usize
         if let Some(takes) = g.open.get(&p) {
             let next = takes.fetch_add(1, Ordering::Relaxed).saturating_add(1);
             OPEN_COUNTS[2].fetch_add(1, Ordering::Relaxed);
-            if next >= RECHECK {
+            if next >= recheck_takes() {
                 closing.push(p);
                 return true;
             }
@@ -2314,7 +2335,7 @@ impl Tracked {
                     let guarded = |p: &usize| g.protected.contains(p);
                     let busy = |p: &usize| g.busy.iter().any(|&(a, b)| (a..b).contains(p));
                     let stays_open = |p: &usize| {
-                        hot_k.is_some() && g.open.get(p).is_some_and(|t| t.load(Ordering::Relaxed) + 1 < RECHECK)
+                        hot_k.is_some() && g.open.get(p).is_some_and(|t| t.load(Ordering::Relaxed) + 1 < recheck_takes())
                     };
                     let mut read_taken: Vec<usize> = Vec::new();
                     let mut need_write: Vec<usize> = Vec::new();
@@ -2530,7 +2551,7 @@ impl Tracked {
             let guarded = |p: &usize| g.protected.contains(p);
             let busy = |p: &usize| g.busy.iter().any(|&(a, b)| (a..b).contains(p));
             let stays_open = |p: &usize| {
-                hot_on && g.open.get(p).is_some_and(|t| t.load(Ordering::Relaxed) + 1 < RECHECK)
+                hot_on && g.open.get(p).is_some_and(|t| t.load(Ordering::Relaxed) + 1 < recheck_takes())
             };
             let all = !OPENED.load(Ordering::Acquire)
                 && whole.iter().all(|p| {
@@ -3968,12 +3989,16 @@ pub(crate) mod tests {
         let _ = Tracked::take_many(&reqs);
         assert!(writable(p + PAGE), "consecutive-frame dynamic page opened by take_many");
         assert!(read_only(p) && read_only(p + 2 * PAGE), "cold neighbors stay guarded");
-        for _ in 0..RECHECK {
+        for _ in 0..recheck_takes() {
             let r = Tracked::take_many(&reqs);
             assert_eq!(r[0].0, [(p + PAGE, p + 2 * PAGE)]);
             assert_eq!(r[1].0, [(p + PAGE, p + 2 * PAGE)]);
         }
-        assert!(read_only(p + PAGE), "re-guarded after RECHECK takes");
+        assert!(read_only(p + PAGE), "re-guarded after recheck_takes() takes");
+        assert_eq!(parse_recheck(None), DEFAULT_RECHECK);
+        assert_eq!(parse_recheck(Some("360")), 360);
+        assert_eq!(parse_recheck(Some("2")), 8);
+        assert_eq!(parse_recheck(Some("99999")), 4096);
         assert!(a.clean() && b.clean());
         Tracked::drop_many(vec![a, b]);
         assert!(writable(p) && writable(p + PAGE) && writable(p + 2 * PAGE), "drop_many opened all pages");

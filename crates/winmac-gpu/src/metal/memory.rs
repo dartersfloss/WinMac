@@ -2123,6 +2123,45 @@ pub(crate) fn finished_frame() -> u64 {
     FINISHED.load(Ordering::Relaxed)
 }
 
+/// Opt-in cap (`WINMAC_REAP_MAX_PER_FRAME`, default `0` = uncapped): maximum
+/// grave items reaped per frame, with a 50,000-item / 64-frame backstop so
+/// large unmap bursts still drain without unbounded backlog growth.
+fn reap_max_per_frame() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        let v = std::env::var("WINMAC_REAP_MAX_PER_FRAME")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        if v > 0 {
+            tracing::info!(max_items = v, "WINMAC_REAP_MAX_PER_FRAME active");
+        }
+        v
+    })
+}
+
+fn pop_grave_bounded<T>(grave: &mut VecDeque<(u64, T)>, finished: u64, cap: usize) -> Vec<T> {
+    const BACKSTOP_LEN: usize = 50_000;
+    const BACKSTOP_AGE: u64 = 64;
+    let mut popped = Vec::new();
+    while let Some(&(at, _)) = grave.front() {
+        if at + GRAVE_FRAMES > finished {
+            break;
+        }
+        if cap > 0
+            && popped.len() >= cap
+            && grave.len() < BACKSTOP_LEN
+            && finished.saturating_sub(at) < BACKSTOP_AGE
+        {
+            break;
+        }
+        if let Some((_, item)) = grave.pop_front() {
+            popped.push(item);
+        }
+    }
+    popped
+}
+
 /// `WINMAC_METAL_ASYNC_REAP=1`: opt-in background worker (`winmac-metal-reap`)
 /// that drains `GRAVE`, deferred unmaps, and periodic eviction off the submit
 /// thread so `m.completed()` / `m.release()` / `VirtualFree` do not stall frame
@@ -2288,15 +2327,11 @@ fn reap_batch(
     }
     let Some(finished) = finished else { return };
     FINISHED.store(finished, Ordering::Relaxed);
-    let mut popped = Vec::new();
-    {
+    let cap = reap_max_per_frame();
+    let popped = {
         let mut grave = GRAVE.lock().unwrap_or_else(|e| e.into_inner());
-        while grave.front().is_some_and(|&(at, _)| at + GRAVE_FRAMES <= finished) {
-            if let Some((_, item)) = grave.pop_front() {
-                popped.push(item);
-            }
-        }
-    }
+        pop_grave_bounded(&mut grave, finished, cap)
+    };
     if popped.is_empty() {
         return;
     }
@@ -2351,7 +2386,7 @@ fn reap_batch(
 /// a frame whose submitted work the GPU has run (it runs frames behind:
 /// waiting for all of it to be done, the grave never emptied).
 pub(crate) fn reap(frame: u64, last_serial: u64) {
-    let evict_tex = frame > 0 && frame.is_multiple_of(15);
+    let evict_tex = frame > 0 && (frame.is_multiple_of(15) || super::texture::evict_again());
     let evict_typed = frame > 0 && frame.is_multiple_of(30);
     if async_reap_on() {
         if ASYNC_REAP.stopping.load(Ordering::Acquire) || super::metal().is_none() {
@@ -3764,5 +3799,22 @@ mod tests {
         assert!(q.take_batch().is_none());
         let recorded = seen.lock().unwrap_or_else(|e| e.into_inner());
         assert!(recorded.is_empty() || *recorded == vec![(13, 130)]);
+    }
+
+    #[test]
+    fn pop_grave_bounded_respects_cap_and_age_backstop() {
+        let mut grave: VecDeque<(u64, u32)> = (0..5).map(|i| (10, i)).collect();
+        // cap=0 drains all eligible items.
+        assert_eq!(pop_grave_bounded(&mut grave, 20, 0), vec![0, 1, 2, 3, 4]);
+        assert!(grave.is_empty());
+
+        // cap=2 paces recent items.
+        let mut grave: VecDeque<(u64, u32)> = (0..5).map(|i| (10, i)).collect();
+        assert_eq!(pop_grave_bounded(&mut grave, 20, 2), vec![0, 1]);
+        assert_eq!(grave.len(), 3);
+
+        // Items aged >= 64 frames bypass the cap via the backstop.
+        assert_eq!(pop_grave_bounded(&mut grave, 80, 1), vec![2, 3, 4]);
+        assert!(grave.is_empty());
     }
 }
