@@ -2358,57 +2358,66 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
 /// takes: the title reuses unmapped pages for its own data, so work still
 /// to run there would write over it. Stops early only once the GPU has failed
 /// a command buffer since it began (a queue in an error state may not move).
-fn wait_for_gpu() {
-    wait_for_serial(super::queue::pending_token());
+pub(crate) fn wait_for_gpu() -> bool {
+    wait_for_serial(super::queue::pending_token())
 }
 
-/// Waits until the GPU has finished submission token `token` (with the same
-/// error-state bailout as [`wait_for_gpu`]).
-pub(crate) fn wait_for_serial(token: u64) {
-    let Some(serial) = super::queue::serial_for_token(token) else { return };
-    let Some(m) = super::metal() else { return };
-    if m.completed() >= serial {
-        super::queue::advance_finished_tokens();
-        return;
+/// Waits until both the GPU and the CPU completion handler (`pay()`) have
+/// finished submission token `token`. Returns `true` if completed cleanly,
+/// `false` if the GPU wait bailed early on an error state or `wait_paid`
+/// timed out.
+pub(crate) fn wait_for_serial(token: u64) -> bool {
+    if super::queue::token_paid(token) {
+        return true;
     }
-    let (started, errors) = (std::time::Instant::now(), m.errors());
-    while m.completed() < serial {
-        if m.errors() > 0 {
-            // Once Metal enters an error state, encodeSignalEvent does not fire
-            // on ignored command buffers even though completion handlers still
-            // advance `m.completed()`. Avoid stalling 2 s per unmap.
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            if m.errors() != errors || started.elapsed() > std::time::Duration::from_millis(200) {
-                break;
+    let mut gpu_done = true;
+    if let Some(serial) = super::queue::serial_for_token(token) {
+        let Some(m) = super::metal() else { return true };
+        if m.completed() < serial {
+            let (started, errors) = (std::time::Instant::now(), m.errors());
+            while m.completed() < serial {
+                if m.errors() > 0 {
+                    // Once Metal enters an error state, encodeSignalEvent does not fire
+                    // on ignored command buffers even though completion handlers still
+                    // advance `m.completed()`. Avoid stalling 2 s per unmap.
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    if m.errors() != errors || started.elapsed() > std::time::Duration::from_millis(200) {
+                        gpu_done = false;
+                        break;
+                    }
+                    continue;
+                }
+                if m.wait(serial, std::time::Duration::from_secs(2)) >= serial {
+                    break;
+                }
+                if m.errors() != errors {
+                    gpu_done = false;
+                    break;
+                }
+                // A submission that never finishes holds this thread, and with it
+                // The title, for good and without a word: say so while waiting.
+                let waited = started.elapsed().as_secs();
+                if waited >= 4 && waited % 10 < 2 {
+                    tracing::warn!(
+                        serial,
+                        completed = m.completed(),
+                        seconds = waited,
+                        "metal: an unmapping is still waiting for the GPU to finish a submission"
+                    );
+                }
             }
-            continue;
+            let waited = started.elapsed();
+            if waited > std::time::Duration::from_secs(2) {
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 10 {
+                    tracing::warn!(ms = waited.as_secs_f64() * 1e3, "metal: an unmapping waited over 2 s for the GPU");
+                }
+            }
         }
-        if m.wait(serial, std::time::Duration::from_secs(2)) >= serial {
-            break;
-        }
-        if m.errors() != errors {
-            break;
-        }
-        // A submission that never finishes holds this thread, and with it
-        // The title, for good and without a word: say so while waiting.
-        let waited = started.elapsed().as_secs();
-        if waited >= 4 && waited % 10 < 2 {
-            tracing::warn!(
-                serial,
-                completed = m.completed(),
-                seconds = waited,
-                "metal: an unmapping is still waiting for the GPU to finish a submission"
-            );
-        }
+        super::queue::advance_finished_tokens();
     }
-    super::queue::advance_finished_tokens();
-    let waited = started.elapsed();
-    if waited > std::time::Duration::from_secs(2) {
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        if SAID.fetch_add(1, Ordering::Relaxed) < 10 {
-            tracing::warn!(ms = waited.as_secs_f64() * 1e3, "metal: an unmapping waited over 2 s for the GPU");
-        }
-    }
+    let paid = super::queue::wait_paid(token);
+    gpu_done && paid
 }
 
 #[derive(Default)]
@@ -2713,17 +2722,20 @@ fn try_rewrap_unwired(va: u64) -> bool {
     true
 }
 
-fn finish_removed(removed: Removed) {
+fn finish_removed(removed: Removed) -> bool {
     // Wait for every command buffer submitted before removal only when a
     // removed wrap/span was ever exposed to GPU work (`translate` or page table).
     // Wraps that were never referenced by the GPU (e.g. CPU-detiled textures
     // and unused streaming pages) cannot be touched by in-flight commands.
-    if removed.needs_wait {
+    let waited_ok = if removed.needs_wait {
         let started = std::time::Instant::now();
-        wait_for_gpu();
+        let ok = wait_for_gpu();
         UNMAP_WAITS[0].fetch_add(1, Ordering::Relaxed);
         UNMAP_WAITS[1].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    }
+        ok
+    } else {
+        true
+    };
     super::pages::free_ids(&removed.ids);
     super::pages::finish_deferred_unmaps(&removed.retired_unmaps);
     crate::descriptor::metal::finish_forgotten_slots(removed.deferred_slots);
@@ -2733,40 +2745,102 @@ fn finish_removed(removed: Removed) {
     for w in &removed.wraps {
         bury_wrap(w);
     }
+    waited_ok
 }
 
-pub(crate) fn unwrap(at: usize, len: usize) {
-    if super::metal().is_none() {
-        return;
+fn drain_overlapping_cpu_writes(
+    intervals: &[(usize, usize)],
+    cpu_write_token: Option<u64>,
+    held_overlap: bool,
+    waited_all: bool,
+    waited_all_ok: bool,
+) -> super::queue::DrainOutcome {
+    let mut timed_out = waited_all && !waited_all_ok;
+    if !waited_all
+        && let Some(tok) = cpu_write_token
+        && !wait_for_serial(tok)
+    {
+        timed_out = true;
     }
-    let removed = {
+    if held_overlap
+        && super::queue::drain_held_cpu_writes(intervals) == super::queue::DrainOutcome::TimedOutCancelled
+    {
+        timed_out = true;
+    }
+    if timed_out {
+        super::queue::cancel_overlapping_cpu_writes(intervals);
+        super::queue::DrainOutcome::TimedOutCancelled
+    } else {
+        super::queue::DrainOutcome::Drained
+    }
+}
+
+pub(crate) fn drain_cpu_writes(at: usize, len: usize) -> super::queue::DrainOutcome {
+    if super::metal().is_none() || at == 0 || len == 0 {
+        return super::queue::DrainOutcome::Drained;
+    }
+    let interval = [(at, at.saturating_add(len))];
+    let (cpu_write_token, held_overlap) = {
+        let _building = BUILDING.read().unwrap_or_else(|e| e.into_inner());
+        (
+            super::queue::pending_cpu_write_token(&interval),
+            super::queue::has_held_cpu_write_overlap(&interval),
+        )
+    };
+    drain_overlapping_cpu_writes(&interval, cpu_write_token, held_overlap, false, true)
+}
+
+pub(crate) fn unwrap(at: usize, len: usize) -> super::queue::DrainOutcome {
+    if super::metal().is_none() {
+        return super::queue::DrainOutcome::Drained;
+    }
+    let (removed, eff_len, cpu_write_token, held_overlap) = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
-        let len = if len == 0 { whole(&map, at) } else { len };
-        remove_in(&mut map, at, len)
+        let eff_len = if len == 0 { whole(&map, at) } else { len };
+        let removed = remove_in(&mut map, at, eff_len);
+        let interval = [(at, at.saturating_add(eff_len.max(1)))];
+        let tok = super::queue::pending_cpu_write_token(&interval);
+        let held = super::queue::has_held_cpu_write_overlap(&interval);
+        (removed, eff_len, tok, held)
     };
-    if !removed.is_empty() {
+    let waited_all = removed.needs_wait;
+    let waited_all_ok = if !removed.is_empty() {
         // The title gives the pages to other data once its unmapping returns:
         // remove first so no newly submitted work can resolve them, then drain
         // everything already submitted before returning.
-        finish_removed(removed);
-    }
+        finish_removed(removed)
+    } else {
+        true
+    };
+    let interval = [(at, at.saturating_add(eff_len.max(1)))];
+    drain_overlapping_cpu_writes(&interval, cpu_write_token, held_overlap, waited_all, waited_all_ok)
 }
 
 /// Unmaps a physical-section-backed view without draining the GPU pipeline:
 /// its backing `MetalPhysicalHeap` buffer stays live and resident until freed,
 /// page-table ids are deferred until in-flight work finishes, and the caller
 /// records the returned serial so any later reuse of the same physical page
-/// waits only if that serial is still running.
-pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
-    super::metal()?;
-    let removed = {
+/// waits only if that serial is still running. Any overlapping CPU completion
+/// writes are still drained (or cancelled on timeout) before returning.
+pub(crate) fn unwrap_deferred(at: usize, len: usize) -> (Option<u64>, super::queue::DrainOutcome) {
+    if super::metal().is_none() {
+        return (None, super::queue::DrainOutcome::Drained);
+    }
+    let (removed, eff_len, cpu_write_token, held_overlap) = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
-        let len = if len == 0 { whole(&map, at) } else { len };
-        remove_in(&mut map, at, len)
+        let eff_len = if len == 0 { whole(&map, at) } else { len };
+        let removed = remove_in(&mut map, at, eff_len);
+        let interval = [(at, at.saturating_add(eff_len.max(1)))];
+        let tok = super::queue::pending_cpu_write_token(&interval);
+        let held = super::queue::has_held_cpu_write_overlap(&interval);
+        (removed, eff_len, tok, held)
     };
-    finish_deferred(removed)
+    let serial = finish_deferred(removed);
+    let interval = [(at, at.saturating_add(eff_len.max(1)))];
+    let outcome = drain_overlapping_cpu_writes(&interval, cpu_write_token, held_overlap, false, true);
+    (serial, outcome)
 }
 
 /// `WINMAC_METAL_UNMAP_BATCH=1` (off unless set, or `WINMAC_FRAME_BUDGET=adaptive` is). An
@@ -2817,21 +2891,26 @@ fn coalesce_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
 /// [`unwrap_deferred`] of every range of `ranges` (each with its length) in
 /// one hold of `BUILDING`, the wraps and the spans: the serial to wait for
 /// if any of them needs one.
-pub(crate) fn unwrap_deferred_batch(ranges: &[(usize, usize)]) -> Option<u64> {
+pub(crate) fn unwrap_deferred_batch(ranges: &[(usize, usize)]) -> (Option<u64>, super::queue::DrainOutcome) {
     if let [(at, len)] = *ranges {
         return unwrap_deferred(at, len);
     }
-    if ranges.is_empty() {
-        return None;
+    if ranges.is_empty() || super::metal().is_none() {
+        return (None, super::queue::DrainOutcome::Drained);
     }
-    super::metal()?;
     let runs = coalesce_ranges(ranges);
-    let removed = {
+    let intervals: Vec<(usize, usize)> = runs.iter().map(|&(at, len)| (at, at.saturating_add(len))).collect();
+    let (removed, cpu_write_token, held_overlap) = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
-        remove_ranges_in(&mut map, &runs)
+        let removed = remove_ranges_in(&mut map, &runs);
+        let tok = super::queue::pending_cpu_write_token(&intervals);
+        let held = super::queue::has_held_cpu_write_overlap(&intervals);
+        (removed, tok, held)
     };
-    finish_deferred(removed)
+    let serial = finish_deferred(removed);
+    let outcome = drain_overlapping_cpu_writes(&intervals, cpu_write_token, held_overlap, false, true);
+    (serial, outcome)
 }
 
 /// What [`unwrap_deferred`] does with what it took out, outside the locks:
