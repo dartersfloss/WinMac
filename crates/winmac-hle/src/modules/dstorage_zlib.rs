@@ -450,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "benchmarks miniz_oxide vs zlib-rs inflate throughput"]
+    #[ignore = "benchmarks miniz_oxide vs zlib-rs vs libdeflate inflate throughput"]
     fn benchmark_zlib_inflate_ab() {
         let bcpack_tables: &[u8] = include_bytes!("../../../winmac-formats/src/bcpack-tables.bin");
         let dstorage_src: &[u8] = include_bytes!("dstorage.rs");
@@ -506,6 +506,7 @@ mod tests {
             let mut out_miniz = vec![0u8; plain.len()];
             let mut out_rs = vec![0u8; plain.len()];
             let mut out_stock = vec![0u8; plain.len()];
+            let mut out_ld = vec![0u8; plain.len()];
             for _ in 0..4 {
                 assert_eq!(inflate_miniz(&packed, &mut out_miniz), Ok(plain.len()));
                 assert_eq!(inflate_zlib_rs(&packed, &mut out_rs), Ok(plain.len()));
@@ -515,10 +516,12 @@ mod tests {
                     Ok(zlib_rs::Status::StreamEnd)
                 );
                 assert_eq!(stock_inflater.total_out() as usize, plain.len());
+                assert_eq!(inflate_libdeflate(&packed, &mut out_ld), Ok(plain.len()));
             }
             assert_eq!(out_miniz, plain);
             assert_eq!(out_rs, plain);
             assert_eq!(out_stock, plain);
+            assert_eq!(out_ld, plain);
 
             let t0 = std::time::Instant::now();
             for _ in 0..iters {
@@ -542,23 +545,33 @@ mod tests {
             }
             let stock_dt = t2.elapsed();
 
+            let t3 = std::time::Instant::now();
+            for _ in 0..iters {
+                assert_eq!(inflate_libdeflate(&packed, &mut out_ld), Ok(plain.len()));
+            }
+            let ld_dt = t3.elapsed();
+
             let total_mib = (plain.len() as f64 * iters as f64) / (1024.0 * 1024.0);
             let miniz_ms = miniz_dt.as_secs_f64() * 1e3;
             let rs_ms = rs_dt.as_secs_f64() * 1e3;
             let stock_ms = stock_dt.as_secs_f64() * 1e3;
+            let ld_ms = ld_dt.as_secs_f64() * 1e3;
             let miniz_mibs = total_mib / miniz_dt.as_secs_f64();
             let rs_mibs = total_mib / rs_dt.as_secs_f64();
             let stock_mibs = total_mib / stock_dt.as_secs_f64();
+            let ld_mibs = total_mib / ld_dt.as_secs_f64();
             let ratio = plain.len() as f64 / packed.len() as f64;
             eprintln!(
                 "zlib-ab {name:16}: raw={:3}KiB z={:3}KiB ({ratio:.2}x) n={iters} | \
                  miniz={miniz_ms:6.2}ms ({miniz_mibs:6.1} MiB/s) | \
                  zlib-rs={rs_ms:6.2}ms ({rs_mibs:6.1} MiB/s, {:.2}x) | \
-                 stock={stock_ms:6.2}ms ({stock_mibs:6.1} MiB/s, {:.2}x)",
+                 stock={stock_ms:6.2}ms ({stock_mibs:6.1} MiB/s, {:.2}x) | \
+                 libdeflate={ld_ms:6.2}ms ({ld_mibs:6.1} MiB/s, {:.2}x)",
                 plain.len() / 1024,
                 packed.len() / 1024,
                 miniz_ms / rs_ms,
                 miniz_ms / stock_ms,
+                miniz_ms / ld_ms,
             );
         };
 
