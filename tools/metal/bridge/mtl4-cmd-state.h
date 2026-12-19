@@ -734,6 +734,10 @@ static int mtl4_rt_sizes_try(
     MTLAccelerationStructureSizes *out)
 {
     if (!mtl4_cmd_active()) return 0;
+    // On M2 the software BVH builder asks the Metal 4 instance descriptor
+    // for motionKeyframeCount and raises an unrecognized selector. Use
+    // structure()'s existing indirect descriptor for TLAS sizing there.
+    if (top && gpu_family < 1009) return 0;
     if (@available(macOS 26.0, *)) {
         MTL4AccelerationStructureDescriptor *desc = top
             ? (MTL4AccelerationStructureDescriptor *)rt_top4(0, 0, 0, 0, count, usage)
