@@ -97,8 +97,8 @@ static unsigned fg_tail_target_write_op(id<MTLTexture> target, const u64 *w, u64
             break;
         }
         case K_COPY_TEXTURE: {
-            if (len != 16 || !o[10]) return (unsigned)kind;
-            __unsafe_unretained id<MTLTexture> dt = OBJ(o[10]);
+            if (len != 16 || !o[9]) return (unsigned)kind;
+            __unsafe_unretained id<MTLTexture> dt = OBJ(o[9]);
             if (!dt || (dt.parentTexture ?: dt) == tbase) return (unsigned)kind;
             break;
         }
