@@ -428,20 +428,27 @@ pub fn title_memory_committed(at: usize, len: usize) {
 }
 
 /// Unwraps title memory `[at, at + len)` before it is freed or unmapped under Metal.
+/// Returns `true` if all overlapping CPU completion writes drained cleanly, or
+/// `false` if a wait timed out and stale writes were cancelled instead.
 #[cfg(windows)]
-pub fn metal_memory_unmapping(at: usize, len: usize) {
+pub fn metal_memory_unmapping(at: usize, len: usize) -> bool {
     if metal::on() && at != 0 {
-        metal::memory::unwrap(at, len);
+        metal::memory::unwrap(at, len) == metal::queue::DrainOutcome::Drained
+    } else {
+        true
     }
 }
 
 /// Defers the GPU wait when unmapping an XMem view backed by a `MetalPhysicalHeap`.
+/// Returns `(wait_serial, drained)` where `drained == false` indicates a CPU-write
+/// wait timed out and overlapping stale writes were cancelled.
 #[cfg(windows)]
-pub fn metal_memory_unmapping_physical(at: usize, len: usize) -> Option<u64> {
+pub fn metal_memory_unmapping_physical(at: usize, len: usize) -> (Option<u64>, bool) {
     if metal::on() && at != 0 {
-        metal::memory::unwrap_deferred(at, len)
+        let (serial, outcome) = metal::memory::unwrap_deferred(at, len);
+        (serial, outcome == metal::queue::DrainOutcome::Drained)
     } else {
-        None
+        (None, true)
     }
 }
 
@@ -461,13 +468,25 @@ pub fn metal_unmap_batch() -> bool {
 }
 
 /// [`metal_memory_unmapping_physical`] of every view `(start, length)` of one
-/// unmap in one hold of the wraps' locks: the serial to wait for, if any.
+/// unmap in one hold of the wraps' locks: `(wait_serial, drained)`.
 #[cfg(windows)]
-pub fn metal_memory_unmapping_physical_batch(ranges: &[(usize, usize)]) -> Option<u64> {
+pub fn metal_memory_unmapping_physical_batch(ranges: &[(usize, usize)]) -> (Option<u64>, bool) {
     if metal::on() && !ranges.is_empty() {
-        metal::memory::unwrap_deferred_batch(ranges)
+        let (serial, outcome) = metal::memory::unwrap_deferred_batch(ranges);
+        (serial, outcome == metal::queue::DrainOutcome::Drained)
     } else {
-        None
+        (None, true)
+    }
+}
+
+/// Drains any pending or held Metal CPU completion writes targeting `[at, at + len)`.
+/// Returns `true` if drained cleanly, or `false` if timed out and stale writes were cancelled.
+#[cfg(windows)]
+pub fn metal_memory_drain_cpu_writes(at: usize, len: usize) -> bool {
+    if metal::on() && at != 0 && len != 0 {
+        metal::memory::drain_cpu_writes(at, len) == metal::queue::DrainOutcome::Drained
+    } else {
+        true
     }
 }
 
