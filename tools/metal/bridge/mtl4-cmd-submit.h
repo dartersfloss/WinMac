@@ -637,6 +637,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         int _fb_ok = (fb.error == nil); \
         if (fb.error) { \
             if (error_word) atomic_fetch_add(error_word, 1); \
+            drain_shared_wake_all(); \
             mtl4_note_fault_gen("mid_cb", 0, _mid_qgen, fb.error); \
         } else if (gpu_word && fb.GPUEndTime > fb.GPUStartTime && (fb.GPUEndTime - fb.GPUStartTime) < 60.0) { \
             atomic_fetch_add(gpu_word, (u64)((fb.GPUEndTime - fb.GPUStartTime) * 1e9)); \
@@ -3053,10 +3054,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             case K_DRAIN: {
                 if (len != 2) { ok = 0; break; }
                 M4_FLUSH_MID_CB(o[0] != 0);
+                if (!ok) break;
                 if (!o[0] && drain_gpu_shared_enabled() && drain_shared_ev) {
-                    u64 _dv = ++drain_ev_seq;
+                    u64 _dv = atomic_fetch_add_explicit(&drain_ev_seq, 1, memory_order_acq_rel) + 1;
                     [q4 signalEvent:drain_shared_ev value:_dv];
                     [q4 waitForEvent:drain_shared_ev value:_dv];
+                    mtl4_need_queue_bar = 1;
                 }
                 break;
             }

@@ -188,8 +188,17 @@ static id<MTLSharedEvent> event;
 // Opt-in GPU-only inter-CB sync on K_DRAIN without CPU wait (`WINMAC_DRAIN_GPU=shared`).
 // Measured on Apple family 9 (M4 Max) only; off by default.
 static id<MTLSharedEvent> drain_shared_ev;
-static u64 drain_ev_seq;
+static _Atomic u64 drain_ev_seq;
 static os_unfair_lock drain_ev_lock = OS_UNFAIR_LOCK_INIT;
+static void drain_shared_wake_all(void)
+{
+    if (!drain_shared_ev) return;
+    u64 seq = atomic_load_explicit(&drain_ev_seq, memory_order_acquire);
+    if (!seq) return;
+    os_unfair_lock_lock(&drain_ev_lock);
+    if (drain_shared_ev.signaledValue < seq) drain_shared_ev.signaledValue = seq;
+    os_unfair_lock_unlock(&drain_ev_lock);
+}
 static int drain_gpu_shared_env(const char *v)
 {
     return v && (strcmp(v, "shared") == 0 || strcmp(v, "1") == 0);
@@ -532,89 +541,6 @@ static void commit_took(u64 began, const char *where)
 }
 #include "residency-defer.h"
 #include "lazy-residency.h"
-
-// Called with residency_lock held: applies the pending changes to the set.
-static void drain_pending_residency(void)
-{
-    NSMutableSet *adds = nil;
-    NSMutableArray *removes = nil;
-    if (res_queue_on()) {
-        os_unfair_lock_lock(&pend_lock);
-        adds = pend_add; removes = pend_remove;
-        pend_add = nil; pend_remove = nil;
-        os_unfair_lock_unlock(&pend_lock);
-        residency_batch_remove(residency, removes);
-        if (adds.count || removes.count) residency_dirty = 1;
-    }
-    if (res_remove_lazy_on()) {
-        os_unfair_lock_lock(&lazy_res_lock);
-        u64 held = lazy_res_held_bytes;
-        NSUInteger count = lazy_res_removes ? lazy_res_removes.count : 0;
-        os_unfair_lock_unlock(&lazy_res_lock);
-        if (count > 0) {
-            NSUInteger take = 0;
-            if (held >= res_held_limit_bytes()) {
-                take = count;
-            } else if (residency_dirty) {
-                take = res_remove_slice();
-            }
-            if (take > 0) {
-                NSArray<id<MTLAllocation>> *popped = lazy_res_pop(take);
-                residency_batch_remove(residency, popped);
-                if (popped.count) {
-                    residency_dirty = 1;
-                    if (commit_lines_on()) drained_removes += popped.count;
-                }
-            }
-        }
-    }
-    if (adds.count) {
-        residency_batch_add(residency, adds);
-        if (commit_lines_on()) {
-            drained_adds += adds.count;
-            for (id<MTLAllocation> a in adds) drained_bytes += a.allocatedSize;
-        }
-    }
-    if (removes.count && commit_lines_on()) drained_removes += removes.count;
-}
-// Takes `allocation` out of the residency set (or out of the pending adds).
-static void unresident(id<MTLAllocation> allocation)
-{
-    if (res_remove_lazy_on()) {
-        if (res_queue_on()) {
-            os_unfair_lock_lock(&pend_lock);
-            if ([pend_add containsObject:allocation]) {
-                [pend_add removeObject:allocation];
-                os_unfair_lock_unlock(&pend_lock);
-                return;
-            }
-            os_unfair_lock_unlock(&pend_lock);
-        }
-        os_unfair_lock_lock(&lazy_res_lock);
-        if (!lazy_res_removes) lazy_res_removes = [NSMutableOrderedSet new];
-        if (![lazy_res_removes containsObject:allocation]) {
-            [lazy_res_removes addObject:allocation];
-            lazy_res_held_bytes += allocation.allocatedSize;
-        }
-        os_unfair_lock_unlock(&lazy_res_lock);
-        return;
-    }
-    if (res_queue_on()) {
-        os_unfair_lock_lock(&pend_lock);
-        if ([pend_add containsObject:allocation]) {
-            [pend_add removeObject:allocation];
-        } else {
-            if (!pend_remove) pend_remove = [NSMutableArray new];
-            [pend_remove addObject:allocation];
-        }
-        os_unfair_lock_unlock(&pend_lock);
-        return;
-    }
-    os_unfair_lock_lock(&residency_lock);
-    [residency removeAllocation:allocation];
-    residency_dirty = 1;
-    os_unfair_lock_unlock(&residency_lock);
-}
 static dispatch_semaphore_t res_sem;
 static _Atomic int res_pending, res_ready;
 static void *res_worker(void *arg)
@@ -6369,6 +6295,10 @@ static NTSTATUS submit(void *p)
         NSMutableArray *cb_retain = nil;
 #define FLUSH_PRE_MFX() do { \
             END_COMPUTE END_BLIT END_RENDER \
+            if (skip_fence_wait) { \
+                id<MTLBlitCommandEncoder> _fb = [commands blitCommandEncoder]; \
+                [_fb updateFence:fence]; [_fb endEncoding]; skip_fence_wait = 0; \
+            } \
             os_unfair_lock_lock(&residency_lock); \
             drain_pending_residency(); \
             if (residency_dirty) { pace_residency(residency); if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; } \
@@ -8315,16 +8245,20 @@ static NTSTATUS submit(void *p)
                     // carrying the intra-CB MTLFence across the event boundary (stacking
                     // updateFence + encodeSignalEvent + encodeWaitForEvent + waitForFence
                     // stalls Apple9 to >200 ms).
-                    if (compute) { [compute endEncoding]; compute = nil; rt_run.buffer = 0; enc_is_decode = 0; compute_dirty = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; RESET_COMPUTE_CACHE(); }
+                    if (compute) { [compute endEncoding]; compute = nil; rt_run.buffer = 0; enc_is_decode = 0; compute_dirty = 0; compute_need_barrier = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; RESET_COMPUTE_CACHE(); }
                     if (blit) { [blit endEncoding]; blit = nil; }
-                    if (render) { [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
+                    if (render) {
+                        [render endEncoding]; render = nil;
+                        if (fg_pass_desc) { fg_pass_note_m3_pass(fg_pass_desc, fg_draw_writes, fg_draw_rev_z); fg_pass_desc = nil; fg_draw_writes = 0; fg_draw_rev_z = -1; }
+                        render_dirty = 0; render_need_barrier = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE();
+                    }
                     if (accel) { [accel endEncoding]; accel = nil; gt_cur = NULL; }
                     os_unfair_lock_lock(&residency_lock);
                     drain_pending_residency();
                     if (residency_dirty) { pace_residency(residency); if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
                     os_unfair_lock_unlock(&residency_lock);
                     id<MTLCommandBuffer> _pre_cb = commands;
-                    u64 dseq = ++drain_ev_seq;
+                    u64 dseq = atomic_fetch_add_explicit(&drain_ev_seq, 1, memory_order_acq_rel) + 1;
                     [_pre_cb encodeSignalEvent:drain_shared_ev value:dseq];
                     NSDictionary *pre_notes = enc_notes;
                     if (enc_notes) { enc_notes = [NSMutableDictionary new]; enc_note = nil; }
@@ -8421,6 +8355,14 @@ static NTSTATUS submit(void *p)
         END_BLIT
         END_RENDER
         END_ACCEL
+        if (ok && skip_fence_wait) {
+            // No encoder ran after K_DRAIN on `commands`; refresh `fence` now so
+            // the next submission does not wait on a pre-drain fence.
+            id<MTLBlitCommandEncoder> fblit = [commands blitCommandEncoder];
+            [fblit updateFence:fence];
+            [fblit endEncoding];
+            skip_fence_wait = 0;
+        }
         free(clamped_at);
         free(rect_offs);
 #undef GT_OWN

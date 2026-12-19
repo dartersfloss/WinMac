@@ -300,6 +300,7 @@ static int mtl4_replace_queue_locked(const char *reason, u64 at_serial, int fata
     if (fatal) {
         if (event && last_serial > event.signaledValue) event.signaledValue = last_serial;
         if (mtl4_xev && mtl4_xval > mtl4_xev.signaledValue) mtl4_xev.signaledValue = mtl4_xval;
+        drain_shared_wake_all();
     } else {
         if (event && last_serial > 0) [new_q waitForEvent:event value:last_serial];
         if (mtl4_xev && mtl4_xval > 0) [new_q waitForEvent:mtl4_xev value:mtl4_xval];
