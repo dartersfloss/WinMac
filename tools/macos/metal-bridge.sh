@@ -7267,7 +7267,7 @@ static NTSTATUS submit(void *p)
                                 float smv_sy = fg_mv_scale_custom ? fg_mv_sy : 1.0f;
                                 struct fg_snap_args sa = {
                                     (uint32_t)sw, (uint32_t)sh, smv_sx, smv_sy,
-                                    (uint32_t)(rev ? 1u : 0u), fg_clean() ? 1u : 0u,
+                                    (uint32_t)(rev ? 1u : 0u), fg_pass_clean_mode(),
                                 };
                                 COMPUTE
                                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
@@ -7297,7 +7297,7 @@ static NTSTATUS submit(void *p)
                                 [cb_retain addObject:ow_slot->motion];
                                 fg_pass_populate_snap_meta(ow_slot, rev);
                                 atomic_store_explicit(&fg_snap_valid, 1, memory_order_release);
-                                fg_pass_log_once("m3-pre-overwrite", ow_slot->depth, ow_slot->motion, rev, smv_sx, smv_sy);
+                                fg_pass_log_once("m3-pre-overwrite", ow_slot->depth, ow_slot->motion, rev, smv_sx, smv_sy, sa.clean);
                             }
                         }
                     }

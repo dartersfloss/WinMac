@@ -53,6 +53,25 @@ static int fg_pass_reverse_z_override(void)
     return rev;
 }
 
+// Honor WINMAC_METALFX_FG_PRESERVE=1 (Mode 2: repair invalid/sentinel motion
+// vectors without 3x3 foreground motion dilation) just like K_TEMPORAL_UPSCALE.
+static int fg_pass_preserve_motion(void)
+{
+    static dispatch_once_t once;
+    static int preserve = 0;
+    dispatch_once(&once, ^{
+        const char *pm = getenv("WINMAC_METALFX_FG_PRESERVE");
+        preserve = (pm && !strcmp(pm, "1")) ? 1 : 0;
+    });
+    return preserve;
+}
+
+static uint32_t fg_pass_clean_mode(void)
+{
+    if (!fg_clean()) return 0u;
+    return fg_pass_preserve_motion() ? 2u : 1u;
+}
+
 static inline int fg_pass_reverse_for_compare(NSUInteger compare)
 {
     switch ((MTLCompareFunction)compare) {
@@ -257,15 +276,15 @@ static void fg_pass_reset_frame(void)
     atomic_store_explicit(&fg_pass_ready, 0, memory_order_release);
 }
 
-static void fg_pass_log_once(const char *where, id<MTLTexture> d, id<MTLTexture> m, int rev, float mv_sx, float mv_sy)
+static void fg_pass_log_once(const char *where, id<MTLTexture> d, id<MTLTexture> m, int rev, float mv_sx, float mv_sy, uint32_t clean)
 {
     if (atomic_fetch_add(&fg_pass_logged, 1) == 0) {
         fprintf(stderr,
-                "winmac_metal: FG pass-capture active (%s, depth=%lux%lu fmt=%lu rev=%d, mv=%lux%lu fmt=%lu, mv_scale=%.2f,%.2f)\n",
+                "winmac_metal: FG pass-capture active (%s, depth=%lux%lu fmt=%lu rev=%d, mv=%lux%lu fmt=%lu, mv_scale=%.2f,%.2f, clean=%u)\n",
                 where ?: "pass",
                 (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat, rev,
                 (unsigned long)m.width, (unsigned long)m.height, (unsigned long)m.pixelFormat,
-                mv_sx, mv_sy);
+                mv_sx, mv_sy, clean);
     }
 }
 
@@ -276,8 +295,8 @@ static void fg_pass_populate_snap_meta(const struct fg_pass_targets *t, int rev)
     fg_snap_mv_sx = 1.0f;
     fg_snap_mv_sy = 1.0f;
     fg_snap_near = 0.1f;
-    fg_snap_far = 1000.0f;
-    fg_snap_fov = 60.0f;
+    fg_snap_far = rev ? 10000.0f : 1000.0f;
+    fg_snap_fov = 45.0f;
     fg_snap_dt = 0.0f;
     fg_snap_depth_rev = rev;
     fg_snap_reset = 0;
@@ -306,7 +325,7 @@ static int fg_pass_capture_m3(id<MTLTexture> color)
     float smv_sy = fg_mv_scale_custom ? fg_mv_sy : 1.0f;
     struct fg_snap_args sa = {
         (uint32_t)w, (uint32_t)h, smv_sx, smv_sy, (uint32_t)(rev ? 1u : 0u),
-        fg_clean() ? 1u : 0u,
+        fg_pass_clean_mode(),
     };
 
     id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -339,6 +358,6 @@ static int fg_pass_capture_m3(id<MTLTexture> color)
     [cb commit];
 
     fg_pass_populate_snap_meta(t, rev);
-    fg_pass_log_once("m3-present", t->depth, t->motion, rev, smv_sx, smv_sy);
+    fg_pass_log_once("m3-present", t->depth, t->motion, rev, smv_sx, smv_sy, sa.clean);
     return 1;
 }

@@ -38,7 +38,8 @@ static _Atomic int fg_snap_valid;
 static int fg_mv_scale_custom;
 static float fg_mv_sx = 1.0f, fg_mv_sy = 1.0f;
 struct fg_snap_args { uint32_t w; uint32_t h; float mv_sx; float mv_sy; uint32_t depth_rev; uint32_t clean; };
-static int fg_clean(void) { return 1; }
+static int test_fg_clean = 1;
+static int fg_clean(void) { return test_fg_clean; }
 static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int r) { (void)r; return nil; }
 static id<MTLTexture> mfx_ensure_private_tex(
     __strong id<MTLTexture> *s, u64 *w, u64 *h, u64 *f, u64 *u,
@@ -62,6 +63,21 @@ int main(void) {
         device = MTLCreateSystemDefaultDevice();
         if (!device) { fprintf(stderr, "no Metal device\n"); return 1; }
         if (!fg_pass_capture_enabled()) { fprintf(stderr, "fg_pass_capture_enabled was 0\n"); return 2; }
+        const char *expect_s = getenv("EXPECT_CLEAN");
+        if (expect_s && expect_s[0]) {
+            uint32_t expect = (uint32_t)strtoul(expect_s, NULL, 10);
+            test_fg_clean = 1;
+            if (fg_pass_clean_mode() != expect) {
+                fprintf(stderr, "fg_pass_clean_mode()=%u expected %u\n", fg_pass_clean_mode(), expect);
+                return 10;
+            }
+            test_fg_clean = 0;
+            if (fg_pass_clean_mode() != 0u) {
+                fprintf(stderr, "fg_pass_clean_mode()=%u expected 0 when fg_clean()==0\n", fg_pass_clean_mode());
+                return 11;
+            }
+            test_fg_clean = 1;
+        }
 
         MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:640 height:360 mipmapped:NO];
         dd.storageMode = MTLStorageModePrivate;
@@ -91,6 +107,20 @@ int main(void) {
             || !atomic_load(&fg_pass_ready)) {
             fprintf(stderr, "Metal 3 pass capture failed to record (depth, motion)\n");
             return 4;
+        }
+        fg_pass_populate_snap_meta(found, 1);
+        if (fg_snap_near != 0.1f || fg_snap_far != 10000.0f || fg_snap_fov != 45.0f
+            || fg_snap_depth_rev != 1 || fg_snap_from_pass != 1) {
+            fprintf(stderr, "fg_pass_populate_snap_meta(rev=1) mismatch: near=%.3f far=%.1f fov=%.1f rev=%d\n",
+                    fg_snap_near, fg_snap_far, fg_snap_fov, fg_snap_depth_rev);
+            return 12;
+        }
+        fg_pass_populate_snap_meta(found, 0);
+        if (fg_snap_near != 0.1f || fg_snap_far != 1000.0f || fg_snap_fov != 45.0f
+            || fg_snap_depth_rev != 0 || fg_snap_from_pass != 1) {
+            fprintf(stderr, "fg_pass_populate_snap_meta(rev=0) mismatch: near=%.3f far=%.1f fov=%.1f rev=%d\n",
+                    fg_snap_near, fg_snap_far, fg_snap_fov, fg_snap_depth_rev);
+            return 13;
         }
 
         // Pre-overwrite detection: incoming K_PASS clearing mtex (loadAction=1=Clear, storeAction=0=Store).
@@ -146,10 +176,14 @@ OBJC
     -Werror=unguarded-availability-new -iquote "$ROOT/tools/metal/bridge" \
     -framework Foundation -framework Metal -x objective-c "$TMP/fg_pass_test.m" -o "$TMP/fg_pass_test"
 
-WINMAC_METALFX_FG_PASS_CAPTURE=1 "$TMP/fg_pass_test"
+WINMAC_METALFX_FG_PASS_CAPTURE=1 WINMAC_METALFX_FG_PRESERVE=1 EXPECT_CLEAN=2 "$TMP/fg_pass_test"
+WINMAC_METALFX_FG_PASS_CAPTURE=1 WINMAC_METALFX_FG_PRESERVE=0 EXPECT_CLEAN=1 "$TMP/fg_pass_test"
+WINMAC_METALFX_FG_PASS_CAPTURE=1 EXPECT_CLEAN=1 "$TMP/fg_pass_test"
 
 /usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -DWINMAC_HAVE_MTL4=1 -O2 -fobjc-arc -Wall -Wno-unused-function \
     -Werror=unguarded-availability-new -iquote "$ROOT/tools/metal/bridge" \
     -framework Foundation -framework Metal -x objective-c "$TMP/fg_pass_test.m" -o "$TMP/fg_pass_test_m4"
-WINMAC_METALFX_FG_PASS_CAPTURE=1 "$TMP/fg_pass_test_m4"
+WINMAC_METALFX_FG_PASS_CAPTURE=1 WINMAC_METALFX_FG_PRESERVE=1 EXPECT_CLEAN=2 "$TMP/fg_pass_test_m4"
+WINMAC_METALFX_FG_PASS_CAPTURE=1 WINMAC_METALFX_FG_PRESERVE=0 EXPECT_CLEAN=1 "$TMP/fg_pass_test_m4"
+WINMAC_METALFX_FG_PASS_CAPTURE=1 EXPECT_CLEAN=1 "$TMP/fg_pass_test_m4"
 echo "FG render-pass capture checks passed"
