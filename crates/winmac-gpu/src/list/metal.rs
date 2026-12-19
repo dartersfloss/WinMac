@@ -297,17 +297,63 @@ impl Segment {
         Some((a.0.handle, at as u64, (a.0.cpu + at) as *mut u8))
     }
 
-    /// Copies any unwrapped texture-to-buffer staging downloads back into title
-    /// memory once the GPU has finished running this segment, and notifies
-    /// `crate::watch` of any GPU writes into title memory.
-    pub(crate) fn finish_downloads(&self) {
+    /// Appends every title-memory virtual address range `[start, end)` that
+    /// `pay()` will write on the CPU when this segment completes (`after`
+    /// bottom-of-pipe writes, unwrapped texture-to-buffer downloads, and
+    /// texture copy-backs).
+    pub(crate) fn cpu_write_ranges(&self, out: &mut Vec<(usize, usize)>) {
+        for &(at, _, bytes) in &self.after {
+            if bytes > 0 {
+                let start = at as usize;
+                let end = start.saturating_add(bytes);
+                if end > start {
+                    out.push((start, end));
+                }
+            }
+        }
         for d in &self.buffer_downloads {
             if d.len > 0 {
-                let _writing = crate::watch::writing(d.dst_va as usize, d.len);
-                crate::host::copy_mapped(d.dst_va as *mut u8, d.src_ptr, d.len, true);
+                let start = d.dst_va as usize;
+                let end = start.saturating_add(d.len);
+                if end > start {
+                    out.push((start, end));
+                }
+            }
+        }
+        for b in &self.texbacks {
+            let (start, end) = b.range();
+            if end > start {
+                out.push((start, end));
+            }
+        }
+    }
+
+    /// Copies any unwrapped texture-to-buffer staging downloads back into title
+    /// memory once the GPU has finished running this segment, and notifies
+    /// `crate::watch` of any GPU writes into title memory. Any destination
+    /// overlapping `cancel` is skipped so a timed-out unmap/remap cannot be
+    /// overwritten by a late completion.
+    pub(crate) fn finish_downloads(&self, cancel: Option<&crate::metal::queue::CpuWriteCancel>) {
+        for d in &self.buffer_downloads {
+            if d.len > 0 {
+                let start = d.dst_va as usize;
+                let end = start.saturating_add(d.len);
+                let do_copy = || {
+                    let _writing = crate::watch::writing(start, d.len);
+                    crate::host::copy_mapped(d.dst_va as *mut u8, d.src_ptr, d.len, true);
+                };
+                match cancel {
+                    Some(c) => {
+                        c.run_if_live(start, end, do_copy);
+                    }
+                    None => do_copy(),
+                }
             }
         }
         for &(at, len) in &self.gpu_writes {
+            if cancel.is_some_and(|c| c.is_cancelled(at, at.saturating_add(len))) {
+                continue;
+            }
             crate::watch::notify_written(at, len);
         }
     }
