@@ -204,7 +204,7 @@ pub(super) struct Tracker {
     connection: u64,
     family: u8,
     last: u8,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     hid: HidDetector,
 }
 
@@ -259,6 +259,11 @@ impl Tracker {
         let conn_changed = connection != self.connection;
         let family_changed = family != self.family;
         if conn_changed {
+            // HID polling pauses on the native route. The same slot can change pads meanwhile.
+            #[cfg(any(windows, test))]
+            if connection != 0 {
+                self.hid = HidDetector::default();
+            }
             self.connection = connection;
             self.pads = [None; PADS];
         }
@@ -356,6 +361,27 @@ mod tests {
             XBOX
         );
         assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn same_slot_after_native_handoff_refreshes_hid_once() {
+        let mut t = Tracker::default();
+        let mut pads = [None; PADS];
+        let rest = PadState::default();
+        pads[0] = Some(rest);
+        let now = Instant::now();
+        let family = t.hid.update(1, now, || NINTENDO);
+        t.update_with_family(pads, &[], rest, 0, &[], family);
+        assert_eq!(t.last, NINTENDO);
+
+        // A replacement can occupy the same slot without Wine reporting an empty poll.
+        t.update_with_family(pads, &[], rest, 5, &[], XBOX);
+        assert_eq!(t.last, NATIVE);
+        pads[0].as_mut().unwrap().buttons = super::super::A;
+        let family = t.hid.update(1, now, || XBOX);
+        t.update_with_family(pads, &[], rest, 0, &[], family);
+        assert_eq!(t.last, XBOX);
+        assert_eq!(t.hid.update(1, now, || panic!("redundant HID probe")), XBOX);
     }
 
     #[test]
