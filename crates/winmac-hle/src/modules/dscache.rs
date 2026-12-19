@@ -19,6 +19,133 @@ const DEFAULT_MB: u64 = 256;
 const MIN_MB: u64 = 32;
 const MAX_MB: u64 = 4096;
 
+#[cfg(windows)]
+const CACHE_HEAP_INIT_BYTES: usize = 64 * 1024;
+#[cfg(windows)]
+const CACHE_HEAP_MAX_BYTES: usize = 256 * 1024 * 1024;
+#[cfg(windows)]
+const CACHE_HEAP_LARGE_THRESHOLD: usize = 480 * 1024;
+
+/// Private non-LFH Win32 heap segment (`dwMaximumSize = 256 MiB`, committed
+/// lazily from 64 KiB) owned exclusively by `dscache`. Keeping cached
+/// decompression payloads out of the general-purpose allocator prevents
+/// fragmenting process heaps and avoids tens of thousands of per-entry
+/// `VirtualAlloc` VM regions that contend on Wine's `virtual_mutex`.
+#[cfg(windows)]
+struct HeapSegment {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+// SAFETY: Win32 serialized heap handles (`HeapCreate(0, ...)`) are thread-safe.
+unsafe impl Send for HeapSegment {}
+#[cfg(windows)]
+// SAFETY: Win32 serialized heap handles (`HeapCreate(0, ...)`) are thread-safe.
+unsafe impl Sync for HeapSegment {}
+
+#[cfg(windows)]
+impl Drop for HeapSegment {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: owned exclusively by this `HeapSegment`; every
+            // `CachedBlock` allocated from it holds an `Arc<HeapSegment>`, so
+            // all `HeapFree` calls complete before `HeapDestroy` runs.
+            unsafe { windows_sys::Win32::System::Memory::HeapDestroy(self.handle) };
+        }
+    }
+}
+
+#[cfg(windows)]
+struct CachedBlock {
+    ptr: *mut u8,
+    len: usize,
+    /// `Some(seg)` when allocated via `HeapAlloc(seg.handle, 0, len)`,
+    /// `None` when allocated directly via `VirtualAlloc` (`len > 480 KiB`
+    /// or segment cap fallback).
+    seg: Option<Arc<HeapSegment>>,
+}
+
+#[cfg(windows)]
+// SAFETY: `ptr..ptr+len` is immutable after initialization and owned
+// exclusively by `CachedBlock` until `Drop`.
+unsafe impl Send for CachedBlock {}
+#[cfg(windows)]
+// SAFETY: `ptr..ptr+len` is immutable after initialization and owned
+// exclusively by `CachedBlock` until `Drop`.
+unsafe impl Sync for CachedBlock {}
+
+#[cfg(windows)]
+impl Drop for CachedBlock {
+    fn drop(&mut self) {
+        if self.ptr.is_null() {
+            return;
+        }
+        match &self.seg {
+            Some(seg) => {
+                // SAFETY: `self.ptr` was allocated from `seg.handle` via `HeapAlloc`.
+                unsafe { windows_sys::Win32::System::Memory::HeapFree(seg.handle, 0, self.ptr.cast()) };
+            }
+            None => {
+                // SAFETY: `self.ptr` was allocated via `VirtualAlloc(..., MEM_COMMIT | MEM_RESERVE)`.
+                unsafe {
+                    windows_sys::Win32::System::Memory::VirtualFree(
+                        self.ptr.cast(),
+                        0,
+                        windows_sys::Win32::System::Memory::MEM_RELEASE,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Immutable, reference-counted cached byte buffer backed by a per-shard
+/// private non-LFH Win32 heap segment on Windows (or `Arc<[u8]>` elsewhere).
+#[derive(Clone)]
+pub(crate) struct CachedBytes(
+    #[cfg(windows)] Arc<CachedBlock>,
+    #[cfg(not(windows))] Arc<[u8]>,
+);
+
+impl std::ops::Deref for CachedBytes {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        #[cfg(windows)]
+        {
+            // SAFETY: `ptr..ptr+len` was initialized before `CachedBytes` was
+            // constructed and remains immutable while `self.0` is alive.
+            unsafe { std::slice::from_raw_parts(self.0.ptr, self.0.len) }
+        }
+        #[cfg(not(windows))]
+        {
+            &self.0
+        }
+    }
+}
+
+impl AsRef<[u8]> for CachedBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+impl std::fmt::Debug for CachedBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s: &[u8] = self;
+        s.fmt(f)
+    }
+}
+
+impl PartialEq<[u8]> for CachedBytes {
+    fn eq(&self, other: &[u8]) -> bool {
+        let s: &[u8] = self;
+        s == other
+    }
+}
+
 /// `WINMAC_DSTORAGE_MEMCACHE=1` (off by default): cache decoded file-backed
 /// BCPack (and zlib+BCPack) DirectStorage results.
 pub(crate) fn bcpack_on() -> bool {
@@ -147,10 +274,113 @@ impl Key {
 
 #[derive(Default)]
 struct Shard {
-    map: HashMap<Key, (Arc<[u8]>, u64)>,
+    map: HashMap<Key, (CachedBytes, u64)>,
     order: BTreeMap<u64, Key>,
     tick: u64,
     bytes: u64,
+    #[cfg(windows)]
+    heaps: Vec<Arc<HeapSegment>>,
+    #[cfg(windows)]
+    active_heap: usize,
+}
+
+impl Shard {
+    #[cfg(windows)]
+    fn try_alloc_in_heaps(&mut self, len: usize) -> Option<(*mut u8, Arc<HeapSegment>)> {
+        let n = self.heaps.len();
+        if n == 0 {
+            return None;
+        }
+        let start = self.active_heap % n;
+        for step in 0..n {
+            let idx = (start + step) % n;
+            let seg = &self.heaps[idx];
+            // SAFETY: `seg.handle` is a valid serialized private Win32 heap.
+            let p = unsafe { windows_sys::Win32::System::Memory::HeapAlloc(seg.handle, 0, len) }.cast::<u8>();
+            if !p.is_null() {
+                self.active_heap = idx;
+                return Some((p, seg.clone()));
+            }
+        }
+        None
+    }
+
+    fn alloc_bytes(
+        &mut self,
+        bytes: &[u8],
+        #[allow(unused_variables)] share: u64,
+        #[allow(unused_variables)] gone: &mut Vec<CachedBytes>,
+    ) -> Option<CachedBytes> {
+        #[cfg(not(windows))]
+        {
+            Some(CachedBytes(bytes.into()))
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Memory::{
+                HeapAlloc, HeapCreate, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+            };
+            let len = bytes.len();
+            if len == 0 {
+                return None;
+            }
+            let mut allocated: Option<(*mut u8, Option<Arc<HeapSegment>>)> = None;
+            if len <= CACHE_HEAP_LARGE_THRESHOLD {
+                if let Some((p, seg)) = self.try_alloc_in_heaps(len) {
+                    allocated = Some((p, Some(seg)));
+                } else {
+                    if !gone.is_empty() {
+                        gone.clear();
+                        if let Some((p, seg)) = self.try_alloc_in_heaps(len) {
+                            allocated = Some((p, Some(seg)));
+                        }
+                    }
+                    if allocated.is_none() {
+                        let max_segs = ((share as usize).div_ceil(CACHE_HEAP_MAX_BYTES) + 1).max(2);
+                        if self.heaps.len() < max_segs {
+                            // SAFETY: `HeapCreate(0, init, max)` with `max > 0`
+                            // creates a private serialized non-LFH Win32 heap.
+                            let handle = unsafe {
+                                HeapCreate(0, CACHE_HEAP_INIT_BYTES, CACHE_HEAP_MAX_BYTES)
+                            };
+                            if !handle.is_null() {
+                                let seg = Arc::new(HeapSegment { handle });
+                                // SAFETY: `seg.handle` is a fresh private heap.
+                                let p = unsafe { HeapAlloc(seg.handle, 0, len) }.cast::<u8>();
+                                let idx = self.heaps.len();
+                                self.heaps.push(seg.clone());
+                                self.active_heap = idx;
+                                if !p.is_null() {
+                                    allocated = Some((p, Some(seg)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let (ptr, seg) = match allocated {
+                Some(pair) => pair,
+                None => {
+                    // SAFETY: fresh committed `VirtualAlloc` block for >480 KiB
+                    // entries or segment-cap fallback.
+                    let p = unsafe {
+                        VirtualAlloc(std::ptr::null(), len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+                    }
+                    .cast::<u8>();
+                    if p.is_null() {
+                        return None;
+                    }
+                    (p, None)
+                }
+            };
+            // SAFETY: `ptr` is valid for `len` writable bytes and non-overlapping
+            // with `bytes`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, len);
+            }
+            Some(CachedBytes(Arc::new(CachedBlock { ptr, len, seg })))
+        }
+    }
 }
 
 #[derive(Default)]
@@ -185,12 +415,12 @@ impl Pool {
         }
     }
 
-    pub(crate) fn get(&self, key: &Key) -> Option<Arc<[u8]>> {
+    pub(crate) fn get(&self, key: &Key) -> Option<CachedBytes> {
         let mut shard = self.shards[key.shard()]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let (bytes, old_tick) = match shard.map.get(key) {
-            Some((b, t)) => (Arc::clone(b), *t),
+            Some((b, t)) => (b.clone(), *t),
             None => {
                 self.counters.misses.fetch_add(1, Relaxed);
                 return None;
@@ -215,8 +445,7 @@ impl Pool {
         if len == 0 || len > self.share {
             return;
         }
-        let payload: Arc<[u8]> = Arc::from(bytes);
-        let mut evicted_payloads: Vec<Arc<[u8]>> = Vec::new();
+        let mut evicted_payloads: Vec<CachedBytes> = Vec::new();
         let mut delta_kept: i64 = 0;
         let mut evicted_count: u64 = 0;
 
@@ -245,12 +474,14 @@ impl Pool {
                     evicted_payloads.push(old);
                 }
             }
-            shard.tick = shard.tick.wrapping_add(1);
-            let tick = shard.tick;
-            shard.order.insert(tick, key.clone());
-            shard.map.insert(key, (payload, tick));
-            shard.bytes += len;
-            delta_kept += len as i64;
+            if let Some(payload) = shard.alloc_bytes(bytes, self.share, &mut evicted_payloads) {
+                shard.tick = shard.tick.wrapping_add(1);
+                let tick = shard.tick;
+                shard.order.insert(tick, key.clone());
+                shard.map.insert(key, (payload, tick));
+                shard.bytes += len;
+                delta_kept += len as i64;
+            }
         }
 
         drop(evicted_payloads);
@@ -390,5 +621,31 @@ mod tests {
         assert_eq!(pool.get(&same_shard[2]).as_deref(), Some(&[3u8; 32][..]));
         assert_eq!(pool.counters.evicted.load(Relaxed), 1);
         assert_eq!(pool.counters.kept.load(Relaxed), 64);
+    }
+
+    #[test]
+    fn cached_bytes_survives_eviction_pool_drop_and_large_blocks() {
+        // 2 MiB per shard so both small (64 KiB) and large (600 KiB > 480 KiB)
+        // entries fit and trigger eviction cleanly.
+        let pool = Pool::new(SHARDS as u64 * (2 << 20));
+        let file = FileId::new("pack_large.bin", 8 << 20, 99);
+        let keys: Vec<Key> = (0..10_000u64)
+            .map(|i| Key::new(&file, i * 4096, [64, 0, 64], 1))
+            .filter(|k| k.shard() == 0)
+            .take(5)
+            .collect();
+        let small: Vec<u8> = (0..(64 << 10)).map(|i| (i * 7 + 3) as u8).collect();
+        let large: Vec<u8> = (0..(600 << 10)).map(|i| (i * 13 + 5) as u8).collect();
+        pool.insert(keys[0].clone(), &small);
+        pool.insert(keys[1].clone(), &large);
+        let held_small = pool.get(&keys[0]).expect("small entry present");
+        let held_large = pool.get(&keys[1]).expect("large entry present");
+        pool.insert(keys[2].clone(), &large);
+        pool.insert(keys[3].clone(), &large);
+        pool.insert(keys[4].clone(), &large);
+        assert!(pool.get(&keys[0]).is_none());
+        drop(pool);
+        assert_eq!(&*held_small, small.as_slice());
+        assert_eq!(&*held_large, large.as_slice());
     }
 }
