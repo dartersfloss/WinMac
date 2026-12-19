@@ -1327,6 +1327,17 @@ static int fg_hitch_skip_on(void)
     }
     return v;
 }
+// WINMAC_METALFX_FG_SKY_DILATE (default off; "1" opts out and restores
+// foreground 3x3 dilation onto far-plane sky pixels in clean mode 1).
+static int mfx_fg_sky_dilate_enabled(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("WINMAC_METALFX_FG_SKY_DILATE");
+        v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+    }
+    return v;
+}
 
 // Gated by `clean`, the switch above. There is no explicit interpolate command; only the interpolation at the
 // present.
@@ -1351,6 +1362,9 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
         @"}\n"
         @"static inline bool depth_is_closer(float cand, float cur, uint depth_rev) {\n"
         @"    return depth_rev != 0u ? (cand > cur) : (cand < cur);\n"
+        @"}\n"
+        @"static inline bool depth_is_far_sky(float d, uint depth_rev) {\n"
+        @"    return depth_rev != 0u ? (d <= 1e-6f) : (d >= 1.0f - 1e-6f);\n"
         @"}\n"
         @"static inline float read_depth(depth2d<float, access::read> d, uint2 p) { return d.read(p); }\n"
         @"static inline float read_depth(texture2d<float, access::read> d, uint2 p) { return d.read(p).r; }\n"
@@ -1413,9 +1427,11 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
         @"static inline void snapshot(Depth src_d, texture2d<float, access::read> src_m,\n"
         @"                            texture2d<float, access::write> dst_d, texture2d<float, access::write> dst_m,\n"
         @"                            constant FgSnapArgs &a, uint2 gid, threadgroup float *tile) {\n"
+        @"    uint clean_mode = a.clean & 3u;\n"
+        @"    bool skip_sky_dilate = (a.clean & 4u) != 0u;\n"
         @"#if FG_TILED\n"
         @"    uint2 local = gid % 16u, origin = gid - local;\n"
-        @"    if (a.clean != 0u) {\n"
+        @"    if (clean_mode != 0u) {\n"
         @"        // All lanes, including padding on the last group, must reach the barrier.\n"
         @"        for (uint i = local.y * 16 + local.x; i < tileCount; i += 256) {\n"
         @"            uint2 p = tile_pixel(origin, i, a);\n"
@@ -1431,7 +1447,7 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
         @"    float d_clean = isfinite(d0) ? d0 : (a.depth_rev != 0u ? 0.0f : 1.0f);\n"
         @"    dst_d.write(float4(d_clean, 0.0f, 0.0f, 1.0f), gid);\n"
         @"    float4 m0 = src_m.read(gid);\n"
-        @"    if (a.clean == 0u) { dst_m.write(m0, gid); return; }\n"
+        @"    if (clean_mode == 0u) { dst_m.write(m0, gid); return; }\n"
         @"    bool bad = mv_is_bad(m0, a);\n"
         // Vote before valid lanes return. In a solid patch of invalid motion,
         // reject sentinels before fetching depth. Else skip motion reads for
@@ -1439,7 +1455,10 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
         @"#if !FG_TILED\n"
         @"    bool motion_first = simd_all(bad);\n"
         @"#endif\n"
-        @"    if (a.clean == 2u && !bad) { dst_m.write(m0, gid); return; }\n"
+        @"    if (!bad && (clean_mode == 2u || (skip_sky_dilate && depth_is_far_sky(d_clean, a.depth_rev)))) {\n"
+        @"        dst_m.write(m0, gid);\n"
+        @"        return;\n"
+        @"    }\n"
         @"    float4 best_m = bad ? float4(0.0f) : m0;\n"
         @"    float best_d = bad ? (a.depth_rev != 0u ? -1.0f : 2.0f) : d_clean;\n"
         @"#if FG_TILED\n"
@@ -6932,7 +6951,7 @@ static NTSTATUS submit(void *p)
                                     fg_mv_scale_custom ? fg_mv_sx : smv_sx,
                                     fg_mv_scale_custom ? fg_mv_sy : smv_sy,
                                     (uflags & 0x8ull) != 0 ? 1u : 0u,
-                                    fg_clean() ? (env_preserve_motion ? 2u : 1u) : 0u,
+                                    fg_clean() ? ((env_preserve_motion ? 2u : 1u) | (mfx_fg_sky_dilate_enabled() ? 0u : 4u)) : 0u,
                                 };
                                 NSDictionary *motionCapture = nil;
                                 u64 frame = motion_request(depth_tex, motion_tex);
@@ -7195,7 +7214,8 @@ static NTSTATUS submit(void *p)
                                 float smv_sy = fg_mv_scale_custom ? fg_mv_sy : 1.0f;
                                 struct fg_snap_args sa = {
                                     (uint32_t)sw, (uint32_t)sh, smv_sx, smv_sy,
-                                    (uint32_t)(rev ? 1u : 0u), fg_clean() ? 1u : 0u,
+                                    (uint32_t)(rev ? 1u : 0u),
+                                    fg_clean() ? (1u | (mfx_fg_sky_dilate_enabled() ? 0u : 4u)) : 0u,
                                 };
                                 COMPUTE
                                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeTextures];

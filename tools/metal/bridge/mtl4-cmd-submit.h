@@ -1274,7 +1274,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 float smv_sy = fg_mv_scale_custom ? fg_mv_sy : 1.0f;
                                 struct fg_snap_args sa = {
                                     (uint32_t)sw, (uint32_t)sh, smv_sx, smv_sy,
-                                    (uint32_t)(rev ? 1u : 0u), fg_clean() ? 1u : 0u,
+                                    (uint32_t)(rev ? 1u : 0u),
+                                    fg_clean() ? (1u | (mfx_fg_sky_dilate_enabled() ? 0u : 4u)) : 0u,
                                 };
                                 M4_PREP_DISPATCH();
                                 if (ok) {
@@ -2649,7 +2650,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     fg_mv_scale_custom ? fg_mv_sx : smv_sx,
                                     fg_mv_scale_custom ? fg_mv_sy : smv_sy,
                                     (uflags & 0x8ull) != 0 ? 1u : 0u,
-                                    fg_clean() ? (env_preserve_motion ? 2u : 1u) : 0u,
+                                    fg_clean() ? ((env_preserve_motion ? 2u : 1u) | (mfx_fg_sky_dilate_enabled() ? 0u : 4u)) : 0u,
                                 };
                                 M4_PREP_DISPATCH();
                                 if (ok) {

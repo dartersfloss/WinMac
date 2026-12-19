@@ -39,6 +39,7 @@ static int fg_mv_scale_custom;
 static float fg_mv_sx = 1.0f, fg_mv_sy = 1.0f;
 struct fg_snap_args { uint32_t w; uint32_t h; float mv_sx; float mv_sy; uint32_t depth_rev; uint32_t clean; };
 static int fg_clean(void) { return 1; }
+static int mfx_fg_sky_dilate_enabled(void) { return 0; }
 static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int r) { (void)r; return nil; }
 static id<MTLTexture> mfx_ensure_private_tex(
     __strong id<MTLTexture> *s, u64 *w, u64 *h, u64 *f, u64 *u,
