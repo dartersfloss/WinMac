@@ -75,6 +75,8 @@ trap 'rm -rf "$tmp_dir"' EXIT
 # The optional native FSR 4 adapter (WINMAC_BUILD_FSR4=1, tools/macos/fsr4) targets macOS 26. The standard build
 # does not require that SDK, a model or the C++ runtime.
 set -- -mmacosx-version-min=15.0
+arm64_fsr4_dir=""
+arm64_fsr4_obj=""
 if [ "${WINMAC_BUILD_FSR4:-0}" = 1 ]; then
     # The optional FSR bridge replaces the whole Metal library. Include
     # the same opt-in speaker path so changing upscalers keeps wired audio.
@@ -84,6 +86,11 @@ if [ "${WINMAC_BUILD_FSR4:-0}" = 1 ]; then
     mkdir -p "$fsr_dir"
     WINMAC_BRIDGE_ARCH="$clang_arch" sh "$fsr_src/build.sh" "${WINMAC_FSR4_ROOT:-$HOME/Library/Application Support/fsr4-native-macos}" "$fsr_dir/winmac_fsr4.o"
     set -- -mmacosx-version-min=26.0 -DWINMAC_HAVE_FSR4=1 -I"$fsr_dir" -x none "$fsr_dir/winmac_fsr4.o" -lc++
+    if [ "$clang_arch" = x86_64 ]; then
+        WINMAC_BRIDGE_ARCH=arm64 sh "$fsr_src/build.sh" "${WINMAC_FSR4_ROOT:-$HOME/Library/Application Support/fsr4-native-macos}" "$fsr_dir/winmac_fsr4-arm64.o"
+        arm64_fsr4_dir="$fsr_dir"
+        arm64_fsr4_obj="$fsr_dir/winmac_fsr4-arm64.o"
+    fi
 fi
 
 # The launcher needs the same family before the title chooses its output size.
@@ -92,7 +99,7 @@ cat > "$out/winmac-family.h" <<'HEADER'
 static int winmac_family(id<MTLDevice> gpu)
 {
     if (!gpu) return 0;
-    for (int family = 1010; family >= 1001; --family)
+    for (int family = 1011; family >= 1001; --family)
         if ([gpu supportsFamily:(MTLGPUFamily)family]) return family;
     return 0;
 }
@@ -3226,7 +3233,7 @@ static int ir_yield_enabled(void)
     if (on < 0) {
         const char *e = getenv("WINMAC_METAL_IR_YIELD");
         if (e && e[0]) on = strcmp(e, "0") != 0;
-        else on = (gpu_family == 1009 || gpu_family == 1010);
+        else on = (gpu_family >= 1009);
     }
     return on;
 }
@@ -3289,7 +3296,7 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
     CC_SHA256_Init(&ctx);
     // The converter's flags too: a library converted with other flags is another library.
     uint64_t flags = ir_compat_flags();
-    int def_yield = (gpu_family == 1009 || gpu_family == 1010);
+    int def_yield = (gpu_family >= 1009);
     if (ir_yield_enabled() != def_yield) flags ^= (1ull << 63);
     uint32_t hdr[5] = {(uint32_t)mode, (uint32_t)dual, (uint32_t)gpu_family, (uint32_t)flags, (uint32_t)(flags >> 32)};
     CC_SHA256_Update(&ctx, hdr, sizeof(hdr));
@@ -9285,7 +9292,12 @@ nm -gU "$so_tmp" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_uni
 mv -f "$so_tmp" "$so"
 
 if [ "$clang_arch" = x86_64 ]; then
-    /usr/bin/clang -include "$out/winmac-family.h" -arch arm64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
+    if [ -n "$arm64_fsr4_obj" ]; then
+        set -- -mmacosx-version-min=26.0 -DWINMAC_HAVE_FSR4=1 -I"$arm64_fsr4_dir" -x none "$arm64_fsr4_obj" -lc++
+    else
+        set -- -mmacosx-version-min=15.0
+    fi
+    /usr/bin/clang -include "$out/winmac-family.h" -arch arm64 "$@" -O2 -g -fobjc-arc -fvisibility=hidden \
         -iquote "$(dirname "$0")/../metal/frame-replay" \
         -iquote "$(dirname "$0")/../metal/bridge" \
         -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.dylib -o "$dylib" \
