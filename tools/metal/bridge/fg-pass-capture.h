@@ -164,7 +164,7 @@ static void fg_pass_note_targets_raw(
                 if (reverse_z >= 0 || slot->depth != depth) slot->depth_reversed = reverse_z;
                 slot->depth = depth;
             }
-            if (motion) slot->motion = motion;
+            if (motion && (!slot->motion || !slot->depth || depth != nil)) slot->motion = motion;
         }
     }
 
@@ -226,8 +226,30 @@ static void fg_pass_note_m4_pass(
 }
 #endif
 
-// Detects when an incoming K_PASS is about to clear or discard a previously
-// recorded (depth, motion) pair so the caller can snapshot it before the pass.
+static inline id<MTLTexture> fg_pass_root_tex(id<MTLTexture> t)
+{
+    while (t && t.parentTexture) t = t.parentTexture;
+    return t;
+}
+
+static inline int fg_pass_tex_aliases(id<MTLTexture> a, id<MTLTexture> b)
+{
+    if (!a || !b) return 0;
+    if (a == b) return 1;
+    id<MTLTexture> ra = fg_pass_root_tex(a), rb = fg_pass_root_tex(b);
+    if (ra == rb) return 1;
+    id<MTLHeap> ha = ra.heap, hb = rb.heap;
+    if (!ha || ha != hb || ha.type != MTLHeapTypePlacement) return 0;
+    NSUInteger asz = ra.allocatedSize, bsz = rb.allocatedSize;
+    if (!asz || !bsz) return 0;
+    NSUInteger a0 = ra.heapOffset, a1 = a0 + asz;
+    NSUInteger b0 = rb.heapOffset, b1 = b0 + bsz;
+    return a0 < b1 && b0 < a1;
+}
+
+// Detects when an incoming K_PASS is about to clear, discard, or alias-overwrite
+// a previously recorded (depth, motion) pair — or transitions from internal render
+// resolution to an upscaled color pass — so the caller can snapshot before the pass.
 static int fg_pass_will_overwrite(const u64 *o, struct fg_pass_targets **out_slot)
 {
     if (!fg_pass_capture_enabled() || fg_temporal_seen
@@ -239,29 +261,65 @@ static int fg_pass_will_overwrite(const u64 *o, struct fg_pass_targets **out_slo
 
     static const MTLLoadAction loads[3] = { MTLLoadActionLoad, MTLLoadActionClear, MTLLoadActionDontCare };
     static const MTLStoreAction stores[2] = { MTLStoreActionStore, MTLStoreActionDontCare };
+    id<MTLTexture> rm = fg_pass_root_tex(best->motion);
+    id<MTLTexture> rd = fg_pass_root_tex(best->depth);
+    int has_color = 0;
+
     for (int i = 0; i < 8; i++) {
         const u64 *c = o + 5 * i;
         if (!c[0]) continue;
+        has_color = 1;
         __unsafe_unretained id<MTLTexture> ct = OBJ(c[0]);
-        if (ct == best->motion) {
+        id<MTLTexture> rc = fg_pass_root_tex(ct);
+        if (rc == rm) {
             MTLLoadAction la = loads[(c[2] & 0xff) % 3];
             MTLStoreAction sa = stores[((c[2] >> 8) & 0xff) % 2];
             if (la != MTLLoadActionLoad || sa != MTLStoreActionStore) {
                 *out_slot = best;
                 return 1;
             }
+        } else if (fg_pass_tex_aliases(rc, rm) || fg_pass_tex_aliases(rc, rd)) {
+            *out_slot = best;
+            return 1;
         }
     }
     const u64 *dp = o + 40;
     if (dp[0]) {
         __unsafe_unretained id<MTLTexture> dt = OBJ(dp[0]);
-        if (dt == best->depth) {
+        id<MTLTexture> rdt = fg_pass_root_tex(dt);
+        if (rdt == rd) {
             MTLLoadAction la = loads[(dp[2] & 0xff) % 3];
             MTLStoreAction sa = stores[((dp[2] >> 8) & 0xff) % 2];
             if (la != MTLLoadActionLoad || sa != MTLStoreActionStore) {
                 *out_slot = best;
                 return 1;
             }
+        } else if (fg_pass_tex_aliases(rdt, rd) || fg_pass_tex_aliases(rdt, rm)) {
+            *out_slot = best;
+            return 1;
+        }
+    }
+    const u64 *st = o + 44;
+    if (st[0]) {
+        __unsafe_unretained id<MTLTexture> stt = OBJ(st[0]);
+        id<MTLTexture> rst = fg_pass_root_tex(stt);
+        if (rst != rd && (fg_pass_tex_aliases(rst, rd) || fg_pass_tex_aliases(rst, rm))) {
+            *out_slot = best;
+            return 1;
+        }
+    }
+    // Internal-to-upscaled K_PASS transition (e.g. 1706x960 -> 2560x1440 or
+    // 2560x1440 -> 3840x2160): snapshot once post-upscale / UI color passes
+    // start at a larger aspect-compatible output size. Require a color target
+    // and non-layered pass so square or depth-only shadow atlases never trigger.
+    if (has_color && o[51] <= 1
+        && best->width >= 960 && best->height >= 540
+        && o[48] >= best->width + 320 && o[49] >= best->height + 180) {
+        u64 lhs = (u64)o[48] * (u64)best->height;
+        u64 rhs = (u64)o[49] * (u64)best->width;
+        if (3 * rhs <= 4 * lhs && 3 * lhs <= 4 * rhs) {
+            *out_slot = best;
+            return 1;
         }
     }
     return 0;
