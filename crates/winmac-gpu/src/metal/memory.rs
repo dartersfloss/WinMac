@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use super::Handle;
 
@@ -406,7 +406,8 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
                 let Some(next) = map.get(&run_end) else { break };
                 run_end += next.len;
             }
-            span_for_root_view(&map, va_u, first, run_end, lo_limit).or_else(|| find(&map, va_u))
+            let (sp, map) = span_for_root_view(map, va_u, first, run_end, lo_limit, hi_limit);
+            sp.or_else(|| find(&map, va_u))
         }
     };
     if let Some(p) = found {
@@ -417,8 +418,17 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
 
 /// Finds or builds a span covering `[va, run_end)` with an allocated heap pair
 /// id, extending backward to contiguous wraps down to `lo_limit` so all root
-/// views in the same chunk share one span. Under `WRAPS`' read lock (`map`).
-fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_end: usize, lo_limit: usize) -> Option<Place> {
+/// views in the same chunk share one span. Drops `WRAPS.read()` across
+/// single-flight waits and `wrap_writable` so concurrent streaming unmaps/maps
+/// never convoy behind Metal buffer wrapping.
+fn span_for_root_view(
+    mut map: std::sync::RwLockReadGuard<'static, BTreeMap<usize, Wrap>>,
+    va: usize,
+    mut first: usize,
+    mut run_end: usize,
+    lo_limit: usize,
+    hi_limit: usize,
+) -> (Option<Place>, std::sync::RwLockReadGuard<'static, BTreeMap<usize, Wrap>>) {
     let place_of = |start: usize, w: &Wrap| {
         let offset = va - start;
         Place {
@@ -445,73 +455,93 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
         let lowest = end.saturating_sub(max_len);
         spans.range((lowest, 0)..=(va, usize::MAX)).rev().find(|&(&(s, l), _)| s + l >= end).map(|(&k, _)| k)
     };
-    // Read fast path: existing span already covers `[va, run_end)`.
-    let need_pair_upgrade = {
-        let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(key) = find_key(&spans, run_end) {
-            let w = &spans[&key];
-            if w.id.is_some() {
-                w.used();
-                return Some(place_of(key.0, w));
-            }
-            true
-        } else {
-            false
-        }
-    };
-    if need_pair_upgrade {
-        let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(key) = find_key(&spans, run_end) {
-            let (p, sync_owned) = {
-                let w = spans.get_mut(&key).unwrap();
-                let changed = w.id.is_none();
-                if changed {
-                    w.id = if w.owned && canonical {
-                        super::pages::take_over_pages(key.0 as u64, key.1 as u64, w.gpu, None)
-                    } else {
-                        super::pages::add_pair(w.gpu, w.len as u64)
-                    };
+    let mut unmap_retries = 0u32;
+    for attempt in 0..8 {
+        if attempt > 0 {
+            match map.range(..=va).next_back() {
+                Some((&f, w)) if va - f < w.len => {
+                    first = f;
+                    let first_end = f + w.len;
+                    if first_end >= hi_limit || !map.contains_key(&first_end) {
+                        return (Some(place_of(first, w)), map);
+                    }
+                    run_end = first_end;
+                    while run_end < hi_limit {
+                        let Some(next) = map.get(&run_end) else { break };
+                        run_end += next.len;
+                    }
                 }
-                w.used();
-                (place_of(key.0, w), changed && w.owned && canonical)
-            };
-            if sync_owned {
-                sync_owned_index_from_spans(&spans);
+                _ => return (None, map),
             }
-            return Some(p);
         }
-    }
-    // Extend backward to contiguous wraps down to `lo_limit` so nearby meshes
-    // share one span.
-    let mut run_start = first;
-    while run_start > lo_limit {
-        let Some((&prev_start, prev)) = map.range(..run_start).next_back() else { break };
-        if prev_start + prev.len != run_start || prev_start < lo_limit {
-            break;
+        // Read fast path: existing span already covers `[va, run_end)`.
+        let need_pair_upgrade = {
+            let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(key) = find_key(&spans, run_end) {
+                let w = &spans[&key];
+                if w.id.is_some() {
+                    w.used();
+                    return (Some(place_of(key.0, w)), map);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if need_pair_upgrade {
+            let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(key) = find_key(&spans, run_end) {
+                let (p, sync_owned) = {
+                    let w = spans.get_mut(&key).unwrap();
+                    let changed = w.id.is_none();
+                    if changed {
+                        w.id = if w.owned && canonical {
+                            super::pages::take_over_pages(key.0 as u64, key.1 as u64, w.gpu, None)
+                        } else {
+                            super::pages::add_pair(w.gpu, w.len as u64)
+                        };
+                    }
+                    w.used();
+                    (place_of(key.0, w), changed && w.owned && canonical)
+                };
+                if sync_owned {
+                    sync_owned_index_from_spans(&spans);
+                }
+                return (Some(p), map);
+            }
         }
-        run_start = prev_start;
-    }
-    let first_wrap = map.get(&run_start)?;
-    let (first_handle, first_base, first_gpu) = (first_wrap.handle, first_wrap.base_offset, first_wrap.gpu);
-    let mut same_section = true;
-    let mut next_base = first_base + first_wrap.len;
-    let mut cur = run_start + first_wrap.len;
-    while cur < run_end {
-        let Some(next) = map.get(&cur) else { break };
-        if next.handle != first_handle || next.base_offset != next_base {
-            same_section = false;
+        // Extend backward to contiguous wraps down to `lo_limit` so nearby meshes
+        // share one span.
+        let mut run_start = first;
+        while run_start > lo_limit {
+            let Some((&prev_start, prev)) = map.range(..run_start).next_back() else { break };
+            if prev_start + prev.len != run_start || prev_start < lo_limit {
+                break;
+            }
+            run_start = prev_start;
         }
-        next_base = next.base_offset + next.len;
-        cur += next.len;
-    }
-    if cur <= va {
-        return None;
-    }
-    loop {
+        let Some(first_wrap) = map.get(&run_start) else {
+            return (None, map);
+        };
+        let (first_handle, first_base, first_gpu) = (first_wrap.handle, first_wrap.base_offset, first_wrap.gpu);
+        let mut same_section = true;
+        let mut next_base = first_base + first_wrap.len;
+        let mut cur = run_start + first_wrap.len;
+        while cur < run_end {
+            let Some(next) = map.get(&cur) else { break };
+            if next.handle != first_handle || next.base_offset != next_base {
+                same_section = false;
+            }
+            next_base = next.base_offset + next.len;
+            cur += next.len;
+        }
+        if cur <= va {
+            return (None, map);
+        }
         let (mut span_start, mut span_end, mut span_same_section) = (run_start, cur, same_section);
         if canonical && may_overlap_owned_span_raw(span_start, span_end) {
             let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
-            let (ms, me, overlapped) = coalesced_owned_bounds(map, &spans, span_start, span_end);
+            let (ms, me, overlapped) = coalesced_owned_bounds(&map, &spans, span_start, span_end);
             if overlapped || (ms, me) != (span_start, span_end) {
                 span_start = ms;
                 span_end = me;
@@ -519,8 +549,9 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
             }
         }
         let span_len = span_end - span_start;
+        let mut flight_guard: Option<InFlightSpanGuard> = None;
         let (mut wrap, new_handle) = if span_same_section {
-            mark_wraps_used(map, span_start, span_end, true);
+            mark_wraps_used(&map, span_start, span_end, true);
             (
                 Wrap {
                     len: span_len,
@@ -536,12 +567,44 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
                 None,
             )
         } else {
-            mark_wraps_used(map, span_start, span_end, !canonical);
-            let m = super::metal()?;
+            mark_wraps_used(&map, span_start, span_end, !canonical);
+            let Some(m) = super::metal() else {
+                return (None, map);
+            };
+            let before_rem = WRAPS_REMOVE_EPOCH.load(Ordering::Acquire);
+            let run_hash = hash_wrap_run(&map, span_start, span_end);
             // mac (`WINMAC_PAGER_ARENA`): a span over steps, said (the first of them).
             crate::pager::span_made(va, span_end - va, span_start, span_len);
-            note_span_made(run_signature(map, span_start, span_end), span_len);
-            let made = wrap_writable(m, span_start, span_len, false)?;
+            note_span_made(run_signature(&map, span_start, span_end), span_len);
+            // Drop `WRAPS.read()` across single-flight wait and Metal buffer
+            // wrapping so streaming map/unmap threads never convoy behind us.
+            drop(map);
+            let flight = match acquire_in_flight_span(span_start, span_end) {
+                InFlightAcquire::Owner(g) => g,
+                InFlightAcquire::Wait(gate) => {
+                    wait_in_flight_span(&gate);
+                    map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+            };
+            let made = wrap_writable(m, span_start, span_len, false);
+            map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+            let Some(made) = made else {
+                drop(flight);
+                return (None, map);
+            };
+            let still_valid = WRAPS_REMOVE_EPOCH.load(Ordering::Acquire) == before_rem
+                || (run_hash.is_some() && hash_wrap_run(&map, span_start, span_end) == run_hash);
+            if !still_valid {
+                m.release(made.handle);
+                drop(flight);
+                unmap_retries += 1;
+                if unmap_retries >= 2 {
+                    return (None, map);
+                }
+                continue;
+            }
+            flight_guard = Some(flight);
             (
                 Wrap {
                     len: span_len,
@@ -602,7 +665,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
                 let is_owned_canon = wrap.owned && canonical;
                 let w_wrap_id = wrap.wrap_id;
                 if is_owned_canon {
-                    record_subsumed_wraps(map, &spans, span_start, span_len, w_wrap_id);
+                    record_subsumed_wraps(&map, &spans, span_start, span_len, w_wrap_id);
                     wrap.id = super::pages::take_over_pages(span_start as u64, span_len as u64, wrap.gpu, None);
                     if wrap.id.is_some() {
                         superseded = take_superseded_owned_spans(&mut spans, span_start, span_end);
@@ -621,6 +684,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
                 Some((p, false))
             }
         };
+        drop(flight_guard);
         if retry {
             if let Some((m, handle)) = new_handle {
                 m.release(handle);
@@ -635,10 +699,11 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
             } else {
                 retire_superseded_spans(superseded);
             }
-            return Some(p);
+            return (Some(p), map);
         }
-        return None;
+        return (None, map);
     }
+    (None, map)
 }
 
 /// mac, diagnostics (`WINMAC_METAL_HITCH_MS`): the physical pages a run of
@@ -693,6 +758,92 @@ pub(crate) fn take_span_counts() -> [(u64, u64); 4] {
 /// released with the first of their wraps that goes. Changed under `WRAPS`'
 /// lock.
 static SPANS: RwLock<BTreeMap<(usize, usize), Wrap>> = RwLock::new(BTreeMap::new());
+/// Monotonic epoch bumped in `remove_ranges_in` whenever any wrap or span is
+/// removed, so `span` / `span_for_root_view` can drop `WRAPS.read()` across
+/// `wrap_writable` and fast-verify that no unmap occurred in between.
+static WRAPS_REMOVE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Single-flight deduplication table for overlapping owned-span wraps
+/// (`span()` and `span_for_root_view()`).
+///
+/// Lock-order invariant: `IN_FLIGHT_SPANS` -> `gate.0` is strictly a leaf lock
+/// hierarchy and NEVER acquires `WRAPS`, `SPANS`, `BUILDING`, or `watch` locks.
+/// Callers always drop `WRAPS.read()` before calling `acquire_in_flight_span`
+/// or `wait_in_flight_span`, and keep `InFlightSpanGuard` alive until after
+/// `SPANS.write()` commits so waking waiters hit `SPANS.read()` immediately.
+struct InFlightSpanEntry {
+    start: usize,
+    end: usize,
+    gate: Arc<(Mutex<bool>, Condvar)>,
+}
+
+static IN_FLIGHT_SPANS: Mutex<Vec<InFlightSpanEntry>> = Mutex::new(Vec::new());
+
+struct InFlightSpanGuard {
+    gate: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for InFlightSpanGuard {
+    fn drop(&mut self) {
+        {
+            let mut list = IN_FLIGHT_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = list.iter().position(|e| Arc::ptr_eq(&e.gate, &self.gate)) {
+                list.swap_remove(pos);
+            }
+        }
+        let (lock, cv) = &*self.gate;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        cv.notify_all();
+    }
+}
+
+enum InFlightAcquire {
+    Owner(InFlightSpanGuard),
+    Wait(Arc<(Mutex<bool>, Condvar)>),
+}
+
+fn acquire_in_flight_span(start: usize, end: usize) -> InFlightAcquire {
+    let mut list = IN_FLIGHT_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = list.iter().find(|e| e.start < end && e.end > start) {
+        return InFlightAcquire::Wait(Arc::clone(&existing.gate));
+    }
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    list.push(InFlightSpanEntry {
+        start,
+        end,
+        gate: Arc::clone(&gate),
+    });
+    InFlightAcquire::Owner(InFlightSpanGuard { gate })
+}
+
+fn wait_in_flight_span(gate: &Arc<(Mutex<bool>, Condvar)>) {
+    let (lock, cv) = &**gate;
+    let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !*done {
+        done = cv.wait(done).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// FNV-1a hash of the exact contiguous `(start, len, wrap_id)` entries in `map`
+/// covering `[start, end)`. Returns `None` if `[start, end)` has any gap or
+/// boundary mismatch.
+fn hash_wrap_run(map: &BTreeMap<usize, Wrap>, start: usize, end: usize) -> Option<u64> {
+    if start >= end {
+        return None;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut cur = start;
+    while cur < end {
+        let w = map.get(&cur)?;
+        for x in [cur as u64, w.len as u64, w.wrap_id] {
+            h ^= x;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        cur = cur.checked_add(w.len)?;
+    }
+    (cur == end).then_some(h)
+}
 /// The longest span made: one starting further below an address cannot hold it.
 static SPAN_MAX: AtomicU64 = AtomicU64::new(0);
 /// Opt-in switch (`WINMAC_METAL_CANONICAL_SPANS=1` enables; off by default in
@@ -1272,15 +1423,15 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
     let place = find(&map, va as usize);
     let mut is_single = true;
     let found = match place {
-        Some(p) if (p.left as u64) < len => match span(&map, va as usize, len as usize) {
-            Some((span, owned)) => {
+        Some(p) if (p.left as u64) < len => match span(map, va as usize, len as usize) {
+            (Some((span, owned)), _map) => {
                 // Owned spans are single contiguous MTLBuffers (`base_offset == 0`)
                 // invalidated by `OWNED_SPAN_EPOCH` and `MOVE_EPOCH`, so both
                 // `WRAP_CACHE` and `Recording::wrap_cache` can safely cache them.
                 is_single = owned;
                 Some(span)
             }
-            None => {
+            (None, _map) => {
                 CROSSINGS.fetch_add(1, Ordering::Relaxed);
                 note_miss();
                 place
@@ -1339,11 +1490,18 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
 /// A span holding `[va, va + len)`: one made already, else one made now
 /// over the run of adjacent wraps from the one holding `va` (`None` where a
 /// gap breaks the run, or Metal refuses it). Returns `(place, is_owned)`.
-/// Under `WRAPS`' lock (`map`).
-fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<(Place, bool)> {
-    let end = va.checked_add(len)?;
+/// Drops `WRAPS.read()` across single-flight waits and `wrap_writable` so
+/// concurrent streaming map/unmap threads never convoy behind Metal wrapping.
+fn span(
+    mut map: std::sync::RwLockReadGuard<'static, BTreeMap<usize, Wrap>>,
+    va: usize,
+    len: usize,
+) -> (Option<(Place, bool)>, std::sync::RwLockReadGuard<'static, BTreeMap<usize, Wrap>>) {
+    let Some(end) = va.checked_add(len) else {
+        return (None, map);
+    };
     if let Some(canon) = find_covering_owned_span_fast(va, end) {
-        return Some((canon, true));
+        return (Some((canon, true)), map);
     }
     let canonical = canonical_spans_on();
     let find_span = |spans: &BTreeMap<(usize, usize), Wrap>| -> Option<(Place, bool)> {
@@ -1387,37 +1545,43 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<(Place, bo
             w.owned,
         ))
     };
-    {
-        let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(p) = find_span(&spans) {
-            return Some(p);
-        }
-    }
-    // The run: wraps each starting where the last ended, up to `end`.
-    let (&first, w) = map.range(..=va).next_back()?;
-    let first_handle = w.handle;
-    let first_base = w.base_offset;
-    let first_gpu = w.gpu;
-    let mut same_section = true;
-    let mut next_base = w.base_offset + w.len;
-    let mut run_end = first + w.len;
-    while run_end < end {
-        match map.get(&run_end) {
-            Some(next) => {
-                if next.handle != first_handle || next.base_offset != next_base {
-                    same_section = false;
-                }
-                next_base = next.base_offset + next.len;
-                run_end += next.len;
+    let mut unmap_retries = 0u32;
+    for _attempt in 0..8 {
+        {
+            let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = find_span(&spans) {
+                return (Some(p), map);
             }
-            None => return None,
         }
-    }
-    loop {
+        // The run: wraps each starting where the last ended, up to `end`.
+        let Some((&first, w)) = map.range(..=va).next_back() else {
+            return (None, map);
+        };
+        if va - first >= w.len {
+            return (None, map);
+        }
+        let first_handle = w.handle;
+        let first_base = w.base_offset;
+        let first_gpu = w.gpu;
+        let mut same_section = true;
+        let mut next_base = w.base_offset + w.len;
+        let mut run_end = first + w.len;
+        while run_end < end {
+            match map.get(&run_end) {
+                Some(next) => {
+                    if next.handle != first_handle || next.base_offset != next_base {
+                        same_section = false;
+                    }
+                    next_base = next.base_offset + next.len;
+                    run_end += next.len;
+                }
+                None => return (None, map),
+            }
+        }
         let (mut span_start, mut span_end, mut span_same_section) = (first, run_end, same_section);
         if canonical && may_overlap_owned_span_raw(span_start, span_end) {
             let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
-            let (ms, me, overlapped) = coalesced_owned_bounds(map, &spans, span_start, span_end);
+            let (ms, me, overlapped) = coalesced_owned_bounds(&map, &spans, span_start, span_end);
             if overlapped || (ms, me) != (span_start, span_end) {
                 span_start = ms;
                 span_end = me;
@@ -1429,8 +1593,9 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<(Place, bo
         // physical-section MTLBuffer. Record a virtual span (zero Metal wrap, zero
         // residency churn) so unmapping any constituent view still invalidates
         // slots/typed views made from it.
+        let mut flight_guard: Option<InFlightSpanGuard> = None;
         let (mut wrap, new_handle) = if span_same_section {
-            mark_wraps_used(map, span_start, span_end, true);
+            mark_wraps_used(&map, span_start, span_end, true);
             (
                 Wrap {
                     len: span_len,
@@ -1446,12 +1611,44 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<(Place, bo
                 None,
             )
         } else {
-            mark_wraps_used(map, span_start, span_end, !canonical);
-            let m = super::metal()?;
+            mark_wraps_used(&map, span_start, span_end, !canonical);
+            let Some(m) = super::metal() else {
+                return (None, map);
+            };
+            let before_rem = WRAPS_REMOVE_EPOCH.load(Ordering::Acquire);
+            let run_hash = hash_wrap_run(&map, span_start, span_end);
             // mac (`WINMAC_PAGER_ARENA`): a span over steps of the pager's arena, said (the first of them).
             crate::pager::span_made(va, len, span_start, span_len);
-            note_span_made(run_signature(map, span_start, span_end), span_len);
-            let made = wrap_writable(m, span_start, span_len, false)?;
+            note_span_made(run_signature(&map, span_start, span_end), span_len);
+            // Drop `WRAPS.read()` across single-flight wait and Metal buffer
+            // wrapping so streaming map/unmap threads never convoy behind us.
+            drop(map);
+            let flight = match acquire_in_flight_span(span_start, span_end) {
+                InFlightAcquire::Owner(g) => g,
+                InFlightAcquire::Wait(gate) => {
+                    wait_in_flight_span(&gate);
+                    map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+            };
+            let made = wrap_writable(m, span_start, span_len, false);
+            map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+            let Some(made) = made else {
+                drop(flight);
+                return (None, map);
+            };
+            let still_valid = WRAPS_REMOVE_EPOCH.load(Ordering::Acquire) == before_rem
+                || (run_hash.is_some() && hash_wrap_run(&map, span_start, span_end) == run_hash);
+            if !still_valid {
+                m.release(made.handle);
+                drop(flight);
+                unmap_retries += 1;
+                if unmap_retries >= 2 {
+                    return (None, map);
+                }
+                continue;
+            }
+            flight_guard = Some(flight);
             (
                 Wrap {
                     len: span_len,
@@ -1497,7 +1694,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<(Place, bo
             } else {
                 let is_owned_canon = w_owned && canonical;
                 if is_owned_canon {
-                    record_subsumed_wraps(map, &spans, span_start, span_len, w_wrap_id);
+                    record_subsumed_wraps(&map, &spans, span_start, span_len, w_wrap_id);
                     wrap.id = super::pages::take_over_pages(span_start as u64, span_len as u64, wrap.gpu, None);
                     w_id = wrap.id;
                     if wrap.id.is_some() {
@@ -1514,6 +1711,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<(Place, bo
                 None
             }
         };
+        drop(flight_guard);
         if retry {
             if let Some((m, handle)) = new_handle {
                 m.release(handle);
@@ -1526,23 +1724,27 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<(Place, bo
             if let Some((m, handle)) = new_handle {
                 m.release(handle);
             }
-            return Some(p);
+            return (Some(p), map);
         }
         retire_superseded_spans(superseded);
         let offset = va - span_start;
-        return Some((
-            Place {
-                handle: w_handle,
-                offset: (w_base + offset) as u64,
-                wrap_offset: offset as u64,
-                gpu: w_gpu + offset as u64,
-                left: w_len - offset,
-                id: w_id,
-                wrap_id: w_wrap_id,
-            },
-            w_owned,
-        ));
+        return (
+            Some((
+                Place {
+                    handle: w_handle,
+                    offset: (w_base + offset) as u64,
+                    wrap_offset: offset as u64,
+                    gpu: w_gpu + offset as u64,
+                    left: w_len - offset,
+                    id: w_id,
+                    wrap_id: w_wrap_id,
+                },
+                w_owned,
+            )),
+            map,
+        );
     }
+    (None, map)
 }
 
 /// `WINMAC_METAL_WRAP_FAST=1` (off unless set). A
@@ -2539,6 +2741,9 @@ fn remove_ranges_in(map: &mut BTreeMap<usize, Wrap>, ranges: &[(usize, usize)]) 
         removed.views.extend(views);
         removed.deferred_slots.extend(deferred_slots);
     }
+    if removed.any_unmapped || any_span_hit {
+        WRAPS_REMOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
     if removed.needs_wait {
         MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
     }
@@ -3144,5 +3349,67 @@ mod tests {
         assert!(recorded.contains(&(step(2) as u64)), "constituent step 2 recorded");
         assert!(recorded.contains(&9001), "superseded owned span wrap_id recorded");
         assert!(!recorded.contains(&9999), "replacement span wrap_id not recorded");
+    }
+
+    #[test]
+    fn in_flight_span_coalesces_overlapping_and_allows_disjoint() {
+        let base = 0x7000_0000usize;
+        let owner = match acquire_in_flight_span(base, base + 0x2000) {
+            InFlightAcquire::Owner(g) => g,
+            InFlightAcquire::Wait(_) => panic!("first acquirer should own range"),
+        };
+        // Disjoint range acquires concurrently without waiting.
+        let disjoint = match acquire_in_flight_span(base + 0x2000, base + 0x4000) {
+            InFlightAcquire::Owner(g) => g,
+            InFlightAcquire::Wait(_) => panic!("disjoint range should acquire concurrently"),
+        };
+        // Overlapping range receives a waiter gate and unblocks when owner drops.
+        let gate = match acquire_in_flight_span(base + 0x1000, base + 0x3000) {
+            InFlightAcquire::Wait(g) => g,
+            InFlightAcquire::Owner(_) => panic!("overlapping range must wait"),
+        };
+        let done = Arc::new(AtomicBool::new(false));
+        let done_t = Arc::clone(&done);
+        let waiter = std::thread::spawn(move || {
+            wait_in_flight_span(&gate);
+            done_t.store(true, Ordering::Release);
+        });
+        drop(owner);
+        waiter.join().unwrap();
+        assert!(done.load(Ordering::Acquire), "waiter must wake after owner drops");
+        drop(disjoint);
+        // Once released, the range can be acquired again cleanly.
+        let reacquired = acquire_in_flight_span(base, base + 0x2000);
+        assert!(matches!(reacquired, InFlightAcquire::Owner(_)));
+    }
+
+    #[test]
+    fn hash_wrap_run_detects_gaps_and_wrap_replacement() {
+        const STEP: usize = 0x10000;
+        let base = 0x8000_0000usize;
+        let mk = |wrap_id: u64| Wrap {
+            len: STEP,
+            handle: 1,
+            base_offset: 0,
+            gpu: 0x1000,
+            id: None,
+            wrap_id,
+            owned: false,
+            touched: AtomicBool::new(false),
+            lazy: AtomicBool::new(false),
+        };
+        let mut m = BTreeMap::new();
+        m.insert(base, mk(10));
+        m.insert(base + STEP, mk(11));
+        let h1 = hash_wrap_run(&m, base, base + 2 * STEP).expect("contiguous run hashes");
+        assert_eq!(hash_wrap_run(&m, base, base + 2 * STEP), Some(h1));
+        assert_eq!(hash_wrap_run(&m, base, base + 2 * STEP + 0x1000), None, "boundary mismatch");
+        // Replacing a wrap changes its wrap_id and therefore its hash.
+        m.insert(base + STEP, mk(12));
+        let h2 = hash_wrap_run(&m, base, base + 2 * STEP).expect("replaced run hashes");
+        assert_ne!(h1, h2);
+        // Removing a constituent wrap creates a gap.
+        m.remove(&(base + STEP));
+        assert_eq!(hash_wrap_run(&m, base, base + 2 * STEP), None);
     }
 }
