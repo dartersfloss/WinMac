@@ -80,6 +80,12 @@ struct HidDetector {
 
 #[cfg(any(windows, test))]
 impl HidDetector {
+    fn reset(&mut self) {
+        self.last_mask = 0;
+        self.cached = XBOX;
+        self.retry_at = None;
+    }
+
     fn update(
         &mut self,
         connected_mask: u8,
@@ -87,9 +93,7 @@ impl HidDetector {
         probe: impl FnOnce() -> u8,
     ) -> u8 {
         if connected_mask == 0 {
-            self.last_mask = 0;
-            self.cached = XBOX;
-            self.retry_at = None;
+            self.reset();
             return XBOX;
         }
         let mask_changed = connected_mask != self.last_mask;
@@ -204,7 +208,7 @@ pub(super) struct Tracker {
     connection: u64,
     family: u8,
     last: u8,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     hid: HidDetector,
 }
 
@@ -219,19 +223,34 @@ impl Tracker {
     ) {
         if AUTO.load(Ordering::Relaxed) {
             #[cfg(windows)]
-            let xinput_family = if connection == 0 {
-                let connected_mask = pads.iter().enumerate().fold(0u8, |mask, (i, pad)| {
-                    if pad.is_some() { mask | (1u8 << i) } else { mask }
-                });
-                self.hid.update(connected_mask, Instant::now(), query_hid_family)
-            } else {
-                XBOX
-            };
+            self.poll_with_probe(pads, keys, mouse, connection, scripted, Instant::now(), query_hid_family);
             #[cfg(not(windows))]
-            let xinput_family = XBOX;
-            self.update_with_family(pads, keys, mouse, connection, scripted, xinput_family);
+            self.update_with_family(pads, keys, mouse, connection, scripted, XBOX);
             LAST.store(self.last, Ordering::Relaxed);
         }
+    }
+
+    #[cfg(any(windows, test))]
+    fn poll_with_probe(
+        &mut self,
+        pads: [Option<PadState>; PADS],
+        keys: &[KeyState],
+        mouse: PadState,
+        connection: u64,
+        scripted: &[u8],
+        now: Instant,
+        probe: impl FnOnce() -> u8,
+    ) {
+        let xinput_family = if connection == 0 {
+            let connected_mask = pads.iter().enumerate().fold(0u8, |mask, (i, pad)| {
+                if pad.is_some() { mask | (1u8 << i) } else { mask }
+            });
+            self.hid.update(connected_mask, now, probe)
+        } else {
+            self.hid.reset();
+            XBOX
+        };
+        self.update_with_family(pads, keys, mouse, connection, scripted, xinput_family);
     }
 
     #[cfg(test)]
@@ -382,6 +401,50 @@ mod tests {
         // Native DualSense connection always takes PlayStation prompts regardless of XInput HID.
         t.update_with_family(pads, &[], rest, 5, &[], NINTENDO);
         assert_eq!(t.last, NATIVE);
+    }
+
+    #[test]
+    fn tracker_invalidates_hid_cache_across_native_handoff_same_mask() {
+        let mut t = Tracker::default();
+        let rest = PadState::default();
+        let t0 = Instant::now();
+        let mut calls = 0u32;
+
+        // 1. Wine slot 0 reports a Nintendo pad; probe caches Nintendo for mask 1.
+        let mut pads = [None; PADS];
+        pads[0] = Some(rest);
+        t.poll_with_probe(pads, &[], rest, 0, &[], t0, || {
+            calls += 1;
+            NINTENDO
+        });
+        assert_eq!(t.last, NINTENDO);
+        assert_eq!(calls, 1);
+
+        // 2. Native DualSense takes over; detector resets without probing.
+        t.poll_with_probe(pads, &[], rest, 5, &[], t0 + Duration::from_secs(1), || {
+            calls += 1;
+            NINTENDO
+        });
+        assert_eq!(t.last, NATIVE);
+        assert_eq!(calls, 1);
+
+        // 3. Return directly to Wine with slot 0 still populated (mask 1) and a button pressed,
+        //    without an intermediate mask-0 Wine poll; probe re-runs and detects the swapped Xbox pad.
+        pads[0].as_mut().unwrap().buttons = super::super::A;
+        t.poll_with_probe(pads, &[], rest, 0, &[], t0 + Duration::from_secs(2), || {
+            calls += 1;
+            XBOX
+        });
+        assert_eq!(t.last, XBOX);
+        assert_eq!(calls, 2);
+
+        // 4. Steady-state Wine polling with unchanged mask does not re-probe.
+        t.poll_with_probe(pads, &[], rest, 0, &[], t0 + Duration::from_millis(2500), || {
+            calls += 1;
+            NINTENDO
+        });
+        assert_eq!(t.last, XBOX);
+        assert_eq!(calls, 2);
     }
 
     #[test]
