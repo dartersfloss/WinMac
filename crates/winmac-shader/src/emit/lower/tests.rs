@@ -2441,3 +2441,232 @@ fn spd_image_uav_atomic_emits_globally_coherent_and_device_fences() {
         lowered.barrier_modes
     );
 }
+
+fn lower_stage_wave(body: &[u32], stage: HwStage, wave64: bool) -> Lowered {
+    let mut words = Vec::new();
+    let (layout, used, io_kind) = match stage {
+        HwStage::Ps => {
+            words.extend_from_slice(body);
+            words.extend_from_slice(&[0xF800_180F, 0x0000_0000, S_ENDPGM]);
+            (
+                vec![],
+                vec![],
+                StageIo::Ps {
+                    inputs: vec![],
+                    input_addr: 0,
+                    db_shader_control: 0,
+                    patches: vec![],
+                },
+            )
+        }
+        HwStage::Cs => {
+            words.extend_from_slice(&[
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+                0xFA00_0000,
+            ]);
+            words.extend_from_slice(body);
+            words.extend_from_slice(&[0xE070_0000, 0x8002_0000, S_ENDPGM]);
+            (
+                vec![root(RootType::Table, 4, 0)],
+                vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 0,
+                }],
+                StageIo::Cs(ComputeIo {
+                    rsrc2: 0,
+                    threads: [if wave64 { 64 } else { 32 }, 1, 1],
+                }),
+            )
+        }
+        _ => unreachable!(),
+    };
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let native = NativeProgram {
+        stage,
+        wave64,
+        vgprs: 32,
+        layout,
+        used,
+        io: io_kind,
+        code,
+    };
+    let p = ir::build(&native.code, wave64, 32).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let outputs = if matches!(stage, HwStage::Ps) {
+        vec![crate::emit::container::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        }]
+    } else {
+        vec![]
+    };
+    lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs,
+        prims: vec![],
+        mesh_stride: 0,
+        atomic_locks: false,
+        atomic_lock_rounds: false,
+        atomic_umax: false,
+        bias_as_gradients: false,
+        host_wave32: false,
+        narrow_waves: false,
+        halves_local: Default::default(),
+        mac: Default::default(),
+        view_marks: false,
+    })
+    .expect("lower")
+}
+
+fn vop1_enc(op: u32, vdst: u32, src0: u32) -> u32 {
+    0x7E00_0000 | (vdst << 17) | (op << 9) | src0
+}
+
+fn vop2_enc(op: u32, vdst: u32, vsrc1: u32, src0: u32) -> u32 {
+    (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0
+}
+
+fn vop3_enc(op: u32, dst: u32, src0: u32, src1: u32, src2: u32) -> [u32; 2] {
+    [0xD400_0000 | (op << 16) | dst, src0 | (src1 << 9) | (src2 << 18)]
+}
+
+/// A pixel-shader "next distinct value" waterfall over a wave-minimum reduction
+/// must give helper lanes their own masked operand (`isHelperLane` + select) so
+/// a lone helper lane in a partly covered quad exits instead of spinning to
+/// `LOOP_LIMIT`. Compute shaders have no helper lanes and stay unchanged.
+#[test]
+fn a_pixel_helper_lane_leaves_a_wave_minimum_waterfall() {
+    let mut words = vec![
+        0xBEAC_047E,             // s_mov_b64 s[44:45], exec
+        0xBEFE_0A7E,             // s_wqm_b64 exec, exec
+        vop1_enc(0x001, 6, 128), // v_mov_b32 v6, 0
+        vop1_enc(0x001, 10, 129), // v_mov_b32 v10, 1
+    ];
+    let head = words.len();
+    words.extend([
+        0x7C00_0000 | (0xC4 << 17) | (6 << 9) | 257, // v_cmp_gt_u32 vcc, v1, v6
+        vop2_enc(0x01, 7, 6, 0xC1),                  // v_cndmask_b32 v7, -1, v6, vcc
+        0xBE80_25C1,                                 // s_or_saveexec_b64 s[0:1], -1
+        0x8782_002C,                                 // s_and_b64 s[2:3], s[44:45], s[0:1]
+    ]);
+    words.extend(vop3_enc(0x101, 5, 0xC1, 256 + 7, 2)); // v_cndmask_b32 v5, -1, v7, s[2:3]
+    for sel in [
+        [1, 0, 3, 2, 5, 4, 7, 6],
+        [2, 2, 0, 0, 6, 6, 4, 4],
+        [4, 4, 4, 4, 0, 0, 0, 0],
+    ] {
+        let sel = sel.iter().enumerate().fold(0u32, |a, (i, &l)| a | (l << (3 * i)));
+        words.extend([vop2_enc(0x13, 5, 5, 0xE9), (sel << 8) | 5]);
+    }
+    words.extend([
+        vop2_enc(0x13, 5, 5, 0xFA),
+        (0xF << 28) | (0xF << 24) | (1 << 19) | (0x140 << 8) | 5,
+    ]);
+    words.extend(vop3_enc(0x378, 8, 256 + 5, 128, 128)); // v_permlanex16_b32 v8, v5, 0, 0
+    words.push(vop2_enc(0x13, 5, 5, 256 + 8));           // v_min_u32 v5, v8, v5
+    words.extend(vop3_enc(0x360, 2, 256 + 5, 128 + 32, 0)); // v_readlane_b32 s2, v5, 32
+    words.push(vop2_enc(0x13, 5, 5, 2));                    // v_min_u32 v5, s2, v5
+    words.extend(vop3_enc(0x360, 2, 256 + 5, 128, 0));      // v_readlane_b32 s2, v5, 0
+    words.extend([
+        0xBEFE_0400,                                  // s_mov_b64 exec, s[0:1]
+        0xBF00_0000 | (0x06 << 16) | (0xC1 << 8) | 2, // s_cmp_eq_u32 s2, -1
+    ]);
+    let exit_branch = words.len();
+    words.extend([
+        0xBF85_0000,                                 // s_cbranch_scc1 out
+        0x7C00_0000 | (0xC2 << 17) | (7 << 9) | 2,   // v_cmp_eq_u32 vcc, s2, v7
+        vop2_enc(0x01, 9, 10, 128),                  // v_cndmask_b32 v9, 0, v10, vcc
+        vop2_enc(0x25, 6, 9, 256 + 6),               // v_add_nc_u32 v6, v6, v9
+    ]);
+    let back = head as i32 - (words.len() as i32 + 1);
+    words.push(0xBF82_0000 | (back as u16) as u32);
+    words[exit_branch] |= (words.len() - exit_branch - 1) as u32;
+    words.push(vop1_enc(0x001, 0, 256 + 6));
+
+    let ps = lower_stage_wave(&words, HwStage::Ps, true);
+    assert!(ps.wave_reduce_calls[0] > 0, "expected waveActiveOp.i32 in PS");
+    assert!(ps.lock_calls[0] > 0, "expected isHelperLane.i1 in PS wave-min waterfall");
+
+    let cs = lower_stage_wave(&words, HwStage::Cs, true);
+    assert!(cs.wave_reduce_calls[0] > 0, "expected waveActiveOp.i32 in CS");
+    assert_eq!(cs.lock_calls[0], 0, "CS must not emit isHelperLane.i1");
+}
+
+/// Pixel-shader `v_readlane_b32` must return a helper lane's own value via
+/// `isHelperLane`, while compute shaders emit a bare `waveReadLaneAt`.
+#[test]
+fn pixel_readlane_returns_helper_own_value() {
+    let mut words = Vec::new();
+    // v1 = lane index (lane-varying); s3 = first active lane from exec (computed host lane).
+    words.extend(vop3_enc(0x365, 1, 0xC1, 128, 0)); // v_mbcnt_lo_u32_b32 v1, -1, 0
+    words.push(0xBE83_137E);                         // s_ff1_i32_b32 s3, exec_lo
+    words.extend(vop3_enc(0x360, 4, 256 + 1, 3, 0)); // v_readlane_b32 s4, v1, s3
+    words.push(vop1_enc(0x001, 0, 4));               // v_mov_b32 v0, s4
+
+    let ps = lower_stage_wave(&words, HwStage::Ps, false);
+    assert!(ps.wave_reduce_calls[1] > 0, "expected waveReadLaneAt.i32 in PS");
+    assert!(ps.lock_calls[0] > 0, "expected isHelperLane.i1 in PS readlane");
+
+    let cs = lower_stage_wave(&words, HwStage::Cs, false);
+    assert!(cs.wave_reduce_calls[1] > 0, "expected waveReadLaneAt.i32 in CS");
+    assert_eq!(cs.lock_calls[0], 0, "CS must not emit isHelperLane.i1");
+}
+
+/// Non-idempotent pixel wave reductions (such as `Op::AddU`) must not select
+/// the helper lane's own value.
+#[test]
+fn pixel_wave_sum_does_not_emit_helper_override() {
+    let mut words = vec![
+        0xBEAC_047E,             // s_mov_b64 s[44:45], exec
+        0xBEFE_0A7E,             // s_wqm_b64 exec, exec
+        vop1_enc(0x001, 5, 129), // v_mov_b32 v5, 1
+        0xBE80_25C1,             // s_or_saveexec_b64 s[0:1], -1
+        0x8782_002C,             // s_and_b64 s[2:3], s[44:45], s[0:1]
+    ];
+    words.extend(vop3_enc(0x101, 5, 128, 256 + 5, 2)); // v_cndmask_b32 v5, 0, v5, s[2:3]
+    for sel in [
+        [1, 0, 3, 2, 5, 4, 7, 6],
+        [2, 2, 0, 0, 6, 6, 4, 4],
+        [4, 4, 4, 4, 0, 0, 0, 0],
+    ] {
+        let sel = sel.iter().enumerate().fold(0u32, |a, (i, &l)| a | (l << (3 * i)));
+        words.extend([vop2_enc(0x25, 5, 5, 0xE9), (sel << 8) | 5]);
+    }
+    words.extend([
+        vop2_enc(0x25, 5, 5, 0xFA),
+        (0xF << 28) | (0xF << 24) | (1 << 19) | (0x140 << 8) | 5,
+    ]);
+    words.extend(vop3_enc(0x378, 8, 256 + 5, 128, 128)); // v_permlanex16_b32 v8, v5, 0, 0
+    words.push(vop2_enc(0x25, 5, 5, 256 + 8));           // v_add_nc_u32 v5, v8, v5
+    words.extend(vop3_enc(0x360, 2, 256 + 5, 128 + 32, 0)); // v_readlane_b32 s2, v5, 32
+    words.push(vop2_enc(0x25, 5, 5, 2));                    // v_add_nc_u32 v5, s2, v5
+    words.extend(vop3_enc(0x360, 2, 256 + 5, 128, 0));      // v_readlane_b32 s2, v5, 0
+    words.push(0xBEFE_0400);                                // s_mov_b64 exec, s[0:1]
+    words.push(vop1_enc(0x001, 0, 2));                      // v_mov_b32 v0, s2
+
+    let ps = lower_stage_wave(&words, HwStage::Ps, true);
+    assert!(ps.wave_reduce_calls[0] > 0, "expected waveActiveOp.i32 in PS sum");
+    assert_eq!(ps.lock_calls[0], 0, "PS wave sum must not emit isHelperLane.i1");
+}

@@ -148,6 +148,9 @@ pub(crate) struct Lowered {
     /// Written quad reads and quad swaps (`quad_swap`).
     #[cfg(test)]
     pub quad_calls: [usize; 2],
+    /// Written `waveActiveOp.i32` and `waveReadLaneAt.i32` calls.
+    #[cfg(test)]
+    pub wave_reduce_calls: [usize; 2],
     /// Written block indices of `dx.op.waveActiveBallot` calls.
     #[cfg(test)]
     pub wave_ballot_blocks: Vec<usize>,
@@ -1856,7 +1859,8 @@ impl<'a> Lower<'a> {
         } else {
             r
         };
-        Ok(if float { self.as_int(r) } else { r })
+        let r = if float { self.as_int(r) } else { r };
+        Ok(self.helper_reads_own_reduce(op, prefix.is_some(), x, r))
     }
 
     fn run(mut self) -> Result<Lowered, Stop> {
@@ -2050,6 +2054,9 @@ impl<'a> Lower<'a> {
                 .map(|f| self.s.m.written_calls(f)),
             #[cfg(test)]
             quad_calls: ["dx.op.quadReadLaneAt.i32", "dx.op.quadOp.i32"]
+                .map(|f| self.s.m.written_calls(f)),
+            #[cfg(test)]
+            wave_reduce_calls: ["dx.op.waveActiveOp.i32", "dx.op.waveReadLaneAt.i32"]
                 .map(|f| self.s.m.written_calls(f)),
             #[cfg(test)]
             wave_ballot_blocks: self.s.m.written_call_blocks("dx.op.waveActiveBallot"),
@@ -3919,30 +3926,6 @@ impl<'a> Lower<'a> {
     /// derivatives of computed values along every triangle edge).
     fn helpers_read(&self, quad: bool) -> bool {
         quad && self.s.pixel
-    }
-
-    /// `v_readfirstlane_b32`'s result `first` of `own` in a pixel shader:
-    /// a helper lane takes its own value instead.
-    ///
-    /// On the console, whole-quad mode puts helper lanes in EXEC, so a
-    /// waterfall loop (read the first lane's value, run the lanes with that
-    /// value, take them out of EXEC) serves helper lanes too. On the host,
-    /// wave operations leave helper lanes out (DXIL before
-    /// `WaveOpsIncludeHelperLanes`): once only helper lanes are left in such
-    /// a loop, `WaveReadLaneFirst` reads no lane, no lane matches, and the
-    /// loop runs to [`LOOP_LIMIT`] in every such lane: draws of 0.3 to 1.3 s
-    /// each, then DEVICE_HUNG. With its own value a helper lane matches in
-    /// the first pass and leaves; what a helper lane computes only feeds
-    /// derivatives, and its stores are dropped.
-    fn helper_reads_own(&mut self, own: V, first: V) -> V {
-        if !self.s.pixel {
-            return first;
-        }
-        let c = self.cur;
-        let helper = self
-            .s
-            .op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
-        self.s.m.select(c, helper, own, first)
     }
 
     fn read_lane(&mut self, x: V, lane: V) -> V {
@@ -7917,6 +7900,7 @@ impl<'a> Lower<'a> {
                 }
                 let lane = self.own_half_lane(lane);
                 let r = self.read_lane(a, lane);
+                let r = self.helper_reads_own(a, r);
                 int(self, r)
             }
             "v_writelane_b32" => {
