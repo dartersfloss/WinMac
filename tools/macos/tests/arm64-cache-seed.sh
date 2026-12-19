@@ -33,11 +33,11 @@ arm64="$TMP/wineprefix-arm64-play-crossarch"
 rosetta_cache="$rosetta/drive_c/users/${USER}/AppData/Local/winmac/cache"
 arm64_cache="$arm64/drive_c/users/${USER}/AppData/Local/winmac/cache"
 
-mkdir -p "$rosetta_cache/shaders" "$rosetta_cache/metal/metal-cache-v2-f1009-c0"
+mkdir -p "$rosetta_cache/shaders" "$rosetta_cache/metal/metal-cache-v2-f1009-c0" "$rosetta_cache/pipelines"
 mkdir -p "$arm64/drive_c/users/${USER}"
 print -r -- "dxil-a" > "$rosetta_cache/shaders/a.bin"
 print -r -- "archive-a" > "$rosetta_cache/metal/metal-cache-v2-f1009-c0/pipelines-0.metallib"
-printf 'pipe-1\npipe-2\n' > "$rosetta_cache/early-pipelines.txt"
+printf 'pipe-1\npipe-2\n' > "$rosetta_cache/pipelines/early-pipelines.txt"
 
 # 3. Opt-out via WINMAC_ARM64_SEED_CACHE=0 skips seeding.
 seeded_rosetta_cache=0
@@ -45,42 +45,43 @@ WINMAC_ARM64_SEED_CACHE=0 seed_cache_from_rosetta "$arm64" "$rosetta"
 [[ ! -e "$arm64_cache" ]] || fail "WINMAC_ARM64_SEED_CACHE=0 should not seed"
 (( seeded_rosetta_cache == 0 )) || fail "seeded_rosetta_cache should remain 0 when disabled"
 
-# 4. Cold ARM64 prefix gets APFS-cloned shaders/, metal/, and early-pipelines.txt.
+# 4. Cold ARM64 prefix gets APFS-cloned shaders/, metal/, and pipelines/early-pipelines.txt.
 seeded_rosetta_cache=0
 seed_cache_from_rosetta "$arm64" "$rosetta" > /dev/null
 (( seeded_rosetta_cache == 1 )) || fail "expected seeded_rosetta_cache=1 on cold seed"
 [[ "$(cat "$arm64_cache/shaders/a.bin")" == "dxil-a" ]] || fail "shaders/a.bin not seeded"
 [[ "$(cat "$arm64_cache/metal/metal-cache-v2-f1009-c0/pipelines-0.metallib")" == "archive-a" ]] || fail "metal archive not seeded"
-[[ "$(cat "$arm64_cache/early-pipelines.txt")" == $'pipe-1\npipe-2' ]] || fail "early-pipelines.txt not seeded"
+[[ "$(cat "$arm64_cache/pipelines/early-pipelines.txt")" == $'pipe-1\npipe-2' ]] || fail "pipelines/early-pipelines.txt not seeded"
+[[ ! -e "$arm64_cache/early-pipelines.txt" ]] || fail "unexpected legacy root early-pipelines.txt created"
 
-# 5. Re-run on populated ARM64 prefix preserves existing shaders/ and merges only new early-pipelines.txt lines.
+# 5. Re-run on populated ARM64 prefix preserves existing shaders/ and merges only new pipelines/early-pipelines.txt lines.
 print -r -- "arm64-updated" > "$arm64_cache/shaders/a.bin"
-printf 'pipe-1\npipe-2\npipe-3\n' > "$rosetta_cache/early-pipelines.txt"
-printf 'pipe-1\npipe-arm64\npipe-2\n' > "$arm64_cache/early-pipelines.txt"
+printf 'pipe-1\npipe-2\npipe-3\n' > "$rosetta_cache/pipelines/early-pipelines.txt"
+printf 'pipe-1\npipe-arm64\npipe-2\n' > "$arm64_cache/pipelines/early-pipelines.txt"
 seeded_rosetta_cache=0
 seed_cache_from_rosetta "$arm64" "$rosetta" > /dev/null
 (( seeded_rosetta_cache == 1 )) || fail "expected seeded_rosetta_cache=1 when merging new early-pipelines"
 [[ "$(cat "$arm64_cache/shaders/a.bin")" == "arm64-updated" ]] || fail "re-run overwrote existing ARM64 shader cache"
-[[ "$(cat "$arm64_cache/early-pipelines.txt")" == $'pipe-1\npipe-arm64\npipe-2\npipe-3' ]] || fail "unexpected merged early-pipelines.txt: $(cat "$arm64_cache/early-pipelines.txt")"
+[[ "$(cat "$arm64_cache/pipelines/early-pipelines.txt")" == $'pipe-1\npipe-arm64\npipe-2\npipe-3' ]] || fail "unexpected merged pipelines/early-pipelines.txt: $(cat "$arm64_cache/pipelines/early-pipelines.txt")"
 
 # 6. Second re-run with no new lines is a no-op.
 seeded_rosetta_cache=0
 seed_cache_from_rosetta "$arm64" "$rosetta" > /dev/null
-(( seeded_rosetta_cache == 0 )) || fail "expected no-op when early-pipelines.txt already up to date"
+(( seeded_rosetta_cache == 0 )) || fail "expected no-op when pipelines/early-pipelines.txt already up to date"
 
 # 7. A partially warm cache can have Metal archives and pipeline history
 # even when shaders/ is empty. Seeding must not replace either one.
 partial="$TMP/partial prefix"
 partial_cache="$partial/drive_c/users/${USER}/AppData/Local/winmac/cache"
 archive="metal/metal-cache-v2-f1009-c0/pipelines-0.metallib"
-mkdir -p "$partial_cache/shaders" "$partial_cache/${archive:h}"
+mkdir -p "$partial_cache/shaders" "$partial_cache/${archive:h}" "$partial_cache/pipelines"
 print -r -- "arm64-archive" > "$partial_cache/$archive"
-printf 'pipe-local\npipe-2\n' > "$partial_cache/early-pipelines.txt"
+printf 'pipe-local\npipe-2\n' > "$partial_cache/pipelines/early-pipelines.txt"
 print -r -- "local-only" > "$rosetta_cache/unrelated"
 seeded_rosetta_cache=0
 seed_cache_from_rosetta "$partial" "$rosetta" > /dev/null
 [[ "$(cat "$partial_cache/$archive")" == "arm64-archive" ]] || fail "partial seed replaced ARM64 archive"
-[[ "$(cat "$partial_cache/early-pipelines.txt")" == $'pipe-local\npipe-2\npipe-1\npipe-3' ]] || fail "partial seed lost pipeline history"
+[[ "$(cat "$partial_cache/pipelines/early-pipelines.txt")" == $'pipe-local\npipe-2\npipe-1\npipe-3' ]] || fail "partial seed lost pipeline history"
 [[ "$(cat "$partial_cache/shaders/a.bin")" == "dxil-a" ]] || fail "empty shaders not seeded"
 [[ ! -e "$partial_cache/unrelated" ]] || fail "copied unrelated cache files"
 (( seeded_rosetta_cache == 1 )) || fail "expected partial seed"
@@ -96,5 +97,32 @@ seed_cache_from_rosetta "$partial" "$metal_only" > /dev/null
 [[ "$(cat "$partial_cache/$archive")" == "new-archive" ]] || fail "missing Metal archive not seeded"
 [[ "$(cat "$partial_cache/shaders/a.bin")" == "dxil-a" ]] || fail "partial seed replaced shaders"
 (( seeded_rosetta_cache == 1 )) || fail "expected Metal seed"
+
+# 9. Source has only pipelines/early-pipelines.txt (no shaders/ or metal/ yet).
+pipes_only_src="$TMP/pipes-only-src"
+pipes_only_dst="$TMP/pipes-only-dst"
+mkdir -p "$pipes_only_src/drive_c/users/${USER}/AppData/Local/winmac/cache/pipelines"
+mkdir -p "$pipes_only_dst/drive_c/users/${USER}"
+printf 'pipe-only-1\npipe-only-2\n' > "$pipes_only_src/drive_c/users/${USER}/AppData/Local/winmac/cache/pipelines/early-pipelines.txt"
+seeded_rosetta_cache=0
+seed_cache_from_rosetta "$pipes_only_dst" "$pipes_only_src" > /dev/null
+(( seeded_rosetta_cache == 1 )) || fail "expected seed when source has only pipelines/early-pipelines.txt"
+[[ "$(cat "$pipes_only_dst/drive_c/users/${USER}/AppData/Local/winmac/cache/pipelines/early-pipelines.txt")" == $'pipe-only-1\npipe-only-2' ]] || fail "pipes-only early-pipelines.txt not seeded"
+
+# 10. Legacy root early-pipelines.txt fallback and migration into pipelines/early-pipelines.txt.
+legacy_src="$TMP/legacy-src"
+legacy_dst="$TMP/legacy-dst"
+legacy_src_cache="$legacy_src/drive_c/users/${USER}/AppData/Local/winmac/cache"
+legacy_dst_cache="$legacy_dst/drive_c/users/${USER}/AppData/Local/winmac/cache"
+mkdir -p "$legacy_src_cache" "$legacy_dst_cache"
+printf 'pipe-legacy-src\npipe-shared\n' > "$legacy_src_cache/early-pipelines.txt"
+printf 'pipe-legacy-dst\npipe-shared\n' > "$legacy_dst_cache/early-pipelines.txt"
+seeded_rosetta_cache=0
+seed_cache_from_rosetta "$legacy_dst" "$legacy_src" > /dev/null
+(( seeded_rosetta_cache == 1 )) || fail "expected legacy fallback/migration seed"
+[[ "$(cat "$legacy_dst_cache/pipelines/early-pipelines.txt")" == $'pipe-legacy-dst\npipe-shared\npipe-legacy-src' ]] || fail "unexpected migrated pipelines/early-pipelines.txt: $(cat "$legacy_dst_cache/pipelines/early-pipelines.txt")"
+seeded_rosetta_cache=0
+seed_cache_from_rosetta "$legacy_dst" "$legacy_src" > /dev/null
+(( seeded_rosetta_cache == 0 )) || fail "expected idempotent no-op after legacy migration"
 
 print "arm64-cache-seed.sh: ok"
