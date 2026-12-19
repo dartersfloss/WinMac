@@ -45,6 +45,7 @@ static u64 fg_composite_pipeline(const u64 *pass, const u64 *w, u64 at, u64 coun
             return len == 1 && drew && fg_read_only_tail(w, at + len, count) ? pipe : 0;
         case K_RASTER: if (len != 8) return 0; break;
         case K_BLEND_COLOR: case K_STENCIL_REF: if (len != 3) return 0; break;
+        case K_DEPTH_BOUNDS: if (len != 2) return 0; break;
         case K_ARGS: if (len != 6) return 0; break;
         case K_VIEWPORTS: if (len != 5 || o[0] != 1) return 0; break;
         case K_SCISSORS: if (len != 4 || o[0] != 1) return 0; break;

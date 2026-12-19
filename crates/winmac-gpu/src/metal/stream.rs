@@ -92,6 +92,8 @@ pub(crate) enum Kind {
     ClearRect = 44,
     /// `WINMAC_WIRE_OVERLAY`: darkens an upscaled output by a wire coverage target ([`Stream::wire_resolve`]).
     WireResolve = 45,
+    /// Depth bounds test range: min (bits 0..31) | max (bits 32..63) as float bits.
+    DepthBounds = 46,
 }
 
 /// The pass of [`Stream::rt_decode`].
@@ -773,6 +775,11 @@ impl Stream {
         self.push(Kind::StencilRef, &[u64::from(front), u64::from(back)]);
     }
 
+    /// Sets the hardware depth bounds test range `[min, max]` (`min` in bits 0..31, `max` in bits 32..63).
+    pub(crate) fn depth_bounds(&mut self, min: f32, max: f32) {
+        self.push(Kind::DepthBounds, &[pair(min, max)]);
+    }
+
     /// Commits the command buffer here ([`Kind::Drain`]); `wait`: and waits for the GPU to run it.
     pub(crate) fn drain(&mut self, wait: bool) {
         self.push(Kind::Drain, &[u64::from(wait)]);
@@ -1322,6 +1329,16 @@ mod tests {
         assert_eq!(w[49], 32 | 10 << 16);
         assert_eq!(&w[50..59], &[1, 7, 48, 60, 256, 100, 8, 0, 77]);
         assert_eq!(s.fixups[1].fix, Fix::Place { handle: 51, offset: 52 }, "the pass's source");
+    }
+
+    #[test]
+    fn depth_bounds_packs_min_and_max_float_bits() {
+        let mut s = Stream::default();
+        s.depth_bounds(0.25, 0.75);
+        let w = s.words();
+        assert_eq!(w.len(), 2);
+        assert_eq!(w[0], (Kind::DepthBounds as u64) | (2 << 16));
+        assert_eq!(w[1], u64::from(0.25f32.to_bits()) | (u64::from(0.75f32.to_bits()) << 32));
     }
 }
 
