@@ -30,6 +30,7 @@ static id<MTLFence> mtl4_fence;
 static id<MTLFence> mtl4_rfence;
 static int mtl4_rfence_armed = 0;
 static int mtl4_last_was_render = 0;
+static int mtl4_render_bar_pending = 0;
 
 static __strong id mtl4_alloc[MTL4_CMD_RING];
 static __strong id mtl4_cb[MTL4_CMD_RING];
