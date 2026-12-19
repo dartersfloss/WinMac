@@ -165,13 +165,13 @@ int main(int argc, char **argv)
                 assert(mtl4_compiler_active == 1);
                 int expect_slots = host_is_low_mem(host_physical_mem_bytes(), (u64)device.recommendedMaxWorkingSetSize) ? 2 : 4;
                 assert(mtl4_slot_count == expect_slots);
-                int slot = mtl4_acquire_slot_rdlock(ARCHIVE_KIND_COMPUTE);
+                int slot = mtl4_acquire_slot_wrlock(ARCHIVE_KIND_COMPUTE);
                 id<MTL4Compiler> comp = mtl4_compilers[ARCHIVE_KIND_COMPUTE][slot];
                 id<MTLComputePipelineState> pso = [comp newComputePipelineStateWithDescriptor:d4 compilerTaskOptions:nil error:&err];
                 assert(pso != nil);
                 atomic_fetch_add_explicit(&mtl4_slot_dirty[ARCHIVE_KIND_COMPUTE][slot], 1, memory_order_acq_rel);
                 pthread_rwlock_unlock(&mtl4_slot_rwlock[ARCHIVE_KIND_COMPUTE][slot]);
-                int slot2 = mtl4_acquire_slot_rdlock(ARCHIVE_KIND_COMPUTE);
+                int slot2 = mtl4_acquire_slot_wrlock(ARCHIVE_KIND_COMPUTE);
                 assert(slot2 == slot);
                 id<MTLComputePipelineState> pso2 = [mtl4_compilers[ARCHIVE_KIND_COMPUTE][slot2] newComputePipelineStateWithDescriptor:d4b compilerTaskOptions:nil error:&err];
                 assert(pso2 != nil);

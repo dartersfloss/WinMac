@@ -3676,17 +3676,12 @@ static NTSTATUS make_pipeline(void *p)
                     atomic_fetch_add(&archive_hits, 1);
                 } else {
                     if (has_arc) atomic_fetch_add(&archive_misses, 1);
-                    MTL4CompilerTaskOptions *opts4 = nil;
-                    if (has_arc) {
-                        opts4 = [MTL4CompilerTaskOptions new];
-                        opts4.lookupArchives = read_mtl4_archives_by_kind[ARCHIVE_KIND_COMPUTE];
-                    }
                     __block int compiled_slot = 0;
                     __block u64 dirty_after = 0;
                     pipeline = compile_with_retry("compute-mtl4", &error, ^id(NSError **e) {
-                        int s = mtl4_acquire_slot_rdlock(ARCHIVE_KIND_COMPUTE);
+                        int s = mtl4_acquire_slot_wrlock(ARCHIVE_KIND_COMPUTE);
                         id<MTL4Compiler> comp4 = mtl4_compilers[ARCHIVE_KIND_COMPUTE][s];
-                        id<MTLComputePipelineState> pso = [comp4 newComputePipelineStateWithDescriptor:d4 compilerTaskOptions:opts4 error:e];
+                        id<MTLComputePipelineState> pso = [comp4 newComputePipelineStateWithDescriptor:d4 compilerTaskOptions:nil error:e];
                         if (pso && mtl4_serializers[ARCHIVE_KIND_COMPUTE][s]) {
                             compiled_slot = s;
                             dirty_after = atomic_fetch_add_explicit(&mtl4_slot_dirty[ARCHIVE_KIND_COMPUTE][s], 1, memory_order_acq_rel) + 1;
@@ -3934,7 +3929,9 @@ static NTSTATUS make_graphics(void *p)
                         mtl4_fill_color_attachments(d4.colorAttachments, a);
                         d4.rasterSampleCount = a->samples ? a->samples : 1;
                         d4.alphaToCoverageState = a->alpha_to_coverage ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
-                        d4.rasterizationEnabled = YES;
+                        int has_col4 = 0;
+                        for (int ci = 0; ci < 8; ci++) if (a->colors[ci]) { has_col4 = 1; break; }
+                        d4.rasterizationEnabled = (fragment != nil || has_col4 || a->depth != 0 || a->stencil != 0) ? YES : NO;
                         d4.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology;
                         if (vdesc) d4.vertexDescriptor = vdesc;
                         pipeline = mtl4_build_render_pipeline(ARCHIVE_KIND_RENDER, "render-mtl4", d4, &error);
@@ -4014,7 +4011,9 @@ static NTSTATUS make_graphics(void *p)
                         mtl4_fill_color_attachments(d4.colorAttachments, a);
                         d4.rasterSampleCount = a->samples ? a->samples : 1;
                         d4.alphaToCoverageState = a->alpha_to_coverage ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
-                        d4.rasterizationEnabled = YES;
+                        int has_col4 = 0;
+                        for (int ci = 0; ci < 8; ci++) if (a->colors[ci]) { has_col4 = 1; break; }
+                        d4.rasterizationEnabled = (fragment != nil || has_col4 || a->depth != 0 || a->stencil != 0) ? YES : NO;
                         if (threads) {
                             d4.maxTotalThreadsPerMeshThreadgroup = threads;
                             if ((threads & 31) == 0) d4.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = YES;
@@ -4104,7 +4103,9 @@ static NTSTATUS make_graphics(void *p)
                         mtl4_fill_color_attachments(d4.colorAttachments, a);
                         d4.rasterSampleCount = a->samples ? a->samples : 1;
                         d4.alphaToCoverageState = a->alpha_to_coverage ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
-                        d4.rasterizationEnabled = YES;
+                        int has_col4 = 0;
+                        for (int ci = 0; ci < 8; ci++) if (a->colors[ci]) { has_col4 = 1; break; }
+                        d4.rasterizationEnabled = (fragment != nil || has_col4 || a->depth != 0 || a->stencil != 0) ? YES : NO;
                         pipeline = mtl4_build_render_pipeline(ARCHIVE_KIND_GEOM, "geom-mtl4", d4, &error);
                         if (pipeline && prebuild_mode()) {
                             a->build_us = (now_ns() - t) / 1000;
@@ -4759,9 +4760,14 @@ static int mfx_hint(const char *hint, struct mfx_temporal_key *key)
 static pthread_mutex_t prewarm_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t prewarm_done = PTHREAD_COND_INITIALIZER;
 static id<MTLFXTemporalScaler> prewarmed;
+static __strong id prewarmed4;
 static struct mfx_temporal_key prewarm_key;
 static id<MTLDevice> prewarm_device;
 static int prewarm_consumed, prewarm_making;
+#if WINMAC_HAVE_MTL4
+static int mtl4_prewarm_want_fx4(void);
+static id mtl4_make_prewarm_temporal(id<MTLDevice> dev, MTLFXTemporalScalerDescriptor *desc);
+#endif
 
 // The temporal scaler the title's upscale last had made, kept beside the shader cache: the next start makes the same
 // one in the background at its first present (the menus), so the first upscale in the world does not wait the
@@ -4809,18 +4815,29 @@ static void mfx_prepare(struct mfx_temporal_key key, int remembered)
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         @autoreleasepool {
             u64 began = now_ns();
-            id<MTLFXTemporalScaler> ready = [mfx_descriptor(key) newTemporalScalerWithDevice:selected];
+            MTLFXTemporalScalerDescriptor *desc = mfx_descriptor(key);
+            desc.requiresSynchronousInitialization = NO;
+            int want4 = 0;
+            id ready4 = nil;
+            id<MTLFXTemporalScaler> ready = nil;
+#if WINMAC_HAVE_MTL4
+            want4 = mtl4_prewarm_want_fx4();
+            if (want4) ready4 = mtl4_make_prewarm_temporal(selected, desc);
+#endif
+            if (!want4) ready = [desc newTemporalScalerWithDevice:selected];
             pthread_mutex_lock(&prewarm_lock);
-            if (ready && !prewarm_consumed) {
+            if ((ready || ready4) && !prewarm_consumed) {
                 prewarmed = ready;
+                prewarmed4 = ready4;
                 prewarm_device = selected;
             }
             prewarm_making = 0;
             pthread_cond_broadcast(&prewarm_done);
             pthread_mutex_unlock(&prewarm_lock);
-            fprintf(stderr, "winmac_metal: MetalFX temporal scaler %lux%lu -> %lux%lu %s in the background in %.0f ms%s\n",
+            fprintf(stderr, "winmac_metal: MetalFX%s temporal scaler %lux%lu -> %lux%lu %s in the background in %.0f ms%s\n",
+                    want4 ? " 4" : "",
                     (unsigned long)key.in_w, (unsigned long)key.in_h, (unsigned long)key.out_w, (unsigned long)key.out_h,
-                    ready ? "made" : "not made", (double)(now_ns() - began) / 1e6,
+                    (ready || ready4) ? "made" : "not made", (double)(now_ns() - began) / 1e6,
                     remembered ? " (the last start's)" : "");
         }
     });
@@ -4872,9 +4889,26 @@ static id<MTLFXTemporalScaler> mfx_take_prewarmed(struct mfx_temporal_key want)
     id<MTLFXTemporalScaler> ready = prewarmed;
     int match = ready && prewarm_device == device && !memcmp(&prewarm_key, &want, sizeof(want));
     prewarmed = nil;
+    prewarmed4 = nil;
     prewarm_device = nil;
     pthread_mutex_unlock(&prewarm_lock);
     if (match) fprintf(stderr, "winmac_metal: reusing prewarmed MetalFX temporal scaler\n");
+    return match ? ready : nil;
+}
+
+static id mfx_take_prewarmed4(struct mfx_temporal_key want)
+{
+    pthread_mutex_lock(&prewarm_lock);
+    while (prewarm_making && !prewarm_consumed && !memcmp(&prewarm_key, &want, sizeof(want)))
+        pthread_cond_wait(&prewarm_done, &prewarm_lock);
+    prewarm_consumed = 1;
+    id ready = prewarmed4;
+    int match = ready && prewarm_device == device && !memcmp(&prewarm_key, &want, sizeof(want));
+    prewarmed = nil;
+    prewarmed4 = nil;
+    prewarm_device = nil;
+    pthread_mutex_unlock(&prewarm_lock);
+    if (match) fprintf(stderr, "winmac_metal: reusing prewarmed MetalFX 4 temporal scaler\n");
     return match ? ready : nil;
 }
 

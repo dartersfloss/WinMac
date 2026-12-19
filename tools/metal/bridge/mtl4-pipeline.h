@@ -277,7 +277,7 @@ static int mtl4_pick_slot(int kind)
     return atomic_load_explicit(&mtl4_active_slot[kind], memory_order_acquire);
 }
 
-static int mtl4_acquire_slot_rdlock(int kind)
+static int mtl4_acquire_slot_wrlock(int kind)
 {
     int n = mtl4_slot_count > 0 ? mtl4_slot_count : 1;
     int first = mtl4_pick_slot(kind) % n;
@@ -285,14 +285,14 @@ static int mtl4_acquire_slot_rdlock(int kind)
         for (int i = 0; i < n; i++) {
             int s = (first + i) % n;
             if (atomic_load_explicit(&mtl4_slot_flush_queued[kind][s], memory_order_acquire)) continue;
-            if (pthread_rwlock_tryrdlock(&mtl4_slot_rwlock[kind][s]) == 0) return s;
+            if (pthread_rwlock_trywrlock(&mtl4_slot_rwlock[kind][s]) == 0) return s;
         }
         for (int i = 0; i < n; i++) {
             int s = (first + i) % n;
-            if (pthread_rwlock_tryrdlock(&mtl4_slot_rwlock[kind][s]) == 0) return s;
+            if (pthread_rwlock_trywrlock(&mtl4_slot_rwlock[kind][s]) == 0) return s;
         }
     }
-    pthread_rwlock_rdlock(&mtl4_slot_rwlock[kind][first]);
+    pthread_rwlock_wrlock(&mtl4_slot_rwlock[kind][first]);
     return first;
 }
 
@@ -1294,18 +1294,13 @@ static id<MTLRenderPipelineState> mtl4_build_render_pipeline(int archive_kind, c
         return pipeline;
     }
     if (has_arc) atomic_fetch_add(&archive_misses, 1);
-    MTL4CompilerTaskOptions *opts4 = nil;
-    if (has_arc) {
-        opts4 = [MTL4CompilerTaskOptions new];
-        opts4.lookupArchives = read_mtl4_archives_by_kind[archive_kind];
-    }
     NSError *err = nil;
     __block int compiled_slot = 0;
     __block u64 dirty_after = 0;
     pipeline = compile_with_retry(label, &err, ^id(NSError **e) {
-        int s = mtl4_acquire_slot_rdlock(archive_kind);
+        int s = mtl4_acquire_slot_wrlock(archive_kind);
         id<MTL4Compiler> comp4 = mtl4_compilers[archive_kind][s];
-        id<MTLRenderPipelineState> pso = [comp4 newRenderPipelineStateWithDescriptor:d4 compilerTaskOptions:opts4 error:e];
+        id<MTLRenderPipelineState> pso = [comp4 newRenderPipelineStateWithDescriptor:d4 compilerTaskOptions:nil error:e];
         if (pso && mtl4_serializers[archive_kind][s]) {
             compiled_slot = s;
             dirty_after = atomic_fetch_add_explicit(&mtl4_slot_dirty[archive_kind][s], 1, memory_order_acq_rel) + 1;
