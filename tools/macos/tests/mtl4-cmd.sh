@@ -266,6 +266,30 @@ int main(int argc, char **argv) {
             }
         }
 
+        // Verify Metal 4 acceleration structure sizing (structure op=0 -> rt_bottom4 / rt_top4).
+        {
+            struct rt_desc { u64 top, count, geometries, usage, size, scratch, refit_scratch; };
+            struct structure_args { u64 op, count, descs, size, ok, handle, resource_id; };
+            u64 g_plain[13] = { 0, 0, 12, (u64)MTLAttributeFormatFloat3, 0, 0, 0, 12, 1, 0, 0, 0, 0 };
+            u64 g_idx16[13] = { 0, 0, 12, (u64)MTLAttributeFormatFloat3, 0, 0, 1, 12, 1, 0, 0, 0, 0 };
+            struct rt_desc rds[3] = {
+                { .top = 0, .count = 1, .geometries = (u64)(uintptr_t)g_plain, .usage = 0 },
+                { .top = 0, .count = 1, .geometries = (u64)(uintptr_t)g_idx16, .usage = 0 },
+                { .top = 1, .count = 16, .geometries = 0, .usage = 0 },
+            };
+            struct structure_args rsa = { .op = 0, .count = 3, .descs = (u64)(uintptr_t)rds };
+            if (calls[22](&rsa) || !rsa.ok) {
+                fprintf(stderr, "mtl4 rt sizing failed (ok=%llu)\n", rsa.ok);
+                return 24;
+            }
+            for (int i = 0; i < 3; i++) {
+                if (rds[i].size == 0 || rds[i].scratch == 0) {
+                    fprintf(stderr, "mtl4 rt sizing[%d] zero: size=%llu scratch=%llu\n", i, rds[i].size, rds[i].scratch);
+                    return 25;
+                }
+            }
+        }
+
         // Release handles cleanly.
         u64 handles[] = { ba.handle, bb.handle, bc.handle, t_src.handle, t_dst.handle, t_msaa.handle, t_res.handle };
         for (size_t i = 0; i < sizeof(handles) / sizeof(handles[0]); i++) {

@@ -681,10 +681,12 @@ static MTL4PrimitiveAccelerationStructureDescriptor *rt_bottom4(
         }
         d.vertexStride = (NSUInteger)g[2];
         d.vertexFormat = (MTLAttributeFormat)g[3];
-        if (g[6] && ib && g[5] < ib.length) {
-            u64 ilen = g[12] ? g[12] : (ib.length - g[5]);
-            if (g[5] + ilen > ib.length) ilen = ib.length - g[5];
-            d.indexBuffer = MTL4BufferRangeMake(ib.gpuAddress + g[5], ilen);
+        if (g[6]) {
+            if (ib && g[5] < ib.length) {
+                u64 ilen = g[12] ? g[12] : (ib.length - g[5]);
+                if (g[5] + ilen > ib.length) ilen = ib.length - g[5];
+                d.indexBuffer = MTL4BufferRangeMake(ib.gpuAddress + g[5], ilen);
+            }
             d.indexType = g[6] == 2 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
         }
         d.triangleCount = (NSUInteger)triangles;
@@ -693,8 +695,8 @@ static MTL4PrimitiveAccelerationStructureDescriptor *rt_bottom4(
             __unsafe_unretained id<MTLBuffer> xb = OBJ(g[9]);
             if (xb && g[10] + 48 <= xb.length) {
                 d.transformationMatrixBuffer = MTL4BufferRangeMake(xb.gpuAddress + g[10], 48);
-                d.transformationMatrixLayout = MTLMatrixLayoutRowMajor;
             }
+            d.transformationMatrixLayout = MTLMatrixLayoutRowMajor;
         }
         [list addObject:d];
     }
@@ -725,6 +727,21 @@ static MTL4IndirectInstanceAccelerationStructureDescriptor *rt_top4(
     d.instanceTransformationMatrixLayout = MTLMatrixLayoutRowMajor;
     d.usage = (MTLAccelerationStructureUsage)usage;
     return d;
+}
+
+static int mtl4_rt_sizes_try(
+    u64 top, u64 count, const u64 *geometries, u64 usage,
+    MTLAccelerationStructureSizes *out)
+{
+    if (!mtl4_cmd_active()) return 0;
+    if (@available(macOS 26.0, *)) {
+        MTL4AccelerationStructureDescriptor *desc = top
+            ? (MTL4AccelerationStructureDescriptor *)rt_top4(0, 0, 0, 0, count, usage)
+            : (MTL4AccelerationStructureDescriptor *)rt_bottom4(geometries, count, usage | 0x200, 0);
+        *out = [device accelerationStructureSizesWithDescriptor:desc];
+        return 1;
+    }
+    return 0;
 }
 
 // --- MTL4CounterHeap pool (feeds WINMAC_METAL_GPU_TIMES=1..4) ---
