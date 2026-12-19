@@ -270,15 +270,6 @@ fn has_pending_or_held_cpu_writes() -> bool {
         || HELD_CPU_WRITE_ENTRIES.load(Ordering::Acquire) != 0
 }
 
-fn pump_held_for_drain() {
-    if HELD_CPU_WRITE_ENTRIES.load(Ordering::Acquire) == 0 {
-        return;
-    }
-    complete();
-    let mut s = state();
-    pump(&mut s);
-}
-
 /// Cancels and deregisters all pre-existing held and pending CPU completion
 /// writes overlapping `intervals`.
 pub(crate) fn cancel_overlapping_cpu_writes(intervals: &[(usize, usize)]) {
@@ -372,22 +363,14 @@ pub(crate) fn drain_held_cpu_writes_with_timeout(
         return DrainOutcome::Drained;
     }
     let deadline = Instant::now() + timeout;
-    let mut first = true;
     loop {
-        if first || pending_cpu_write_token(intervals).is_some() {
-            if !super::memory::wait_for_gpu() {
-                cancel_overlapping_cpu_writes(intervals);
-                return DrainOutcome::TimedOutCancelled;
-            }
-            first = false;
-        }
-        pump_held_for_drain();
-        if let Some(tok) = pending_cpu_write_token(intervals) {
-            if !super::memory::wait_for_serial(tok) {
-                cancel_overlapping_cpu_writes(intervals);
-                return DrainOutcome::TimedOutCancelled;
-            }
-            pump_held_for_drain();
+        // A held write can become pending before it has a submission token.
+        // Waiting for a serial here can start another two-second pay wait or
+        // block on an unrelated submission. Poll the ranges instead. pump()
+        // registers pending writes before retiring their held entries.
+        complete();
+        if HELD_CPU_WRITE_ENTRIES.load(Ordering::Acquire) != 0 {
+            run_ready_if_free();
         }
         if !has_held_cpu_write_overlap(intervals) && pending_cpu_write_token(intervals).is_none() {
             return DrainOutcome::Drained;
@@ -1804,6 +1787,41 @@ mod tests {
         let mut ran_live = false;
         assert!(c.run_if_live(0x2000, 0x2010, || ran_live = true));
         assert!(ran_live);
+    }
+
+    #[test]
+    fn held_drain_does_not_start_a_second_wait_for_pending_writes() {
+        // pump() registers a pending write before assigning its submission token.
+        // Hold that transition open, with no command for the GPU to complete.
+        let base = 0x7100_0000usize;
+        let cancel = Arc::new(CpuWriteCancel::new());
+        let id = record_pending(
+            Vec::new(),
+            vec![PendingCpuWrite {
+                ranges: vec![(base, base + 0x2000)],
+                cancel: Arc::clone(&cancel),
+            }],
+            Vec::new(),
+            u64::MAX,
+        );
+        let overlap = [(base, base + 0x1000)];
+        let adjacent = [(base + 0x1000, base + 0x2000)];
+        complete(); // Keep first-use Metal setup outside the timed section.
+        let start = Instant::now();
+        let outcome = drain_held_cpu_writes_with_timeout(&overlap, Duration::from_millis(20));
+        let elapsed = start.elapsed();
+        let remaining = pending_cpu_write_token(&adjacent);
+        let stale = pending_cpu_write_token(&overlap);
+        finish_pending(&[id]);
+
+        eprintln!("held drain elapsed: {elapsed:?}");
+        assert_eq!(outcome, DrainOutcome::TimedOutCancelled);
+        assert!(cancel.is_cancelled(base, base + 4));
+        assert!(!cancel.is_cancelled(base + 0x1000, base + 0x1004));
+        assert!(remaining.is_some());
+        assert!(stale.is_none());
+        // Allow slow test hosts ample margin while catching the nested 2 s wait.
+        assert!(elapsed < Duration::from_secs(1), "held drain took {elapsed:?}");
     }
 
     #[test]
