@@ -2287,11 +2287,50 @@ pub(crate) fn finished_frame() -> u64 {
 /// Once a frame: releases what went [`GRAVE_FRAMES`] frames or more before
 /// a frame whose submitted work the GPU has run (it runs frames behind:
 /// waiting for all of it to be done, the grave never emptied).
+/// Opt-in cap (`WINMAC_REAP_MAX_PER_FRAME`, default `0` = uncapped): maximum
+/// grave items reaped per frame, with a 50,000-item / 64-frame backstop so
+/// large unmap bursts still drain without unbounded backlog growth.
+fn reap_max_per_frame() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        let v = std::env::var("WINMAC_REAP_MAX_PER_FRAME")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        if v > 0 {
+            tracing::info!(max_items = v, "WINMAC_REAP_MAX_PER_FRAME active");
+        }
+        v
+    })
+}
+
+fn pop_grave_bounded<T>(grave: &mut VecDeque<(u64, T)>, finished: u64, cap: usize) -> Vec<T> {
+    const BACKSTOP_LEN: usize = 50_000;
+    const BACKSTOP_AGE: u64 = 64;
+    let mut popped = Vec::new();
+    while let Some(&(at, _)) = grave.front() {
+        if at + GRAVE_FRAMES > finished {
+            break;
+        }
+        if cap > 0
+            && popped.len() >= cap
+            && grave.len() < BACKSTOP_LEN
+            && finished.saturating_sub(at) < BACKSTOP_AGE
+        {
+            break;
+        }
+        if let Some((_, item)) = grave.pop_front() {
+            popped.push(item);
+        }
+    }
+    popped
+}
+
 pub(crate) fn reap(frame: u64, last_serial: u64) {
     // mac (`WINMAC_METAL_GOVERNOR`): the device's memory, looked at once a frame; past its target the pass runs
     // without waiting for its turn.
     let for_target = super::governor::look(frame);
-    if (frame.is_multiple_of(15) || for_target) && frame > 0 {
+    if (frame.is_multiple_of(15) || for_target || super::texture::evict_again()) && frame > 0 {
         super::texture::evict_unused(frame);
     }
     if (frame.is_multiple_of(30) || for_target) && frame > 0 {
@@ -2311,15 +2350,11 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
     }
     let Some(finished) = finished else { return };
     FINISHED.store(finished, Ordering::Relaxed);
-    let mut popped = Vec::new();
-    {
+    let cap = reap_max_per_frame();
+    let popped = {
         let mut grave = GRAVE.lock().unwrap_or_else(|e| e.into_inner());
-        while grave.front().is_some_and(|&(at, _)| at + GRAVE_FRAMES <= finished) {
-            if let Some((_, item)) = grave.pop_front() {
-                popped.push(item);
-            }
-        }
-    }
+        pop_grave_bounded(&mut grave, finished, cap)
+    };
     if popped.is_empty() {
         return;
     }
@@ -3546,5 +3581,22 @@ mod tests {
         section_pages_used(h, 0x1003_0000, 1);
         assert!(!SECTION_PAGES.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&h));
         assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0x1001, 0x1002]);
+    }
+
+    #[test]
+    fn pop_grave_bounded_respects_cap_and_age_backstop() {
+        let mut grave: VecDeque<(u64, u32)> = (0..5).map(|i| (10, i)).collect();
+        // cap=0 drains all eligible items.
+        assert_eq!(pop_grave_bounded(&mut grave, 20, 0), vec![0, 1, 2, 3, 4]);
+        assert!(grave.is_empty());
+
+        // cap=2 paces recent items.
+        let mut grave: VecDeque<(u64, u32)> = (0..5).map(|i| (10, i)).collect();
+        assert_eq!(pop_grave_bounded(&mut grave, 20, 2), vec![0, 1]);
+        assert_eq!(grave.len(), 3);
+
+        // Items aged >= 64 frames bypass the cap via the backstop.
+        assert_eq!(pop_grave_bounded(&mut grave, 80, 1), vec![2, 3, 4]);
+        assert!(grave.is_empty());
     }
 }

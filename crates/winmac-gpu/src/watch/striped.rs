@@ -221,7 +221,7 @@ fn keep_open_striped(g: &mut Guards, whole: &mut Vec<usize>, hot: &[usize]) -> (
         if let Some(takes) = g.open.get(&p) {
             let next = takes.fetch_add(1, Ordering::Relaxed).saturating_add(1);
             OPEN_COUNTS[2].fetch_add(1, Ordering::Relaxed);
-            if next >= RECHECK {
+            if next >= recheck_takes() {
                 closing.push(p);
                 return true;
             }
@@ -1413,7 +1413,7 @@ impl Tracked {
                     let busy = |p: &usize| g.busy.iter().any(|&(a, b)| (a..b).contains(p));
                     let check_open = hot_k.is_some() && OPEN_PAGES.load(Ordering::Relaxed) > 0;
                     let stays_open = |p: &usize| {
-                        check_open && g.open.get(p).is_some_and(|t| t.load(Ordering::Relaxed) + 1 < RECHECK)
+                        check_open && g.open.get(p).is_some_and(|t| t.load(Ordering::Relaxed) + 1 < recheck_takes())
                     };
                     let chunk_need_start = need_write.len();
                     if !OPENED.load(Ordering::Acquire) {
@@ -1444,7 +1444,7 @@ impl Tracked {
                                 }
                                 let is_hot = hot_idx < all_hot.len() && all_hot[hot_idx] == p;
                                 if let Some(takes) = open_takes
-                                    && takes.load(Ordering::Relaxed) + 1 < RECHECK
+                                    && takes.load(Ordering::Relaxed) + 1 < recheck_takes()
                                 {
                                     takes.fetch_add(1, Ordering::Relaxed);
                                     OPEN_COUNTS[2].fetch_add(1, Ordering::Relaxed);
