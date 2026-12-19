@@ -934,12 +934,40 @@ fn merge_window(work: &VecDeque<SubmitJob>, wider: bool) -> usize {
 }
 
 /// Starts, once, the dedicated Metal submit worker and completion worker.
+fn submit_qos_parse(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
+}
+
+fn submit_qos_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = submit_qos_parse(std::env::var("WINMAC_METAL_SUBMIT_QOS").ok().as_deref());
+        if on {
+            tracing::info!("WINMAC_METAL_SUBMIT_QOS=1: promoting Metal queue workers to USER_INTERACTIVE QoS");
+        }
+        on
+    })
+}
+
+fn promote_queue_thread(name: &str) {
+    if !submit_qos_enabled() {
+        return;
+    }
+    let (ok, qos_err, _, _) = super::bridge::promote_current_thread_qos(false);
+    if ok {
+        tracing::info!(thread = name, "metal: promoted queue worker to USER_INTERACTIVE QoS");
+    } else {
+        tracing::warn!(thread = name, qos_err, "metal: failed to promote queue worker QoS");
+    }
+}
+
 fn workers() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
         let _ = std::thread::Builder::new().name("winmac metal submit".into()).spawn(|| {
             let wider = std::env::var("WINMAC_PACKET_WINDOW").as_deref() == Ok("1");
             let Some(m) = super::metal() else { return };
+            promote_queue_thread("winmac metal submit");
             let mut scratch = Vec::new();
             loop {
                 let job = {
@@ -1125,6 +1153,7 @@ fn workers() {
         });
         let _ = std::thread::Builder::new().name("winmac metal completion".into()).spawn(|| {
             let Some(m) = super::metal() else { return };
+            promote_queue_thread("winmac metal completion");
             loop {
                 let next = {
                     let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
@@ -1248,5 +1277,16 @@ mod tests {
 
         owed.pop_front();
         assert!(can_pay_immediately(&owed, 5, 5));
+    }
+
+    #[test]
+    fn submit_qos_parse_defaults_off_and_accepts_truthy_values() {
+        assert!(!submit_qos_parse(None));
+        assert!(!submit_qos_parse(Some("")));
+        assert!(!submit_qos_parse(Some("0")));
+        assert!(!submit_qos_parse(Some("off")));
+        assert!(submit_qos_parse(Some("1")));
+        assert!(submit_qos_parse(Some(" true ")));
+        assert!(submit_qos_parse(Some("on")));
     }
 }
