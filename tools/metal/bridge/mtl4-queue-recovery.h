@@ -309,6 +309,7 @@ static int mtl4_replace_queue_locked(const char *reason, u64 at_serial, int fata
         [mtl4_retired_queues addObject:mtl4_queue];
     }
     mtl4_queue = new_q;
+    mtl4_capture_scope_bind(new_q);
     uint32_t new_gen = atomic_fetch_add_explicit(&mtl4_queue_gen, 1, memory_order_acq_rel) + 1;
     mtl4_fence = nf;
     mtl4_rfence = nrf;
