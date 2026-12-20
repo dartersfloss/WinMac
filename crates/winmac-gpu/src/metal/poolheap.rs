@@ -303,6 +303,35 @@ fn skipped(desc: &ResourceDesc) -> bool {
         || bits & 16 != 0 && desc.width >= 3840
 }
 
+fn fg_pass_capture_value_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
+/// `WINMAC_METALFX_FG_PASS_CAPTURE=1` (matches `fg-pass-capture.h`): keep
+/// single-sample 2D internal depth (`Depth32Float*`) and motion (`RG16Float`)
+/// render targets out of the placement heap so mid-frame `UNORDERED` compute
+/// UAV writes cannot alias-overwrite them before the pre-overwrite snapshot.
+fn fg_pass_capture_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| fg_pass_capture_value_on(std::env::var_os("WINMAC_METALFX_FG_PASS_CAPTURE").as_deref()))
+}
+
+fn fg_pass_capture_exempt(args: &TextureArgs) -> bool {
+    args.kind == super::texture::kind::TWO
+        && args.samples.max(1) == 1
+        && args.layers.max(1) == 1
+        && args.depth.max(1) == 1
+        && args.width >= 640
+        && args.height >= 360
+        && args.usage & 4 != 0
+        && matches!(
+            args.format,
+            super::format::mtl::RG16_FLOAT
+                | super::format::mtl::DEPTH32_FLOAT
+                | super::format::mtl::DEPTH32_FLOAT_STENCIL8
+        )
+}
+
 /// A reservation's layout.
 struct Layout {
     range: (usize, usize),
@@ -419,7 +448,7 @@ fn args_for(desc: &ResourceDesc) -> Option<(TextureArgs, bool)> {
 /// ([`stale`]). `None`: it is made with memory of its own.
 pub(crate) fn place(memory: usize, args: &TextureArgs) -> Option<(Arc<PoolHeap>, u64, u64)> {
     let range = range_of(memory)?;
-    if !share() {
+    if !share() || (fg_pass_capture_on() && fg_pass_capture_exempt(args)) {
         return None;
     }
     let m = super::metal()?;
@@ -493,7 +522,7 @@ fn lay_out(
     let mut shapes: Vec<[u64; 8]> = Vec::new();
     for (&address, member) in known.range(range.0..range.1) {
         let Some((args, true)) = args_for(&member.desc) else { continue };
-        if skipped(&member.desc) {
+        if skipped(&member.desc) || (fg_pass_capture_on() && fg_pass_capture_exempt(&args)) {
             continue;
         }
         let Some((size, align)) = m.heap_texture_size(&args) else { continue };
@@ -897,5 +926,54 @@ mod tests {
     #[test]
     fn the_pool_is_the_reservation_with_its_three_arguments() {
         assert_eq!(POOL, (0x2040_2000, 0x23, 0x2404));
+    }
+
+    #[test]
+    fn fg_pass_capture_value_only_enables_on_exact_one() {
+        use std::ffi::OsStr;
+        assert!(fg_pass_capture_value_on(Some(OsStr::new("1"))));
+        for off in [None, Some(""), Some("0"), Some("2"), Some("true")] {
+            assert!(!fg_pass_capture_value_on(off.map(OsStr::new)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn fg_pass_capture_exempts_only_single_sample_2d_depth_and_motion_targets() {
+        use super::super::format::mtl;
+        use super::super::texture::kind;
+
+        let base = TextureArgs {
+            kind: kind::TWO,
+            format: mtl::RG16_FLOAT,
+            width: 1706,
+            height: 960,
+            depth: 1,
+            layers: 1,
+            levels: 1,
+            samples: 1,
+            usage: 1 | 4 | 0x10,
+            storage: 2,
+            ..Default::default()
+        };
+        assert!(fg_pass_capture_exempt(&base));
+        assert!(fg_pass_capture_exempt(&TextureArgs { format: mtl::DEPTH32_FLOAT, ..base }));
+        assert!(fg_pass_capture_exempt(&TextureArgs { format: mtl::DEPTH32_FLOAT_STENCIL8, ..base }));
+        assert!(fg_pass_capture_exempt(&TextureArgs { width: 640, height: 360, ..base }));
+        // Render target that also carries ShaderWrite (UNORDERED) is still exempted.
+        assert!(fg_pass_capture_exempt(&TextureArgs { usage: 1 | 2 | 4 | 0x10, ..base }));
+
+        // Below pass-capture minimum size stays in the alias pool.
+        assert!(!fg_pass_capture_exempt(&TextureArgs { width: 639, height: 360, ..base }));
+        assert!(!fg_pass_capture_exempt(&TextureArgs { width: 640, height: 359, ..base }));
+        // Pure-UAV compute scratch without RenderTarget usage stays in the alias pool.
+        assert!(!fg_pass_capture_exempt(&TextureArgs { usage: 1 | 2 | 0x10, ..base }));
+        // Other color/depth formats stay in the alias pool.
+        for fmt in [mtl::RGBA8_UNORM, mtl::RGBA16_FLOAT, mtl::RG32_FLOAT, mtl::DEPTH16_UNORM] {
+            assert!(!fg_pass_capture_exempt(&TextureArgs { format: fmt, ..base }), "fmt={fmt}");
+        }
+        // Multisampled, layered, array, or 3D textures stay in the alias pool.
+        assert!(!fg_pass_capture_exempt(&TextureArgs { samples: 4, kind: kind::TWO_MULTISAMPLE, ..base }));
+        assert!(!fg_pass_capture_exempt(&TextureArgs { layers: 2, kind: kind::TWO_ARRAY, ..base }));
+        assert!(!fg_pass_capture_exempt(&TextureArgs { depth: 2, kind: kind::THREE, ..base }));
     }
 }
