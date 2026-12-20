@@ -2077,6 +2077,31 @@ impl Tracked {
         set_dirty(self.changed.2, !changed.is_empty());
     }
 
+    /// Returns the changed byte runs of `[from, to)` without re-guarding the
+    /// pages or removing them from `changed`, so intra-frame writes to already
+    /// opened pages do not re-trigger write faults until frame-end.
+    pub(crate) fn take_deferred(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        let (from, to) = (from.max(self.start), to.min(self.end));
+        if from >= to {
+            return Vec::new();
+        }
+        if OPENED.load(Ordering::Acquire) && HOLDING_DEPTH.with(|d| d.get() == 0) {
+            drop(guards());
+        }
+        let pages: Vec<usize> = {
+            #[cfg(feature = "diagnostics")]
+            let waited = Timed(std::time::Instant::now(), crate::copystat::C::GuardWaitUs);
+            let changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(feature = "diagnostics")]
+            drop(waited);
+            changed.range(from / PAGE..to.div_ceil(PAGE)).copied().collect()
+        };
+        if pages.is_empty() {
+            return Vec::new();
+        }
+        split_runs(&pages, from, to, &[]).0
+    }
+
     /// [`Tracked::take`], the runs on pages with nothing mapped apart: they
     /// read as zeros, with no copy to try (each such page cost a dozen
     /// failing kernel reads, 7-30 ms a frame in run perf4).
@@ -2940,10 +2965,14 @@ impl RuntimeRegions {
 /// guarded.
 fn changed(g: &mut Guards, first: usize, last: usize, save: bool) -> bool {
     let guarded = g.protected.any(first, last);
-    let others: Vec<usize> = g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
     #[cfg(feature = "diagnostics")]
     {
-        let held = others.iter().filter(|p| g.holders.contains_key(p)).count();
+        let held = g
+            .alias_of
+            .range(first..last)
+            .flat_map(|(_, o)| o.iter())
+            .filter(|p| g.holders.contains_key(p))
+            .count();
         crate::copystat::add(crate::copystat::C::AliasMarks, held as u64);
     }
     // Every page's bytes are saved before any is opened: once a page is
@@ -2954,8 +2983,10 @@ fn changed(g: &mut Guards, first: usize, last: usize, save: bool) -> bool {
     // nothing writes through them now, and opening them only made the next
     // take guard them again, one Wine call each (two thirds of all
     // protection changes in one world measured).
-    for page in others {
-        mark_changed(g, page, page + 1, save);
+    for (_, aliases) in g.alias_of.range(first..last) {
+        for &page in aliases {
+            mark_changed(g, page, page + 1, save);
+        }
     }
     open_guarded(g, first, last);
     guarded
@@ -2981,7 +3012,7 @@ fn open_guarded(g: &mut Guards, first: usize, last: usize) {
 /// Marks `[first, last)` changed in the trackers holding its pages,
 /// leaving their protection as it is. With `save`, before the write lands:
 /// trackers armed for a page they had taken keep its bytes.
-fn mark_changed(g: &mut Guards, first: usize, last: usize, save: bool) {
+fn mark_changed(g: &Guards, first: usize, last: usize, save: bool) {
     // mac (E2c of flights): whether a tracker other than a buffer copy's
     // (a texture's staging) was marked ([`texture_marks`]).
     let mut texture = false;
@@ -3177,16 +3208,23 @@ pub(crate) fn notify_written(at: usize, len: usize) -> usize {
     if crate::nmt_copies::locks() && !held(&*guards_read()) {
         return 0;
     }
-    let mut g = guards();
+    let g = guards();
     if !held(&*g) {
         return 0;
     }
-    let others: Vec<usize> = g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
-    let marked = g.holders.range(first..last).count() + others.iter().filter(|p| g.holders.contains_key(p)).count();
+    let alias_marked = g
+        .alias_of
+        .range(first..last)
+        .flat_map(|(_, o)| o.iter())
+        .filter(|p| g.holders.contains_key(p))
+        .count();
+    let marked = g.holders.range(first..last).count() + alias_marked;
     let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Gpu);
-    mark_changed(&mut g, first, last, false);
-    for page in others {
-        mark_changed(&mut g, page, page + 1, false);
+    mark_changed(&g, first, last, false);
+    for (_, aliases) in g.alias_of.range(first..last) {
+        for &page in aliases {
+            mark_changed(&g, page, page + 1, false);
+        }
     }
     marked
 }
@@ -3200,13 +3238,17 @@ pub(crate) fn notify_written(at: usize, len: usize) -> usize {
 /// shaders' writes never reach them (marked, textures over withheld ranges
 /// were uploaded again for nothing: 19 % of the uploads, run evict3).
 pub(crate) fn retake(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     // Marks only the trackers' own sets, under their own locks.
     let g = guards_read();
-    let others: Vec<usize> = g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
     mark_copies(&g, first, last);
-    for page in others {
-        mark_copies(&g, page, page + 1);
+    for (_, aliases) in g.alias_of.range(first..last) {
+        for &page in aliases {
+            mark_copies(&g, page, page + 1);
+        }
     }
 }
 
@@ -5417,5 +5459,23 @@ pub(crate) mod tests {
         assert!(!bits.contains(&PAGE_LIMIT));
         assert!(!bits.remove(&PAGE_LIMIT));
         assert!(!bits.any(PAGE_LIMIT, usize::MAX));
+    }
+
+    #[test]
+    fn take_deferred_reads_dirty_runs_without_clearing_or_reguarding() {
+        let base = pool(2);
+        let t = track(base, 2 * PAGE, true).expect("allocation is tracked");
+        assert_eq!(t.take_deferred(base, base + 2 * PAGE), [(base, base + 2 * PAGE)]);
+        // Still dirty and not yet cleared by take_deferred.
+        assert!(!t.clean());
+        assert_eq!(t.take_deferred(base, base + PAGE), [(base, base + PAGE)]);
+        assert!(!t.clean());
+        // Full take clears changed pages and returns them once.
+        assert_eq!(t.take(base, base + 2 * PAGE), [(base, base + 2 * PAGE)]);
+        assert!(t.clean());
+        assert!(t.take_deferred(base, base + 2 * PAGE).is_empty());
+        Tracked::drop_many(vec![t]);
+        // SAFETY: our reservation from `pool(2)`.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 }

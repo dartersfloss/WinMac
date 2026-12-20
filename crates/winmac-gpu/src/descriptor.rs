@@ -83,6 +83,137 @@ pub(crate) struct Heap {
     /// copies descriptors into it itself, as bytes (`sync_heaps`).
     #[cfg(windows)]
     written: Option<crate::watch::Tracked>,
+    /// Per-heap frame-end guard deferral state (`WINMAC_HEAP_DEFER_GUARD`).
+    #[cfg(windows)]
+    defer_sync: std::sync::Mutex<DeferState>,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct DeferState {
+    last_guarded_frame: Option<u64>,
+    deferred_submits: u32,
+}
+
+#[cfg(any(windows, test))]
+const DEFAULT_DEFER_MAX_SUBMITS: u32 = 64;
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeferConfig {
+    enabled: bool,
+    max_submits: u32,
+}
+
+#[cfg(any(windows, test))]
+fn parse_defer_guard(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+#[cfg(any(windows, test))]
+fn parse_defer_max_submits(value: Option<&str>) -> u32 {
+    value
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(DEFAULT_DEFER_MAX_SUBMITS)
+}
+
+#[cfg(any(windows, test))]
+fn should_defer_guard(state: &DeferState, defer: DeferConfig, cur_frame: u64) -> bool {
+    defer.enabled && state.last_guarded_frame == Some(cur_frame) && state.deferred_submits < defer.max_submits
+}
+
+#[cfg(windows)]
+fn heap_defer_config() -> DeferConfig {
+    static CONFIG: std::sync::OnceLock<DeferConfig> = std::sync::OnceLock::new();
+    *CONFIG.get_or_init(|| {
+        let enabled = parse_defer_guard(std::env::var("WINMAC_HEAP_DEFER_GUARD").ok().as_deref());
+        let max_submits = parse_defer_max_submits(
+            std::env::var("WINMAC_HEAP_DEFER_MAX_SUBMITS").ok().as_deref(),
+        );
+        if enabled {
+            tracing::info!(
+                max_submits,
+                "WINMAC_HEAP_DEFER_GUARD=1: deferring descriptor-heap re-guarding until frame rollover"
+            );
+        }
+        DeferConfig { enabled, max_submits }
+    })
+}
+
+#[cfg(windows)]
+fn sync_metal_written(
+    heap: &Heap,
+    twin: &metal::MetalHeap,
+    written: &crate::watch::Tracked,
+    step: u64,
+    defer: DeferConfig,
+    cur_frame: u64,
+) {
+    let start = heap.start;
+    let runs = if !defer.enabled {
+        if written.clean() {
+            return;
+        }
+        written.take(start as usize, usize::MAX)
+    } else {
+        let mut state = heap.defer_sync.lock().unwrap_or_else(|e| e.into_inner());
+        if written.clean() {
+            if state.last_guarded_frame.is_some() && state.last_guarded_frame != Some(cur_frame) {
+                state.last_guarded_frame = Some(cur_frame);
+                state.deferred_submits = 0;
+            }
+            return;
+        }
+        let use_deferred = should_defer_guard(&state, defer, cur_frame);
+        let runs = if use_deferred {
+            written.take_deferred(start as usize, usize::MAX)
+        } else {
+            written.take(start as usize, usize::MAX)
+        };
+        if use_deferred {
+            state.deferred_submits = state.deferred_submits.saturating_add(1);
+        } else {
+            state.last_guarded_frame = Some(cur_frame);
+            state.deferred_submits = 0;
+        }
+        runs
+    };
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    let mut reg_end = 0u64;
+    let mut reg_ok = false;
+    for (from, to) in runs {
+        let (from, to) = (from as u64, to as u64);
+        let mut at = from;
+        while at < to {
+            if at >= reg_end {
+                let (rend, ok) = crate::host::source_region(at as usize);
+                reg_end = rend as u64;
+                reg_ok = ok;
+            }
+            let seg_end = reg_end.min(to);
+            if reg_ok {
+                let first = (at.max(start) - start) / step;
+                let last = (seg_end.saturating_sub(start))
+                    .div_ceil(step)
+                    .min(u64::from(heap.desc.count));
+                if first < last {
+                    let mut c = first as u32;
+                    let end_u = last as u32;
+                    while c < end_u {
+                        let next = (c + 2048).min(end_u);
+                        ranges.push((c, next));
+                        c = next;
+                    }
+                }
+            }
+            at = seg_end.max(at + 1);
+        }
+    }
+    if ranges.len() >= 4 {
+        twin.sync_batches(&ranges, start, step);
+    } else if !ranges.is_empty() {
+        twin.sync_ranges(&ranges, start, step);
+    }
 }
 
 #[cfg(windows)]
@@ -451,44 +582,8 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                     }
                 }
                 let need_written = told != reports::Told::Use;
-                if need_written && let Some(written) = &heap.written && !written.clean() {
-                    let runs = written.take(start as usize, usize::MAX);
-                    let mut ranges: Vec<(u32, u32)> = Vec::new();
-                    let mut reg_end = 0u64;
-                    let mut reg_ok = false;
-                    for (from, to) in runs {
-                        let (from, to) = (from as u64, to as u64);
-                        let mut at = from;
-                        while at < to {
-                            if at >= reg_end {
-                                let (rend, ok) = crate::host::source_region(at as usize);
-                                reg_end = rend as u64;
-                                reg_ok = ok;
-                            }
-                            let seg_end = reg_end.min(to);
-                            if reg_ok {
-                                let first = (at.max(start) - start) / step;
-                                let last = (seg_end.saturating_sub(start))
-                                    .div_ceil(step)
-                                    .min(u64::from(heap.desc.count));
-                                if first < last {
-                                    let mut c = first as u32;
-                                    let end_u = last as u32;
-                                    while c < end_u {
-                                        let next = (c + 2048).min(end_u);
-                                        ranges.push((c, next));
-                                        c = next;
-                                    }
-                                }
-                            }
-                            at = seg_end.max(at + 1);
-                        }
-                    }
-                    if ranges.len() >= 4 {
-                        twin.sync_batches(&ranges, start, step);
-                    } else if !ranges.is_empty() {
-                        twin.sync_ranges(&ranges, start, step);
-                    }
+                if need_written && let Some(written) = &heap.written {
+                    sync_metal_written(heap, twin, written, step, heap_defer_config(), crate::queue::presented());
                 }
                 twin.sync_forgotten(start, step);
                 if told != reports::Told::Use && heap.written.is_none() && twin.scan_due(crate::frame::current()) {
@@ -2051,6 +2146,8 @@ pub(crate) extern "system" fn create_heap(
             && !(crate::metal::on() && desc.kind == VIEWS_KIND && reports::mode() == reports::Mode::Use))
             .then(|| crate::watch::track_heap(start as usize, size as usize, true))
             .flatten(),
+        #[cfg(windows)]
+        defer_sync: std::sync::Mutex::new(DeferState::default()),
     });
     #[cfg(windows)]
     if placed && visible && crate::nmt_pages::heaps() {
@@ -2663,5 +2760,40 @@ pub(crate) mod tests {
             assert_eq!(index.remove(&v), Some(n as u32));
             assert_eq!(index.get(&v), None);
         }
+    }
+
+    #[test]
+    fn defer_guard_switch_parses_strictly_one() {
+        assert!(!parse_defer_guard(None));
+        assert!(!parse_defer_guard(Some("")));
+        assert!(!parse_defer_guard(Some("0")));
+        assert!(!parse_defer_guard(Some("true")));
+        assert!(!parse_defer_guard(Some("2")));
+        assert!(parse_defer_guard(Some("1")));
+        assert!(parse_defer_guard(Some(" 1 ")));
+    }
+
+    #[test]
+    fn defer_max_submits_parses_with_default_64() {
+        assert_eq!(parse_defer_max_submits(None), 64);
+        assert_eq!(parse_defer_max_submits(Some("not-a-number")), 64);
+        assert_eq!(parse_defer_max_submits(Some("0")), 0);
+        assert_eq!(parse_defer_max_submits(Some(" 16 ")), 16);
+    }
+
+    #[test]
+    fn defer_state_defers_within_frame_until_cap_and_resets_on_rollover() {
+        let off = DeferConfig { enabled: false, max_submits: 2 };
+        let on = DeferConfig { enabled: true, max_submits: 2 };
+        let mut st = DeferState::default();
+        assert!(!should_defer_guard(&st, off, 10));
+        assert!(!should_defer_guard(&st, on, 10));
+        st.last_guarded_frame = Some(10);
+        assert!(should_defer_guard(&st, on, 10));
+        st.deferred_submits = 1;
+        assert!(should_defer_guard(&st, on, 10));
+        st.deferred_submits = 2;
+        assert!(!should_defer_guard(&st, on, 10));
+        assert!(!should_defer_guard(&st, on, 11));
     }
 }
