@@ -2454,7 +2454,8 @@ pub(crate) fn wait_for_gpu() -> bool {
 /// `false` if the GPU wait bailed early on an error state or `wait_paid`
 /// timed out.
 pub(crate) fn wait_for_serial(token: u64) -> bool {
-    if super::queue::token_paid(token) {
+    let drain_cpu = super::queue::cpu_write_drain_on();
+    if drain_cpu && super::queue::token_paid(token) {
         return true;
     }
     let mut gpu_done = true;
@@ -2503,8 +2504,11 @@ pub(crate) fn wait_for_serial(token: u64) -> bool {
         }
         super::queue::advance_finished_tokens();
     }
-    let paid = super::queue::wait_paid(token);
-    gpu_done && paid
+    if drain_cpu {
+        gpu_done && super::queue::wait_paid(token)
+    } else {
+        gpu_done
+    }
 }
 
 #[derive(Default)]
@@ -2595,7 +2599,7 @@ fn drain_overlapping_cpu_writes(
 }
 
 pub(crate) fn drain_cpu_writes(at: usize, len: usize) -> super::queue::DrainOutcome {
-    if super::metal().is_none() || at == 0 || len == 0 {
+    if !super::queue::cpu_write_drain_on() || super::metal().is_none() || at == 0 || len == 0 {
         return super::queue::DrainOutcome::Drained;
     }
     let interval = [(at, at.saturating_add(len))];
@@ -2613,14 +2617,21 @@ pub(crate) fn unwrap(at: usize, len: usize) -> super::queue::DrainOutcome {
     if super::metal().is_none() {
         return super::queue::DrainOutcome::Drained;
     }
+    let drain_cpu = super::queue::cpu_write_drain_on();
     let (removed, eff_len, cpu_write_token, held_overlap) = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         let eff_len = if len == 0 { whole(&map, at) } else { len };
         let removed = remove_in(&mut map, at, eff_len);
-        let interval = [(at, at.saturating_add(eff_len.max(1)))];
-        let tok = super::queue::pending_cpu_write_token(&interval);
-        let held = super::queue::has_held_cpu_write_overlap(&interval);
+        let (tok, held) = if drain_cpu {
+            let interval = [(at, at.saturating_add(eff_len.max(1)))];
+            (
+                super::queue::pending_cpu_write_token(&interval),
+                super::queue::has_held_cpu_write_overlap(&interval),
+            )
+        } else {
+            (None, false)
+        };
         (removed, eff_len, tok, held)
     };
     let waited_all = removed.needs_wait;
@@ -2632,6 +2643,9 @@ pub(crate) fn unwrap(at: usize, len: usize) -> super::queue::DrainOutcome {
     } else {
         true
     };
+    if !drain_cpu {
+        return super::queue::DrainOutcome::Drained;
+    }
     let interval = [(at, at.saturating_add(eff_len.max(1)))];
     drain_overlapping_cpu_writes(&interval, cpu_write_token, held_overlap, waited_all, waited_all_ok)
 }
@@ -2640,23 +2654,34 @@ pub(crate) fn unwrap(at: usize, len: usize) -> super::queue::DrainOutcome {
 /// its backing `MetalPhysicalHeap` buffer stays live and resident until freed,
 /// page-table ids are deferred until in-flight work finishes, and the caller
 /// records the returned serial so any later reuse of the same physical page
-/// waits only if that serial is still running. Any overlapping CPU completion
-/// writes are still drained (or cancelled on timeout) before returning.
+/// waits only if that serial is still running. When `WINMAC_CPU_WRITE_DRAIN=1`,
+/// overlapping CPU completion writes are also drained (or cancelled on timeout)
+/// before returning.
 pub(crate) fn unwrap_deferred(at: usize, len: usize) -> (Option<u64>, super::queue::DrainOutcome) {
     if super::metal().is_none() {
         return (None, super::queue::DrainOutcome::Drained);
     }
+    let drain_cpu = super::queue::cpu_write_drain_on();
     let (removed, eff_len, cpu_write_token, held_overlap) = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         let eff_len = if len == 0 { whole(&map, at) } else { len };
         let removed = remove_in(&mut map, at, eff_len);
-        let interval = [(at, at.saturating_add(eff_len.max(1)))];
-        let tok = super::queue::pending_cpu_write_token(&interval);
-        let held = super::queue::has_held_cpu_write_overlap(&interval);
+        let (tok, held) = if drain_cpu {
+            let interval = [(at, at.saturating_add(eff_len.max(1)))];
+            (
+                super::queue::pending_cpu_write_token(&interval),
+                super::queue::has_held_cpu_write_overlap(&interval),
+            )
+        } else {
+            (None, false)
+        };
         (removed, eff_len, tok, held)
     };
     let serial = finish_deferred(removed);
+    if !drain_cpu {
+        return (serial, super::queue::DrainOutcome::Drained);
+    }
     let interval = [(at, at.saturating_add(eff_len.max(1)))];
     let outcome = drain_overlapping_cpu_writes(&interval, cpu_write_token, held_overlap, false, true);
     (serial, outcome)
@@ -2717,17 +2742,31 @@ pub(crate) fn unwrap_deferred_batch(ranges: &[(usize, usize)]) -> (Option<u64>, 
     if ranges.is_empty() || super::metal().is_none() {
         return (None, super::queue::DrainOutcome::Drained);
     }
+    let drain_cpu = super::queue::cpu_write_drain_on();
     let runs = coalesce_ranges(ranges);
-    let intervals: Vec<(usize, usize)> = runs.iter().map(|&(at, len)| (at, at.saturating_add(len))).collect();
+    let intervals: Vec<(usize, usize)> = if drain_cpu {
+        runs.iter().map(|&(at, len)| (at, at.saturating_add(len))).collect()
+    } else {
+        Vec::new()
+    };
     let (removed, cpu_write_token, held_overlap) = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         let removed = remove_ranges_in(&mut map, &runs);
-        let tok = super::queue::pending_cpu_write_token(&intervals);
-        let held = super::queue::has_held_cpu_write_overlap(&intervals);
+        let (tok, held) = if drain_cpu {
+            (
+                super::queue::pending_cpu_write_token(&intervals),
+                super::queue::has_held_cpu_write_overlap(&intervals),
+            )
+        } else {
+            (None, false)
+        };
         (removed, tok, held)
     };
     let serial = finish_deferred(removed);
+    if !drain_cpu {
+        return (serial, super::queue::DrainOutcome::Drained);
+    }
     let outcome = drain_overlapping_cpu_writes(&intervals, cpu_write_token, held_overlap, false, true);
     (serial, outcome)
 }

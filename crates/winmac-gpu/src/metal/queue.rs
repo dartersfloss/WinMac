@@ -25,6 +25,19 @@ use crate::queue::Written;
 mod packets;
 use packets::Packet;
 
+/// Opt-in `WINMAC_CPU_WRITE_DRAIN=1` (off by default): track and drain/cancel
+/// overlapping pending and held Metal CPU completion writes before unmap/remap.
+pub(crate) fn cpu_write_drain_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_CPU_WRITE_DRAIN");
+        if on {
+            tracing::info!("WINMAC_CPU_WRITE_DRAIN=1: draining/cancelling overlapping Metal CPU completion writes before unmap/remap");
+        }
+        on
+    })
+}
+
 /// Outcome of draining CPU-side completion writes targeting an unmapped/remapped VA range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DrainOutcome {
@@ -154,6 +167,9 @@ struct HeldSegment {
 
 impl HeldSegment {
     fn new(segment: Arc<Segment>) -> Self {
+        if !cpu_write_drain_on() {
+            return Self { segment, held_cpu_id: 0, cpu_cancel: None };
+        }
         let mut ranges = Vec::new();
         segment.cpu_write_ranges(&mut ranges);
         if ranges.is_empty() {
@@ -852,7 +868,9 @@ fn enqueue_submit(mut job: SubmitJob) {
         SubmitJob::Batch { seq, owed, .. } => {
             *seq = ENQUEUED_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
             owed.max_seq = *seq;
-            set_pending_seq(&owed.pending_ids, *seq);
+            if cpu_write_drain_on() {
+                set_pending_seq(&owed.pending_ids, *seq);
+            }
         }
         SubmitJob::Uploads { seq, .. } => {
             *seq = ENQUEUED_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
@@ -938,7 +956,9 @@ fn pay(owed: Owed) {
         crate::fence::set(fence as This, value);
     }
     finish_pending(&owed.pending_ids);
-    advance_paid_seq(owed.max_seq);
+    if cpu_write_drain_on() {
+        advance_paid_seq(owed.max_seq);
+    }
 }
 
 /// Runs what may run, queueing ready batches to the async Metal submit worker:
@@ -1873,5 +1893,16 @@ mod tests {
         // Clean up test entries.
         finish_held_cpu_writes(&[held_id]);
         finish_pending(&[pend_id]);
+    }
+
+    #[test]
+    fn cpu_write_drain_defaults_off_and_skips_held_registration() {
+        if std::env::var_os("WINMAC_CPU_WRITE_DRAIN").is_none() {
+            assert!(!cpu_write_drain_on());
+            let seg = Arc::new(Segment::default());
+            let hs = HeldSegment::new(seg);
+            assert_eq!(hs.held_cpu_id, 0);
+            assert!(hs.cpu_cancel.is_none());
+        }
     }
 }
