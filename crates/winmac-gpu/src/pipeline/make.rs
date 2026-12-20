@@ -336,7 +336,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         log("used", &p.key, String::new);
     }
     if p.made.get().is_none() {
-        start(p, true);
+        start(p, PRIO_DRAW);
         wait(p, crate::frame::current());
         if p.made.get().is_none() {
             PENDING_SKIPS.fetch_add(1, Ordering::Relaxed);
@@ -356,7 +356,7 @@ pub(crate) fn ready_metal(p: &Arc<Pending>) -> Option<&super::metal::MetalPipeli
 pub(crate) fn begin(p: &Arc<Pending>) {
     p.early.store(false, Ordering::Relaxed);
     if !p.shaders.is_empty() {
-        start(p, false);
+        start(p, PRIO_SPECULATIVE);
     }
 }
 
@@ -369,16 +369,23 @@ pub(crate) fn state(p: &Pending) -> Option<bool> {
     p.made.get().map(Option::is_some)
 }
 
-/// Queues `p` for the workers: once, and once more ahead of the early
-/// starts if a draw waits for it (`now`) while it is still queued.
-fn start(p: &Arc<Pending>, now: bool) {
-    if let Some(now) = enqueue(p, now) {
-        queue(p.clone(), now);
+/// Queue priority tiers: live draws first, proven earlier-run starts second,
+/// background/speculative starts last.
+const PRIO_DRAW: usize = 0;
+const PRIO_EARLY: usize = 1;
+const PRIO_SPECULATIVE: usize = 2;
+
+/// Queues `p` for the workers at tier `prio`: once, and once more at
+/// [`PRIO_DRAW`] if a draw waits for it while it is still queued.
+fn start(p: &Arc<Pending>, prio: usize) {
+    if let Some(tier) = enqueue(p, prio) {
+        queue(p.clone(), tier);
     }
 }
 
-/// Which queue `p` goes into now (true: the one draws wait for), if any.
-fn enqueue(p: &Pending, now: bool) -> Option<bool> {
+/// Which queue tier `p` goes into now, if any.
+fn enqueue(p: &Pending, prio: usize) -> Option<usize> {
+    let now = prio == PRIO_DRAW;
     let first = !p.queued.swap(true, Ordering::Relaxed);
     if first {
         PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
@@ -387,7 +394,13 @@ fn enqueue(p: &Pending, now: bool) -> Option<bool> {
         }
     }
     let ahead = now && !p.now.swap(true, Ordering::Relaxed);
-    (first || ahead && !p.taken.load(Ordering::Relaxed)).then_some(ahead)
+    if ahead && !p.taken.load(Ordering::Relaxed) {
+        Some(PRIO_DRAW)
+    } else if first {
+        Some(prio)
+    } else {
+        None
+    }
 }
 
 /// At the title's creation of a pipeline: starts it at once if an earlier
@@ -397,7 +410,7 @@ pub(crate) fn early(p: &Arc<Pending>) {
     if p.made.get().is_none() && !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         p.early.store(true, Ordering::Relaxed);
-        start(p, false);
+        start(p, PRIO_EARLY);
     }
 }
 
@@ -418,7 +431,7 @@ fn left_for_draw(p: &Arc<Pending>) {
     p.taken.store(false, Ordering::Relaxed);
     p.queued.store(false, Ordering::Relaxed);
     if p.now.swap(false, Ordering::Relaxed) {
-        start(p, true);
+        start(p, PRIO_DRAW);
     }
 }
 
@@ -491,17 +504,119 @@ fn wait_long(p: &Pending) -> bool {
     true
 }
 
-/// Pipelines for the workers: those draws wait for, then those started
-/// early. The second pair is the screen passes' (see [`screen`]).
-type Queues = (Mutex<[VecDeque<Arc<Pending>>; 2]>, Condvar);
+/// Pipelines for the workers: live draws (`PRIO_DRAW`), proven earlier-run
+/// starts (`PRIO_EARLY`), then speculative starts (`PRIO_SPECULATIVE`).
+/// The second set is the screen passes' (see [`screen`]).
+type Queues = (Mutex<[VecDeque<Arc<Pending>>; 3]>, Condvar);
 static QUEUES: [Queues; 2] = [
-    (Mutex::new([VecDeque::new(), VecDeque::new()]), Condvar::new()),
-    (Mutex::new([VecDeque::new(), VecDeque::new()]), Condvar::new()),
+    (Mutex::new([VecDeque::new(), VecDeque::new(), VecDeque::new()]), Condvar::new()),
+    (Mutex::new([VecDeque::new(), VecDeque::new(), VecDeque::new()]), Condvar::new()),
 ];
+
+/// Pops the highest-priority queued pipeline across the 3 tiers.
+fn pop_next(queues: &mut [VecDeque<Arc<Pending>>; 3]) -> Option<Arc<Pending>> {
+    queues.iter_mut().find_map(VecDeque::pop_front)
+}
+
+/// Frame threshold past initial world loading after which live compile
+/// throttling may latch once the queue drains.
+const LIVE_QOS_FRAME: u64 = 1200;
+
+/// macOS `QOS_CLASS_UTILITY` (0x11): steers background pipeline workers onto
+/// efficiency cores during live gameplay so P-cores stay free for the frame.
+const QOS_CLASS_UTILITY: u32 = 0x11;
+
+/// `WINMAC_LIVE_COMPILE_SLOTS=<n>`: opt-in cap on concurrent non-screen Metal
+/// pipeline compiles once live gameplay starts (`0` / unset = uncapped;
+/// non-zero clamped to `1..=16`).
+fn live_compile_slots() -> usize {
+    static SLOTS: OnceLock<usize> = OnceLock::new();
+    *SLOTS.get_or_init(|| {
+        std::env::var("WINMAC_LIVE_COMPILE_SLOTS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map_or(0, |n| if n == 0 { 0 } else { n.clamp(1, 16) })
+    })
+}
+
+/// `WINMAC_LIVE_COMPILE_QOS=1`: opt-in lowering of non-screen Metal pipeline
+/// workers to macOS `QOS_CLASS_UTILITY` once live gameplay starts.
+fn live_compile_qos_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("WINMAC_LIVE_COMPILE_QOS"))
+}
+
+/// One-way latch predicate for entering live compile throttling: once initial
+/// loading has settled (`frame >= LIVE_QOS_FRAME` and `waiting <= 2`), stays
+/// latched through subsequent streaming bursts.
+fn should_enter_live_throttle(already_live: bool, frame: u64, waiting: u64) -> bool {
+    already_live || (frame >= LIVE_QOS_FRAME && waiting <= 2)
+}
+
+static LIVE_THROTTLE: AtomicBool = AtomicBool::new(false);
+
+fn live_throttle_active(frame: u64, waiting: u64) -> bool {
+    if LIVE_THROTTLE.load(Ordering::Relaxed) {
+        return true;
+    }
+    if should_enter_live_throttle(false, frame, waiting) {
+        if !LIVE_THROTTLE.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                frame,
+                waiting,
+                slots = live_compile_slots(),
+                qos = live_compile_qos_on(),
+                "entered live pipeline compile throttle"
+            );
+        }
+        return true;
+    }
+    false
+}
+
+/// Counting semaphore bounding concurrent live Metal pipeline compiles.
+struct LiveSem {
+    state: Mutex<usize>,
+    cvar: Condvar,
+}
+
+struct LivePermit<'a>(&'a LiveSem);
+
+impl LiveSem {
+    fn new(permits: usize) -> Self {
+        Self { state: Mutex::new(permits), cvar: Condvar::new() }
+    }
+
+    fn acquire(&self) -> LivePermit<'_> {
+        let mut avail = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while *avail == 0 {
+            avail = self.cvar.wait(avail).unwrap_or_else(|e| e.into_inner());
+        }
+        *avail -= 1;
+        LivePermit(self)
+    }
+}
+
+impl Drop for LivePermit<'_> {
+    fn drop(&mut self) {
+        let mut avail = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        *avail += 1;
+        self.0.cvar.notify_one();
+    }
+}
+
+fn live_sem() -> Option<&'static LiveSem> {
+    static SEM: OnceLock<Option<LiveSem>> = OnceLock::new();
+    SEM.get_or_init(|| {
+        let slots = live_compile_slots();
+        (slots > 0).then(|| LiveSem::new(slots))
+    })
+    .as_ref()
+}
 
 /// Hands `p` to the workers (half the logical processors, 2 to 8, and
 /// [`screen::WORKERS`] for screen passes), started on first use.
-fn queue(p: Arc<Pending>, now: bool) {
+fn queue(p: Arc<Pending>, prio: usize) {
     static WORKERS: [OnceLock<usize>; 2] = [const { OnceLock::new() }; 2];
     let kind = usize::from(p.screen);
     let workers = *WORKERS[kind].get_or_init(|| {
@@ -542,7 +657,7 @@ fn queue(p: Arc<Pending>, now: bool) {
         return;
     }
     let (lock, work) = &QUEUES[kind];
-    lock.lock().unwrap_or_else(|e| e.into_inner())[usize::from(!now)].push_back(p);
+    lock.lock().unwrap_or_else(|e| e.into_inner())[prio.min(PRIO_SPECULATIVE)].push_back(p);
     work.notify_one();
 }
 
@@ -560,12 +675,13 @@ fn work(kind: usize) {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
     }
+    let mut qos_lowered = false;
     let (lock, work) = &QUEUES[kind];
     loop {
         let p = {
             let mut queues = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(p) = queues.iter_mut().find_map(VecDeque::pop_front) {
+                if let Some(p) = pop_next(&mut queues) {
                     break p;
                 }
                 let (held, waited) = work
@@ -582,7 +698,26 @@ fn work(kind: usize) {
         if p.taken.swap(true, Ordering::Relaxed) {
             continue; // its other queue entry
         }
-        if !p.make_with(cached_only(&p)) {
+        let made = {
+            let _permit = if kind == 0
+                && crate::metal::on()
+                && (live_compile_slots() > 0 || live_compile_qos_on())
+                && live_throttle_active(crate::frame::current(), WAITING.load(Ordering::Relaxed))
+            {
+                if live_compile_qos_on() && !qos_lowered {
+                    let ok = crate::metal::bridge::set_current_thread_qos(QOS_CLASS_UTILITY);
+                    if !ok {
+                        tracing::debug!("failed to lower pipeline worker to QOS_CLASS_UTILITY");
+                    }
+                    qos_lowered = true;
+                }
+                live_sem().map(LiveSem::acquire)
+            } else {
+                None
+            };
+            p.make_with(cached_only(&p))
+        };
+        if !made {
             left_for_draw(&p);
             continue;
         }
@@ -650,25 +785,25 @@ mod tests {
             None,
             &[],
         );
-        assert_eq!(enqueue(&p, false), Some(false));
-        assert_eq!(enqueue(&p, false), None);
-        assert_eq!(enqueue(&p, true), Some(true));
-        assert_eq!(enqueue(&p, true), None);
+        assert_eq!(enqueue(&p, PRIO_EARLY), Some(PRIO_EARLY));
+        assert_eq!(enqueue(&p, PRIO_EARLY), None);
+        assert_eq!(enqueue(&p, PRIO_DRAW), Some(PRIO_DRAW));
+        assert_eq!(enqueue(&p, PRIO_DRAW), None);
         let q = Pending::new(
             Vec::new(),
             None,
             &[],
         );
-        assert_eq!(enqueue(&q, false), Some(false));
+        assert_eq!(enqueue(&q, PRIO_SPECULATIVE), Some(PRIO_SPECULATIVE));
         q.taken.store(true, Ordering::Relaxed);
-        assert_eq!(enqueue(&q, true), None);
+        assert_eq!(enqueue(&q, PRIO_DRAW), None);
         let r = Pending::new(
             Vec::new(),
             None,
             &[],
         );
-        assert_eq!(enqueue(&r, true), Some(true));
-        assert_eq!(enqueue(&r, false), None);
+        assert_eq!(enqueue(&r, PRIO_DRAW), Some(PRIO_DRAW));
+        assert_eq!(enqueue(&r, PRIO_EARLY), None);
         // Counted as waiting by `enqueue`, never handed to a worker.
         WAITING.fetch_sub(3, Ordering::Relaxed);
     }
@@ -679,22 +814,80 @@ mod tests {
     fn early_starts_not_cached_wait_for_a_draw() {
         let p = Pending::new(Vec::new(), None, &[]);
         p.early.store(true, Ordering::Relaxed);
-        assert_eq!(enqueue(&p, false), Some(false));
+        assert_eq!(enqueue(&p, PRIO_EARLY), Some(PRIO_EARLY));
         p.taken.store(true, Ordering::Relaxed);
         assert!(cached_only(&p));
         assert!(!cached_only(&p), "once");
         let p = Arc::new(p);
         left_for_draw(&p);
         assert!(!p.queued.load(Ordering::Relaxed) && !p.taken.load(Ordering::Relaxed));
-        assert_eq!(enqueue(&p, true), Some(true));
+        assert_eq!(enqueue(&p, PRIO_DRAW), Some(PRIO_DRAW));
         let q = Pending::new(Vec::new(), None, &[]);
         q.early.store(true, Ordering::Relaxed);
-        assert_eq!(enqueue(&q, false), Some(false));
-        assert_eq!(enqueue(&q, true), Some(true));
+        assert_eq!(enqueue(&q, PRIO_EARLY), Some(PRIO_EARLY));
+        assert_eq!(enqueue(&q, PRIO_DRAW), Some(PRIO_DRAW));
         assert!(!cached_only(&q), "a draw asked for it");
         // Counted as waiting by `enqueue`, never handed to a worker; `left_for_draw` took one off.
         NOT_CACHED.fetch_sub(1, Ordering::Relaxed);
         WAITING.fetch_sub(2, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn pop_next_drains_three_tiers_in_strict_order() {
+        let draw = Arc::new(Pending::new(Vec::new(), None, &[]));
+        let early = Arc::new(Pending::new(Vec::new(), None, &[]));
+        let spec = Arc::new(Pending::new(Vec::new(), None, &[]));
+        let mut queues = [VecDeque::new(), VecDeque::new(), VecDeque::new()];
+        queues[PRIO_SPECULATIVE].push_back(spec.clone());
+        queues[PRIO_EARLY].push_back(early.clone());
+        queues[PRIO_DRAW].push_back(draw.clone());
+
+        assert!(Arc::ptr_eq(&pop_next(&mut queues).unwrap(), &draw));
+        assert!(Arc::ptr_eq(&pop_next(&mut queues).unwrap(), &early));
+        assert!(Arc::ptr_eq(&pop_next(&mut queues).unwrap(), &spec));
+        assert!(pop_next(&mut queues).is_none());
+    }
+
+    #[test]
+    fn live_throttle_latches_once_after_load_and_stays_latched_on_bursts() {
+        assert!(!should_enter_live_throttle(false, 0, 0));
+        assert!(!should_enter_live_throttle(false, LIVE_QOS_FRAME - 1, 0));
+        assert!(!should_enter_live_throttle(false, LIVE_QOS_FRAME, 3));
+        assert!(should_enter_live_throttle(false, LIVE_QOS_FRAME, 2));
+        assert!(should_enter_live_throttle(false, LIVE_QOS_FRAME + 50, 0));
+        // Once latched, streaming bursts with a large queue do not unlatch it.
+        assert!(should_enter_live_throttle(true, LIVE_QOS_FRAME + 100, 500));
+    }
+
+    #[test]
+    fn live_sem_bounds_concurrency_and_reuses_released_slots() {
+        let sem = Arc::new(LiveSem::new(2));
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..6 {
+                let sem = sem.clone();
+                let active = active.clone();
+                let peak = peak.clone();
+                let completed = completed.clone();
+                s.spawn(move || {
+                    let _permit = sem.acquire();
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(5));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    completed.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert_eq!(completed.load(Ordering::SeqCst), 6);
+        assert!(peak.load(Ordering::SeqCst) <= 2);
+        // Slots are reusable after all permits drop.
+        let p1 = sem.acquire();
+        let p2 = sem.acquire();
+        drop(p1);
+        drop(p2);
     }
 
     /// A first use queues the pipeline and, within the budget, gets the
