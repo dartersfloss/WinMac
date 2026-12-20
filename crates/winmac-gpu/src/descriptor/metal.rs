@@ -1927,6 +1927,76 @@ pub(crate) fn forgotten() -> u64 {
 /// so interim re-mirrors route through GPU-ordered `K_COPY` and un-remirrored
 /// slots are zeroed safely in [`finish_forgotten_slots`] once in-flight GPU work
 /// completes.
+/// Scans `slot_wraps[first..last]` for slots matching sorted, deduped,
+/// non-zero `wids` and appends matching slot indices to `out`.
+/// Specializes 1–4 element sets to register-resident comparisons and uses a
+/// 2-register 128-bit Bloom filter for larger sets to reject non-matching
+/// slots before probing `wids`.
+#[inline]
+fn scan_chunk_for_wids(slot_wraps: &[AtomicU64], first: usize, last: usize, wids: &[u64], out: &mut Vec<usize>) {
+    match wids {
+        [] => {}
+        &[w0] => {
+            for (offset, cell) in slot_wraps[first..last].iter().enumerate() {
+                if cell.load(Ordering::Relaxed) == w0 {
+                    out.push(first + offset);
+                }
+            }
+        }
+        &[w0, w1] => {
+            for (offset, cell) in slot_wraps[first..last].iter().enumerate() {
+                let cur = cell.load(Ordering::Relaxed);
+                if cur == w0 || cur == w1 {
+                    out.push(first + offset);
+                }
+            }
+        }
+        &[w0, w1, w2] => {
+            for (offset, cell) in slot_wraps[first..last].iter().enumerate() {
+                let cur = cell.load(Ordering::Relaxed);
+                if cur == w0 || cur == w1 || cur == w2 {
+                    out.push(first + offset);
+                }
+            }
+        }
+        &[w0, w1, w2, w3] => {
+            for (offset, cell) in slot_wraps[first..last].iter().enumerate() {
+                let cur = cell.load(Ordering::Relaxed);
+                if cur == w0 || cur == w1 || cur == w2 || cur == w3 {
+                    out.push(first + offset);
+                }
+            }
+        }
+        _ => {
+            let min_w = wids[0];
+            let max_w = *wids.last().unwrap();
+            let mut b1 = 0u64;
+            let mut b2 = 0u64;
+            for &w in wids {
+                let h = w.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                b1 |= 1u64 << (h >> 58);
+                b2 |= 1u64 << ((h >> 52) & 63);
+            }
+            for (offset, cell) in slot_wraps[first..last].iter().enumerate() {
+                let cur = cell.load(Ordering::Relaxed);
+                if cur >= min_w && cur <= max_w {
+                    let h = cur.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    if ((b1 >> (h >> 58)) & 1) != 0
+                        && ((b2 >> ((h >> 52) & 63)) & 1) != 0
+                        && if wids.len() <= 8 {
+                            wids.contains(&cur)
+                        } else {
+                            wids.binary_search(&cur).is_ok()
+                        }
+                    {
+                        out.push(first + offset);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn forget_uses_batch(wrap_ids: &[u64], mode: ForgetMode) -> (bool, DeferredSlots) {
     if wrap_ids.is_empty() {
         return (false, Vec::new());
@@ -1934,7 +2004,7 @@ fn forget_uses_batch(wrap_ids: &[u64], mode: ForgetMode) -> (bool, DeferredSlots
     let mut by_shard: Vec<(usize, u64)> = wrap_ids.iter().map(|&id| ((id as usize) & (USE_SHARDS - 1), id)).collect();
     by_shard.sort_unstable();
     by_shard.dedup();
-    let mut used_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut used_ids: Vec<u64> = Vec::new();
     let mut chunks_by_heap: HashMap<usize, Vec<u32>> = HashMap::new();
     let mut i = 0usize;
     while i < by_shard.len() {
@@ -1947,7 +2017,9 @@ fn forget_uses_batch(wrap_ids: &[u64], mode: ForgetMode) -> (bool, DeferredSlots
         if let Some(u) = guard.as_mut() {
             for &(_, wrap_id) in &by_shard[i..j] {
                 if let Some(list) = u.remove(&wrap_id) {
-                    used_ids.insert(wrap_id);
+                    if wrap_id != 0 {
+                        used_ids.push(wrap_id);
+                    }
                     for (heap, chunk) in list {
                         chunks_by_heap.entry(heap).or_default().push(chunk);
                     }
@@ -1959,12 +2031,15 @@ fn forget_uses_batch(wrap_ids: &[u64], mode: ForgetMode) -> (bool, DeferredSlots
     if used_ids.is_empty() {
         return (false, Vec::new());
     }
+    used_ids.sort_unstable();
+    used_ids.dedup();
     let heaps: HashMap<usize, Arc<MetalHeap>> = {
         let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
         live.iter().flatten().filter_map(|(&addr, w)| Some((addr, w.upgrade()?))).collect()
     };
     let mut total_forgotten = 0u64;
     let mut deferred: DeferredSlots = Vec::new();
+    let mut matched = Vec::new();
     for (heap, mut chunks) in chunks_by_heap {
         let Some(h) = heaps.get(&heap) else {
             continue;
@@ -1975,15 +2050,14 @@ fn forget_uses_batch(wrap_ids: &[u64], mode: ForgetMode) -> (bool, DeferredSlots
         for chunk in chunks {
             let first = (chunk as usize) << WRAP_CHUNK_SHIFT;
             let last = ((chunk as usize + 1) << WRAP_CHUNK_SHIFT).min(h.count as usize);
-            for slot in first..last {
-                let w = h.slot_wraps[slot].load(Ordering::Relaxed);
-                if w != 0 && used_ids.contains(&w) {
-                    h.slot_wraps[slot].store(0, Ordering::Relaxed);
-                    h.show_shadow(slot, None);
-                    h.set_typed_slot(slot as u32, None);
-                    h.keys[slot].store(FORGOTTEN_KEY, Ordering::Release);
-                    added.push(slot as u32);
-                }
+            matched.clear();
+            scan_chunk_for_wids(&h.slot_wraps, first, last, &used_ids, &mut matched);
+            for slot in matched.drain(..) {
+                h.slot_wraps[slot].store(0, Ordering::Relaxed);
+                h.show_shadow(slot, None);
+                h.set_typed_slot(slot as u32, None);
+                h.keys[slot].store(FORGOTTEN_KEY, Ordering::Release);
+                added.push(slot as u32);
             }
         }
         if !added.is_empty() {
@@ -5963,5 +6037,40 @@ mod tests {
         evict_unused_typed(120);
         let guard = typed_shard(wrap_id).read().unwrap();
         assert!(guard.as_ref().is_none_or(|m| !m.contains_key(&wrap_id)));
+    }
+
+    #[test]
+    fn scan_chunk_for_wids_matches_hashset_across_sizes() {
+        let raw: Vec<u64> = (0..128)
+            .map(|i| match i % 7 {
+                0 => 0,
+                1 => 5,
+                2 => 10 + (i as u64) * 3,
+                3 => 100 + (i as u64),
+                4 => 500 + (i as u64) * 2,
+                5 => 9999,
+                _ => 42 + (i as u64),
+            })
+            .collect();
+        let slot_wraps: Vec<AtomicU64> = raw.iter().map(|&v| AtomicU64::new(v)).collect();
+        let wid_sets: [Vec<u64>; 8] = [
+            vec![],
+            vec![100 + 3],
+            vec![5, 9999],
+            vec![5, 100 + 3, 500 + 8],
+            vec![5, 16, 100 + 3, 9999],
+            vec![5, 16, 48, 100 + 3, 9999],
+            vec![5, 16, 37, 48, 100 + 3, 110, 500 + 8, 9999],
+            (1..=32).map(|k| k * 7 + 3).collect(),
+        ];
+        for mut wids in wid_sets {
+            wids.sort_unstable();
+            wids.dedup();
+            let set: std::collections::HashSet<u64> = wids.iter().copied().collect();
+            let expected: Vec<usize> = (8..120).filter(|&i| raw[i] != 0 && set.contains(&raw[i])).collect();
+            let mut got = Vec::new();
+            scan_chunk_for_wids(&slot_wraps, 8, 120, &wids, &mut got);
+            assert_eq!(got, expected, "mismatch for {} wids", wids.len());
+        }
     }
 }
