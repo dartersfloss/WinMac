@@ -656,6 +656,9 @@ measurement of time blocked on compilation.
 - **`WINMAC_MTL4_TBDR_PIPE`** *(default `1`)*: Fragment-only `MTLFence`
   pipelining between consecutive render passes (`0` forces full render-stage
   waits).
+- **`WINMAC_MTL4_BLIT_COALESCE`** *(default `1`)*: Coalesces disjoint buffer
+  and texture blit barriers (`0` disables, `1` uses 64×64 tile-rounded texture
+  regions, `2` uses exact texture boxes).
 - **`WINMAC_MTL4_WAIT_SECS`** *(default `20`, range `6`–`60`)*: Bounded wait
   before tripping the Metal 4 halt breaker on a stalled ring slot.
 - **`WINMAC_MTL4_FX`** *(default `1` when `WINMAC_METAL4_CMD=1`)*: Encodes

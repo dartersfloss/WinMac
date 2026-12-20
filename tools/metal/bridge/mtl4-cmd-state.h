@@ -81,7 +81,16 @@ static int mtl4_tbdr_pipe_on(void)
 
 static int mtl4_blit_coalesce_mode(void)
 {
-    return 1;
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("WINMAC_MTL4_BLIT_COALESCE");
+        if (!e || !e[0]) mode = 1;
+        else {
+            int v = atoi(e);
+            mode = (v <= 0) ? 0 : (v >= 2 ? 2 : 1);
+        }
+    }
+    return mode;
 }
 
 static int mtl4_halt_on_fault(void)
