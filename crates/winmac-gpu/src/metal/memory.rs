@@ -590,40 +590,48 @@ fn span_for_root_view(
             let Some(m) = super::metal() else {
                 return (None, map);
             };
-            let before_rem = WRAPS_REMOVE_EPOCH.load(Ordering::Acquire);
-            let run_hash = hash_wrap_run(&map, span_start, span_end);
             // mac (`WINMAC_PAGER_ARENA`): a span over steps, said (the first of them).
             crate::pager::span_made(va, span_end - va, span_start, span_len);
             note_span_made(run_signature(&map, span_start, span_end), span_len);
-            // Drop `WRAPS.read()` across single-flight wait and Metal buffer
-            // wrapping so streaming map/unmap threads never convoy behind us.
-            drop(map);
-            let flight = match acquire_in_flight_span(span_start, span_end) {
-                InFlightAcquire::Owner(g) => g,
-                InFlightAcquire::Wait(gate) => {
-                    wait_in_flight_span(&gate);
-                    map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+            let made = if single_flight_spans_on() {
+                let before_rem = WRAPS_REMOVE_EPOCH.load(Ordering::Acquire);
+                let run_hash = hash_wrap_run(&map, span_start, span_end);
+                // Drop `WRAPS.read()` across single-flight wait and Metal buffer
+                // wrapping so streaming map/unmap threads never convoy behind us.
+                drop(map);
+                let flight = match acquire_in_flight_span(span_start, span_end) {
+                    InFlightAcquire::Owner(g) => g,
+                    InFlightAcquire::Wait(gate) => {
+                        wait_in_flight_span(&gate);
+                        map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                };
+                let made = wrap_writable(m, span_start, span_len, false);
+                map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+                let Some(made) = made else {
+                    drop(flight);
+                    return (None, map);
+                };
+                let still_valid = WRAPS_REMOVE_EPOCH.load(Ordering::Acquire) == before_rem
+                    || (run_hash.is_some() && hash_wrap_run(&map, span_start, span_end) == run_hash);
+                if !still_valid {
+                    m.release(made.handle);
+                    drop(flight);
+                    unmap_retries += 1;
+                    if unmap_retries >= 2 {
+                        return (None, map);
+                    }
                     continue;
                 }
-            };
-            let made = wrap_writable(m, span_start, span_len, false);
-            map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-            let Some(made) = made else {
-                drop(flight);
-                return (None, map);
-            };
-            let still_valid = WRAPS_REMOVE_EPOCH.load(Ordering::Acquire) == before_rem
-                || (run_hash.is_some() && hash_wrap_run(&map, span_start, span_end) == run_hash);
-            if !still_valid {
-                m.release(made.handle);
-                drop(flight);
-                unmap_retries += 1;
-                if unmap_retries >= 2 {
+                flight_guard = Some(flight);
+                made
+            } else {
+                let Some(made) = wrap_writable(m, span_start, span_len, false) else {
                     return (None, map);
-                }
-                continue;
-            }
-            flight_guard = Some(flight);
+                };
+                made
+            };
             (
                 Wrap {
                     len: span_len,
@@ -777,6 +785,18 @@ pub(crate) fn take_span_counts() -> [(u64, u64); 4] {
 /// released with the first of their wraps that goes. Changed under `WRAPS`'
 /// lock.
 static SPANS: RwLock<BTreeMap<(usize, usize), Wrap>> = RwLock::new(BTreeMap::new());
+/// Opt-in `WINMAC_SINGLE_FLIGHT_SPANS=1` (off by default): single-flight
+/// overlapping span wraps and drop `WRAPS.read()` across `wrap_writable`.
+fn single_flight_spans_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_SINGLE_FLIGHT_SPANS");
+        if on {
+            tracing::info!("WINMAC_SINGLE_FLIGHT_SPANS=1: single-flight overlapping span wraps active");
+        }
+        on
+    })
+}
 /// Monotonic epoch bumped in `remove_ranges_in` whenever any wrap or span is
 /// removed, so `span` / `span_for_root_view` can drop `WRAPS.read()` across
 /// `wrap_writable` and fast-verify that no unmap occurred in between.
@@ -1634,40 +1654,48 @@ fn span(
             let Some(m) = super::metal() else {
                 return (None, map);
             };
-            let before_rem = WRAPS_REMOVE_EPOCH.load(Ordering::Acquire);
-            let run_hash = hash_wrap_run(&map, span_start, span_end);
             // mac (`WINMAC_PAGER_ARENA`): a span over steps of the pager's arena, said (the first of them).
             crate::pager::span_made(va, len, span_start, span_len);
             note_span_made(run_signature(&map, span_start, span_end), span_len);
-            // Drop `WRAPS.read()` across single-flight wait and Metal buffer
-            // wrapping so streaming map/unmap threads never convoy behind us.
-            drop(map);
-            let flight = match acquire_in_flight_span(span_start, span_end) {
-                InFlightAcquire::Owner(g) => g,
-                InFlightAcquire::Wait(gate) => {
-                    wait_in_flight_span(&gate);
-                    map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+            let made = if single_flight_spans_on() {
+                let before_rem = WRAPS_REMOVE_EPOCH.load(Ordering::Acquire);
+                let run_hash = hash_wrap_run(&map, span_start, span_end);
+                // Drop `WRAPS.read()` across single-flight wait and Metal buffer
+                // wrapping so streaming map/unmap threads never convoy behind us.
+                drop(map);
+                let flight = match acquire_in_flight_span(span_start, span_end) {
+                    InFlightAcquire::Owner(g) => g,
+                    InFlightAcquire::Wait(gate) => {
+                        wait_in_flight_span(&gate);
+                        map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                };
+                let made = wrap_writable(m, span_start, span_len, false);
+                map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+                let Some(made) = made else {
+                    drop(flight);
+                    return (None, map);
+                };
+                let still_valid = WRAPS_REMOVE_EPOCH.load(Ordering::Acquire) == before_rem
+                    || (run_hash.is_some() && hash_wrap_run(&map, span_start, span_end) == run_hash);
+                if !still_valid {
+                    m.release(made.handle);
+                    drop(flight);
+                    unmap_retries += 1;
+                    if unmap_retries >= 2 {
+                        return (None, map);
+                    }
                     continue;
                 }
-            };
-            let made = wrap_writable(m, span_start, span_len, false);
-            map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-            let Some(made) = made else {
-                drop(flight);
-                return (None, map);
-            };
-            let still_valid = WRAPS_REMOVE_EPOCH.load(Ordering::Acquire) == before_rem
-                || (run_hash.is_some() && hash_wrap_run(&map, span_start, span_end) == run_hash);
-            if !still_valid {
-                m.release(made.handle);
-                drop(flight);
-                unmap_retries += 1;
-                if unmap_retries >= 2 {
+                flight_guard = Some(flight);
+                made
+            } else {
+                let Some(made) = wrap_writable(m, span_start, span_len, false) else {
                     return (None, map);
-                }
-                continue;
-            }
-            flight_guard = Some(flight);
+                };
+                made
+            };
             (
                 Wrap {
                     len: span_len,
@@ -2882,7 +2910,7 @@ fn remove_ranges_in(map: &mut BTreeMap<usize, Wrap>, ranges: &[(usize, usize)]) 
         removed.views.extend(views);
         removed.deferred_slots.extend(deferred_slots);
     }
-    if removed.any_unmapped || any_span_hit {
+    if single_flight_spans_on() && (removed.any_unmapped || any_span_hit) {
         WRAPS_REMOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
     }
     if removed.needs_wait {
@@ -3632,5 +3660,12 @@ mod tests {
         let st = state.as_ref().expect("pin state initialized");
         assert_eq!(st.counts.get(&h1).copied(), None);
         assert_eq!(st.counts.get(&h2).copied(), None);
+    }
+
+    #[test]
+    fn single_flight_spans_defaults_off() {
+        if std::env::var_os("WINMAC_SINGLE_FLIGHT_SPANS").is_none() {
+            assert!(!single_flight_spans_on());
+        }
     }
 }
