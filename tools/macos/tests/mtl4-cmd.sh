@@ -333,6 +333,7 @@ static void unresident(id<MTLAllocation> a) { (void)a; }
 static void say_memory(const char *w) { (void)w; }
 static id<MTLCommandQueue> queue;
 static id<MTLFence> fence;
+static void drain_shared_wake_all(void) {}
 OBJC
 sed -n '1,/^static int mtl4_wait_sem(/ { /^static int mtl4_wait_sem(/!p; }' "$ROOT/tools/metal/bridge/mtl4-cmd-state.h"
 cat <<'OBJC'
