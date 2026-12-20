@@ -1285,7 +1285,7 @@ impl Metal {
             crate::hot_pages::log(frames);
             memory::zero_scan(frame);
             {
-                let [calls, read, textures, buffers] = crate::list::metal::barrier_group_counts();
+                let [calls, read, textures, buffers, skipped] = crate::list::metal::barrier_group_counts();
                 if read != 0 {
                     tracing::info!(
                         frame,
@@ -1293,7 +1293,8 @@ impl Metal {
                         read,
                         textures,
                         buffers,
-                        "metal barrier groups (WINMAC_METAL_BARRIER_GROUPS): calls, those read as about the textures they name, and their texture and buffer records"
+                        skipped,
+                        "metal barrier groups (WINMAC_METAL_BARRIER_GROUPS): calls, those read as about the textures they name, their texture and buffer records, and skipped no-ops"
                     );
                 }
             }

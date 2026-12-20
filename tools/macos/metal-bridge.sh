@@ -3220,13 +3220,24 @@ static uint64_t ir_compat_flags(void)
     return flags;
 }
 
+static int ir_yield_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WINMAC_METAL_IR_YIELD");
+        if (e && e[0]) on = strcmp(e, "0") != 0;
+        else on = (gpu_family == 1009 || gpu_family == 1010);
+    }
+    return on;
+}
+
 // Configure the shader converter with bounds checks, loop yield on Apple 9/10,
 // globally coherent views, FP64 emulation, and family workarounds for the
 // highest GPU family supported by the device (up to Apple 10).
 static void configure(IRCompiler *compiler)
 {
     int family = gpu_family;
-    int yield = (family == 1009 || family == 1010);
+    int yield = ir_yield_enabled();
     uint64_t flags = ir_compat_flags();
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
@@ -3278,6 +3289,8 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
     CC_SHA256_Init(&ctx);
     // The converter's flags too: a library converted with other flags is another library.
     uint64_t flags = ir_compat_flags();
+    int def_yield = (gpu_family == 1009 || gpu_family == 1010);
+    if (ir_yield_enabled() != def_yield) flags ^= (1ull << 63);
     uint32_t hdr[5] = {(uint32_t)mode, (uint32_t)dual, (uint32_t)gpu_family, (uint32_t)flags, (uint32_t)(flags >> 32)};
     CC_SHA256_Update(&ctx, hdr, sizeof(hdr));
     CC_SHA256_Update(&ctx, (const void *)(uintptr_t)dxil, (CC_LONG)len);
@@ -3402,7 +3415,7 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
     }
     if (!library) {
         NSMutableData *bytes = nil;
-        int yield_on = (gpu_family == 1009 || gpu_family == 1010);
+        int yield_on = ir_yield_enabled();
         int pool_rc = msc_pool_convert(dxil, len, mode, dual, gpu_family, yield_on, ir_compat_flags(),
                                        &bytes, &entry, &reflected, err, errlen);
         if (pool_rc == 0) {

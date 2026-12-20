@@ -753,7 +753,7 @@ extern "system" fn settings_asked(manager: usize) -> u64 {
 
 /// Detours `frame_settings_mgr_apply` and `frame_settings_mgr_needs_update`
 /// so motion blur settings (`motion_blur`, `motion_blur_limit`, `motion_blur_scale`)
-/// reach the title both at startup and live from F10.
+/// and the frame-rate limit (`frame_rate`) reach the title both at startup and live from F10.
 pub fn title_settings(base: usize) {
     let Some(m) = winmac_game::hooks::hooks().settings.as_ref() else {
         return;
