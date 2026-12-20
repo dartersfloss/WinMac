@@ -180,7 +180,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 36
+#define ABI 38
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -4359,6 +4359,7 @@ enum {
     K_DRAIN = 42,    // WINMAC_DRAIN_BEFORE: commit the command buffer here; 1: and wait until the GPU has run it
     K_RESOLVE = 43,  // ResolveSubresource: multisample texture, slice, level, single-sample texture, slice, level
     K_CLEAR_RECT = 44, // target, first slice, level, slices, type (0 float, 1 unsigned, 2 signed), x|y, w|h, v0|v1, v2|v3
+    K_DETILE_BC = 46, // src_buf, src_off, dst_buf, dst_off, 12 packed u64 words (24 u32 DetileParams)
  // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
 };
 
@@ -5833,6 +5834,8 @@ static const char *const RT_POSITIONS_SOURCE =
     "        out[at + 3u * c + 2u] = as_type<uint>(p.z);\n"
     "    }\n"
     "}\n";
+#include "detile-bc.h"
+
 static id<MTLComputePipelineState> rt_positions_pipeline(void)
 {
     static id<MTLComputePipelineState> made;
@@ -8291,6 +8294,30 @@ static NTSTATUS submit(void *p)
                 ACCEL
                 [accel writeCompactedAccelerationStructureSize:OBJ(o[0]) toBuffer:OBJ(o[1]) offset:o[2] sizeDataType:MTLDataTypeUInt];
                 END_ACCEL_RUN
+                break;
+            }
+            case K_DETILE_BC: {
+                if (len != 17 || !o[0] || !o[2] || (o[1] & 3) || (o[3] & 3)) { ok = 0; break; }
+                id<MTLComputePipelineState> dp = detile_bc_pipeline();
+                if (!dp) { ok = 0; break; }
+                __unsafe_unretained id<MTLBuffer> sbuf = OBJ(o[0]), dbuf = OBJ(o[2]);
+                if (o[1] >= sbuf.length || o[3] >= dbuf.length) { ok = 0; break; }
+                uint32_t dp_args[24];
+                for (int di = 0; di < 12; di++) {
+                    dp_args[di * 2] = (uint32_t)(o[4 + di] & 0xffffffffu);
+                    dp_args[di * 2 + 1] = (uint32_t)(o[4 + di] >> 32);
+                }
+                uint32_t dw = dp_args[0], dh = dp_args[1];
+                if (!dw || !dh) break;
+                COMPUTE
+                if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                [compute setComputePipelineState:dp];
+                RESET_COMPUTE_CACHE();
+                [compute setBuffer:sbuf offset:o[1] atIndex:0];
+                [compute setBuffer:dbuf offset:o[3] atIndex:1];
+                [compute setBytes:dp_args length:sizeof dp_args atIndex:2];
+                [compute dispatchThreadgroups:MTLSizeMake((dw + 63) / 64, dh, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                compute_dirty = 1;
                 break;
             }
             case K_RT_POSITIONS: {
