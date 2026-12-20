@@ -157,7 +157,6 @@ static int mtl4_shadow_encode(
     [ce4 barrierAfterEncoderStages:MTLStageDispatch
                beforeEncoderStages:MTLStageDispatch
                  visibilityOptions:MTL4VisibilityOptionDevice];
-    for (NSUInteger i = 3; i <= 6; i++) [at_c setAddress:0 atIndex:i];
 
     if (!*cb_post_done) *cb_post_done = [NSMutableArray new];
     [*cb_post_done addObject:[^(int ok_done) {
