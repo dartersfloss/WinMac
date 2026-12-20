@@ -37,12 +37,23 @@ impl Source<'_> {
     }
 }
 
-/// The packed records of SGD5 data, and every container stored as is (the
-/// executable keeps some records uncompressed), found by its magic.
-pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
+/// The parsed SGD5 databases alongside every shader source (packed SGD5
+/// records, falling back to marker scan when an SGD5 file's tables do not
+/// parse, plus every container stored raw by `DXBC` magic) in one pass.
+pub(crate) fn databases_and_sources(data: &[u8]) -> (Vec<sgd5::Database<'_>>, Vec<Source<'_>>) {
+    let mut dbs = Vec::new();
     let mut out: Vec<Source<'_>> = Vec::new();
     if sgd5::is_sgd5(data) {
-        out.extend(sgd5::records(data).into_iter().map(Source::Packed));
+        dbs = sgd5::databases(data);
+        if dbs.is_empty() {
+            out.extend(sgd5::records(data).into_iter().map(Source::Packed));
+        } else {
+            out.extend(
+                dbs.iter()
+                    .flat_map(|db| db.shaders.iter().flatten())
+                    .map(|s| Source::Packed(s.record)),
+            );
+        }
     }
     let raw = memchr::memmem::find_iter(data, b"DXBC")
         .filter(|&offset| Container::parse(&data[offset..]).is_ok())
@@ -51,7 +62,14 @@ pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
             data: &data[offset..],
         });
     out.extend(raw);
-    out
+    (dbs, out)
+}
+
+/// The packed records of SGD5 data, and every container stored as is (the
+/// executable keeps some records uncompressed), found by its magic.
+#[allow(dead_code)]
+pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
+    databases_and_sources(data).1
 }
 
 #[derive(Default)]
@@ -107,12 +125,13 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool, effects: bool) -> R
                 continue;
             }
             let mut found_here = 0;
-            let engine: HashMap<usize, u64> = sgd5::databases(&data)
+            let (dbs, file_sources) = databases_and_sources(&data);
+            let engine: HashMap<usize, u64> = dbs
                 .iter()
                 .flat_map(|db| db.shaders.iter().flatten())
                 .map(|s| (s.record.offset, s.hash))
                 .collect();
-            for source in sources(&data) {
+            for source in file_sources {
                 let Some(bytes) = source.bytes() else {
                     eprintln!("corrupt record {}{}", path.display(), source.label());
                     continue;
@@ -400,4 +419,46 @@ fn format_instruction(i: &Instruction, wave64: bool) -> String {
         None => format!("<{:?} {:#x}>", i.encoding, i.opcode),
     };
     format!("    {:06x}: {:<44} {text}", i.offset, words.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_dxbc() -> Vec<u8> {
+        let mut buf = vec![0u8; 32];
+        buf[0..4].copy_from_slice(b"DXBC");
+        buf[0x18..0x1c].copy_from_slice(&32u32.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn databases_and_sources_matches_sources_for_raw_dxbc() {
+        let mut blob = b"noise DXBC bad header ".to_vec();
+        let first_off = blob.len();
+        blob.extend_from_slice(&minimal_dxbc());
+        blob.extend_from_slice(b"tail");
+        let second_off = blob.len();
+        blob.extend_from_slice(&minimal_dxbc());
+
+        let (dbs, srcs) = databases_and_sources(&blob);
+        assert!(dbs.is_empty());
+        let offsets: Vec<usize> = srcs
+            .iter()
+            .map(|s| match *s {
+                Source::Raw { offset, .. } => offset,
+                Source::Packed(_) => panic!("unexpected packed record"),
+            })
+            .collect();
+        assert_eq!(offsets, vec![first_off, second_off]);
+
+        let via_sources: Vec<usize> = sources(&blob)
+            .iter()
+            .map(|s| match *s {
+                Source::Raw { offset, .. } => offset,
+                Source::Packed(_) => panic!("unexpected packed record"),
+            })
+            .collect();
+        assert_eq!(via_sources, offsets);
+    }
 }
