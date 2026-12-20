@@ -1257,6 +1257,21 @@ pub(crate) fn note_view_made(t: &MetalTexture, level: Option<u32>) {
 /// one whose memory was written or went unwatched since its upload
 /// ([`queue_upload`]). Whether the slot waits for an upload (always false
 /// without the switch).
+/// Opt-in `WINMAC_TEX_REVERIFY_DETACHED=1` (off by default): mark a texture
+/// unverified whenever its write-watch tracker is detached while `live_slots == 0`
+/// so re-binding re-hashes all pages and invalidates clamped finer mips. Pair with
+/// `WINMAC_TEX_DETACH_GRACE_FRAMES` (e.g. `30`) to avoid churn on 1-frame rebuilds.
+fn reverify_detached_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_TEX_REVERIFY_DETACHED");
+        if on {
+            tracing::info!("WINMAC_TEX_REVERIFY_DETACHED=1: re-verifying textures and invalidating fine mips across tracker detach");
+        }
+        on
+    })
+}
+
 /// Opt-in grace window (`WINMAC_TEX_DETACH_GRACE_FRAMES`, default `0`): keep a
 /// `live_slots == 0` texture and its write-watch tracker attached for N frames
 /// before detaching during `upload_viewed` sweep so transient 1-frame descriptor
@@ -1292,7 +1307,9 @@ pub(crate) fn add_slot(t: &Arc<MetalTexture>) -> bool {
     if t.last_used.load(Ordering::Relaxed) != f {
         t.last_used.store(f, Ordering::Relaxed);
     }
-    t.dead_since.store(0, Ordering::Relaxed);
+    if detach_grace_frames() != 0 {
+        t.dead_since.store(0, Ordering::Relaxed);
+    }
     t.live_slots.fetch_add(1, Ordering::Relaxed);
     if !t.listed.swap(true, Ordering::Relaxed) {
         VIEWED.write().unwrap_or_else(|e| e.into_inner()).push(ViewedEntry::new(t.clone()));
@@ -1502,12 +1519,14 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             let gpu_w = viewed[i].tex.gpu_written.load(Ordering::Relaxed);
             let live0 = viewed[i].tex.live_slots.load(Ordering::Relaxed) == 0;
             if gpu_w || live0 {
-                if !gpu_w && !should_detach_dead(&viewed[i].tex.dead_since, frame, grace) {
+                if !gpu_w && grace != 0 && !should_detach_dead(&viewed[i].tex.dead_since, frame, grace) {
                     i += 1;
                     continue;
                 }
                 let t = viewed.swap_remove(i).tex;
-                t.dead_since.store(0, Ordering::Relaxed);
+                if grace != 0 {
+                    t.dead_since.store(0, Ordering::Relaxed);
+                }
                 t.listed.store(false, Ordering::Release);
                 // Re-check in case `add_slot` raced before `listed` cleared.
                 if t.live_slots.load(Ordering::Acquire) > 0 && !t.gpu_written.load(Ordering::Relaxed) {
@@ -1519,7 +1538,9 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
                 }
                 continue;
             }
-            viewed[i].tex.dead_since.store(0, Ordering::Relaxed);
+            if grace != 0 {
+                viewed[i].tex.dead_since.store(0, Ordering::Relaxed);
+            }
             let e = &viewed[i];
             let t = &e.tex;
             let tried = t.tried.load(Ordering::Relaxed)
@@ -3934,7 +3955,7 @@ impl MetalTexture {
         let taken = g.take();
         if taken.is_some() {
             TRACKERS_TAKEN.fetch_add(1, Ordering::Release);
-            if !self.target && !self.gpu_written.load(Ordering::Relaxed) {
+            if reverify_detached_on() && !self.target && !self.gpu_written.load(Ordering::Relaxed) {
                 self.detached_unverified.store(true, Ordering::Release);
             }
         }
@@ -5230,5 +5251,12 @@ mod tests {
         dead_since.store(0, Ordering::Relaxed);
         assert!(!should_detach_dead(&dead_since, 20, 4));
         assert_eq!(dead_since.load(Ordering::Relaxed), 20);
+    }
+
+    #[test]
+    fn reverify_detached_defaults_off() {
+        if std::env::var_os("WINMAC_TEX_REVERIFY_DETACHED").is_none() {
+            assert!(!reverify_detached_on());
+        }
     }
 }
