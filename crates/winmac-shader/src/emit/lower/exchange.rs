@@ -807,4 +807,54 @@ impl Lower<'_> {
         let rhs = self.s.m.i32(cmp_rhs);
         Ok(self.s.m.cmp(c, cmp_pred, combined, rhs))
     }
+
+    /// `v_readfirstlane_b32` / `v_readlane_b32`'s result `first` of `own` in a
+    /// pixel shader: a helper lane takes its own value instead.
+    ///
+    /// On the console, whole-quad mode puts helper lanes in EXEC, so a
+    /// waterfall loop (read the first lane's value, run the lanes with that
+    /// value, take them out of EXEC) serves helper lanes too. On the host,
+    /// wave operations leave helper lanes out (DXIL before
+    /// `WaveOpsIncludeHelperLanes`): once only helper lanes are left in such
+    /// a loop, `WaveReadLaneFirst` reads no lane, no lane matches, and the
+    /// loop runs to [`LOOP_LIMIT`] in every such lane: draws of 0.3 to 1.3 s
+    /// each, then DEVICE_HUNG. With its own value a helper lane matches in
+    /// the first pass and leaves; what a helper lane computes only feeds
+    /// derivatives, and its stores are dropped.
+    pub(super) fn helper_reads_own(&mut self, own: V, first: V) -> V {
+        if !self.s.pixel {
+            return first;
+        }
+        let c = self.cur;
+        let helper = self
+            .s
+            .op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
+        self.s.m.select(c, helper, own, first)
+    }
+
+    /// Pixel-shader helper-lane guard for full-wave idempotent reductions.
+    ///
+    /// Host wave ops exclude helper lanes, so "next distinct value" waterfalls
+    /// built on wave minimums/maximums/bitwise reductions never let a lone
+    /// helper lane match or observe the identity and spin to `LOOP_LIMIT`.
+    /// Giving helper lanes their own masked operand `own` lets them match and
+    /// exit on the first pass, matching [`Self::helper_reads_own`].
+    pub(super) fn helper_reads_own_reduce(
+        &mut self,
+        op: super::super::wave::Op,
+        is_prefix: bool,
+        own: V,
+        result: V,
+    ) -> V {
+        use super::super::wave::Op;
+        let idempotent = matches!(
+            op,
+            Op::MinU | Op::MaxU | Op::MinI | Op::MaxI | Op::MinF | Op::MaxF | Op::Or | Op::And
+        );
+        if !is_prefix && idempotent {
+            self.helper_reads_own(own, result)
+        } else {
+            result
+        }
+    }
 }
