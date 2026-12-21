@@ -373,7 +373,7 @@ pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
     ATOMIC_LOCKS_GAVE_UP_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
-    ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
+    NULL_STRUCTURE_VIEW, ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
     VIEW_READS, VIEW_READS_VERIFY, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS,
     VIEW_WRITES, VIEW_WRITES_BYTES,
 };
@@ -701,6 +701,21 @@ impl HostShader {
             .max()
             .unwrap_or(0);
         n.next_multiple_of(4)
+    }
+
+    /// Whether this shader's `SFI0` feature flags include
+    /// `D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1` (`shader::flags::RAY_QUERIES`).
+    pub fn uses_ray_queries(&self) -> bool {
+        const SFI0_RAYTRACING_TIER_1_1: u64 = 0x10_0000;
+        let Ok(c) = Container::parse(&self.dxil) else {
+            return false;
+        };
+        c.part(FourCC::SFI0)
+            .and_then(|p| p.data.get(..8))
+            .is_some_and(|b| {
+                let flags = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                flags & SFI0_RAYTRACING_TIER_1_1 != 0
+            })
     }
 }
 
