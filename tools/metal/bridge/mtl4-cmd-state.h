@@ -242,6 +242,43 @@ static void mtl4_sync_before_fx(id<MTL4CommandBuffer> cb) API_AVAILABLE(macos(26
     mtl4_rfence_armed = 0;
 }
 
+static __strong id<MTLCaptureScope> mtl4_capture_scope;
+static int mtl4_capture_scope_active = 0;
+
+static void mtl4_capture_scope_bind(id<MTL4CommandQueue> q) API_AVAILABLE(macos(26.0))
+{
+    MTLCaptureManager *m = [MTLCaptureManager sharedCaptureManager];
+    if (mtl4_capture_scope && mtl4_capture_scope_active) {
+        [mtl4_capture_scope endScope];
+        mtl4_capture_scope_active = 0;
+    }
+    if (!q) {
+        if (m.defaultCaptureScope == mtl4_capture_scope) m.defaultCaptureScope = nil;
+        mtl4_capture_scope = nil;
+        return;
+    }
+    if (![m respondsToSelector:@selector(newCaptureScopeWithMTL4CommandQueue:)]) return;
+    id<MTLCaptureScope> sc = [m newCaptureScopeWithMTL4CommandQueue:q];
+    if (!sc) return;
+    sc.label = @"WinMac Metal 4";
+    if (m.defaultCaptureScope == nil || m.defaultCaptureScope == mtl4_capture_scope) {
+        m.defaultCaptureScope = sc;
+    }
+    mtl4_capture_scope = sc;
+    [sc beginScope];
+    mtl4_capture_scope_active = 1;
+}
+
+static void mtl4_capture_scope_frame_boundary(void) API_AVAILABLE(macos(26.0))
+{
+    if (!mtl4_capture_scope) return;
+    if (mtl4_capture_scope_active) {
+        [mtl4_capture_scope endScope];
+    }
+    [mtl4_capture_scope beginScope];
+    mtl4_capture_scope_active = 1;
+}
+
 #include "mtl4-queue-recovery.h"
 
 static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSError *err) API_AVAILABLE(macos(26.0))
@@ -907,6 +944,7 @@ static void mtl4_cmd_init(void)
         }
 
         mtl4_queue = q4;
+        mtl4_capture_scope_bind(q4);
         mtl4_xev = xev;
         mtl4_fence = f4;
         mtl4_rfence = rf4;

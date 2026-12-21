@@ -1370,6 +1370,7 @@ static BOOL present_mtl4_body_impl(
     mtl4_disp_done_val = disp_done;
     if (fg_paced_real) [drawable presentAfterMinimumDuration:fg_pace_dt];
     else [drawable present];
+    mtl4_capture_scope_frame_boundary();
 
     pthread_mutex_unlock(&submit_lock);
     a->width = target.width;

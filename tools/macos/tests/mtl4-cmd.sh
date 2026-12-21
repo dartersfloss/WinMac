@@ -211,6 +211,15 @@ int main(int argc, char **argv) {
             return 16;
         }
 
+        // Verify MTLCaptureScope is bound to mtl4_queue on init.
+        id<MTLCaptureScope> sc0 = [MTLCaptureManager sharedCaptureManager].defaultCaptureScope;
+        if (@available(macOS 26.0, *)) {
+            if (!sc0 || !sc0.mtl4CommandQueue || ![sc0.label isEqualToString:@"WinMac Metal 4"]) {
+                fprintf(stderr, "mtl4 capture scope not bound on init\n");
+                return 22;
+            }
+        }
+
         // Stream 2: exercises post-queue-replacement execution when WINMAC_MTL4_TEST_QUEUE_REPLACE=1.
         u64 s2[32];
         u64 n2 = 0;
@@ -239,6 +248,17 @@ int main(int argc, char **argv) {
         }
         for (int i = 0; i < 512; i++) {
             if (bptr[i] != 0xA5) { fprintf(stderr, "B2[%d] = 0x%02x != 0xA5\n", i, bptr[i]); return 21; }
+        }
+        if (@available(macOS 26.0, *)) {
+            id<MTLCaptureScope> sc1 = [MTLCaptureManager sharedCaptureManager].defaultCaptureScope;
+            if (!sc1 || !sc1.mtl4CommandQueue) {
+                fprintf(stderr, "mtl4 capture scope missing after stream 2\n");
+                return 23;
+            }
+            if (getenv("WINMAC_MTL4_TEST_QUEUE_REPLACE") && sc1.mtl4CommandQueue == sc0.mtl4CommandQueue) {
+                fprintf(stderr, "mtl4 capture scope did not rebind after queue replacement\n");
+                return 24;
+            }
         }
 
         // Verify releasing texture views and typed buffer views does not disturb residency.
