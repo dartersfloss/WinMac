@@ -19,7 +19,7 @@ mod assist;
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use rayon::prelude::*;
@@ -74,6 +74,47 @@ pub(crate) struct DepthTwin {
     pub(crate) newer: AtomicU8,
 }
 
+/// `WINMAC_TEX_MIP_HYGIENE=1`: opt-in texture slot/mip hygiene:
+/// - packs `live_slots` and `min_viewed_mip` into a single atomic so unbind
+///   resets `min_viewed_mip` to `u8::MAX` atomically when `live_slots` drops to `0`,
+/// - ignores uncommitted views (`live_slots == 0`) in `note_viewed_mip` and
+///   folds live view mips inside `add_slot`,
+/// - skips never-uploaded (`!tried`) textures whose `live_slots == 0` in
+///   `refresh_untried` / `refresh_viewed` (with `fresh_dst_if_skipped` on copy
+///   destinations), and
+/// - keeps `CopyTextureRegion` source refreshes (`refresh_now`) non-sticky so
+///   they upload unviewed finer mips without permanently pinning `min_viewed_mip`.
+pub(crate) fn mip_hygiene_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_TEX_MIP_HYGIENE");
+        if on {
+            tracing::info!("WINMAC_TEX_MIP_HYGIENE=1: atomic slot_mip reset, dead-untried skip, and non-sticky refresh_now enabled");
+        }
+        on
+    })
+}
+
+static HYG_DEAD_UNTRIED_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static HYG_DEAD_TODO_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static HYG_UNBIND_RESETS: AtomicU64 = AtomicU64::new(0);
+static HYG_REBIND_QUEUED: AtomicU64 = AtomicU64::new(0);
+static HYG_REBIND_SAVED: AtomicU64 = AtomicU64::new(0);
+static HYG_COPY_UNWATCHED: AtomicU64 = AtomicU64::new(0);
+static HYG_COPY_PROMOTED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn take_hygiene_stats() -> [u64; 7] {
+    [
+        HYG_DEAD_UNTRIED_SKIPPED.swap(0, Ordering::Relaxed),
+        HYG_DEAD_TODO_SKIPPED.swap(0, Ordering::Relaxed),
+        HYG_UNBIND_RESETS.swap(0, Ordering::Relaxed),
+        HYG_REBIND_QUEUED.swap(0, Ordering::Relaxed),
+        HYG_REBIND_SAVED.swap(0, Ordering::Relaxed),
+        HYG_COPY_UNWATCHED.swap(0, Ordering::Relaxed),
+        HYG_COPY_PROMOTED.swap(0, Ordering::Relaxed),
+    ]
+}
+
 /// A title texture memory on Metal.
 pub(crate) struct MetalTexture {
     pub(crate) handle: Handle,
@@ -109,9 +150,8 @@ pub(crate) struct MetalTexture {
     checked: AtomicU64,
     sum: AtomicU64,
     uploading: AtomicBool,
-    /// In [`VIEWED`], and how many live descriptor-heap slots currently name it.
+    /// In [`VIEWED`].
     listed: AtomicBool,
-    live_slots: AtomicUsize,
     /// Frame when `live_slots` was first observed at `0` during sweep (`0` =
     /// live or not waiting for detach grace under `WINMAC_TEX_DETACH_GRACE_FRAMES`).
     dead_since: AtomicU64,
@@ -119,6 +159,24 @@ pub(crate) struct MetalTexture {
     /// so CPU writes during the unwatched window are re-verified (and finer
     /// mips invalidated) when the texture is bound again.
     detached_unverified: AtomicBool,
+    /// Atomically packs `((live_slots as u64) << 8) | (min_viewed_mip as u64)` so
+    /// under `WINMAC_TEX_MIP_HYGIENE=1`, `remove_slot` resets `min_viewed_mip`
+    /// to `u8::MAX` in the same `SeqCst` CAS that drops `live_slots` to `0`, and
+    /// `add_slot` folds the new view's mip without racing a concurrent reset.
+    slot_mip: AtomicU64,
+    /// Finest mip level confirmed uploaded (`u8::MAX` before any upload).
+    uploaded_min_mip: AtomicU8,
+    /// Set when `refresh_untried` / `refresh_viewed` skips a never-uploaded
+    /// (`!tried`) texture because `live_slots == 0`; cleared on upload or
+    /// `gpu_wrote`.
+    skipped_dead_untried: AtomicBool,
+    /// Set when `remove_slot` resets a non-`u8::MAX` `min_viewed_mip` on
+    /// `live_slots == 0`.
+    ever_reset_min_mip: AtomicBool,
+    /// Set once `refresh_now` encounters an unwatched region under
+    /// `WINMAC_TEX_MIP_HYGIENE=1` so recurring copy sources promote once to
+    /// full-chain tracking instead of re-hashing on every copy.
+    copied_unwatched: AtomicBool,
     /// Last frame this texture was looked up or bound (`evict_unused` LRU).
     last_used: AtomicU64,
     /// Estimated GPU memory footprint in bytes (for cache budgeting).
@@ -138,9 +196,6 @@ pub(crate) struct MetalTexture {
     /// An upload was tried (made, or failed: not tried again until the
     /// memory changes).
     tried: AtomicBool,
-    /// Lowest mip level viewed by any SRV (or 0 once copied/default-viewed;
-    /// `u8::MAX` before any view). Mips finer than this are skipped until viewed.
-    min_viewed_mip: AtomicU8,
     /// Set when a new SRV lowers `min_viewed_mip` after initial upload so the
     /// newly exposed finer mips upload without waiting for a memory write.
     needs_mip_upload: AtomicBool,
@@ -673,7 +728,7 @@ fn evict_stale_pool() {
                         t.format,
                         t.usage,
                         Arc::strong_count(t) - 1,
-                        t.live_slots.load(Ordering::Relaxed),
+                        t.live_slots(Ordering::Relaxed),
                         t.listed.load(Ordering::Relaxed),
                     )
                 })
@@ -781,7 +836,7 @@ pub(crate) fn evict_unused(frame: u64) {
                 if t.target {
                     continue;
                 }
-                if t.live_slots.load(Ordering::Acquire) > 0 {
+                if t.live_slots(Ordering::Acquire) > 0 {
                     lb += t.est_bytes;
                 } else {
                     ub += t.est_bytes;
@@ -844,7 +899,7 @@ pub(crate) fn evict_unused(frame: u64) {
             let mut s = shard(mem).0.write().unwrap_or_else(|e| e.into_inner());
             let ok = s.map.get(&k).is_some_and(|t| {
                 !t.target
-                    && t.live_slots.load(Ordering::Acquire) == 0
+                    && t.live_slots(Ordering::Acquire) == 0
                     && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= MIN_AGE
             });
             if ok && let Some(t) = s.map.remove(&k) {
@@ -906,7 +961,7 @@ fn mip_census(frame: u64) {
     // different descriptions over the same memory count once here.
     let mut ranges: Vec<(usize, usize, &MetalTexture)> = Vec::new();
     for t in &snapshot {
-        if t.target || t.gpu_written.load(Ordering::Relaxed) || t.live_slots.load(Ordering::Relaxed) == 0 {
+        if t.target || t.gpu_written.load(Ordering::Relaxed) || t.live_slots(Ordering::Relaxed) == 0 {
             continue;
         }
         let full = t.est_bytes << (2 * t.drop);
@@ -915,7 +970,7 @@ fn mip_census(frame: u64) {
         whole += full;
         ranges.push((t.memory, t.memory + full as usize, t.as_ref()));
         now += from(t.drop);
-        let v = match t.min_viewed_mip.load(Ordering::Relaxed) {
+        let v = match t.min_viewed_mip(Ordering::Relaxed) {
             u8::MAX => {
                 unviewed += 1;
                 t.drop
@@ -1007,7 +1062,7 @@ fn mip_census(frame: u64) {
                             x.format,
                             x.console_format,
                             x.drop,
-                            x.live_slots.load(Ordering::Relaxed),
+                            x.live_slots(Ordering::Relaxed),
                             frame.saturating_sub(x.last_used.load(Ordering::Relaxed))
                         )
                     };
@@ -1231,19 +1286,59 @@ pub(crate) fn has_untried() -> bool {
 }
 
 /// Records that an SRV (or copy/default view, `level = 0`) views mip `level`
-/// and coarser on `t`. If a previously uploaded texture gains a finer viewed
-/// mip, queues it for immediate upload before the next submission.
+/// and coarser on `t`. Under `WINMAC_TEX_MIP_HYGIENE=1`, ignores textures with
+/// `live_slots == 0` so uncommitted or transient descriptors never poison
+/// `min_viewed_mip`; initial binds fold their mip atomically inside
+/// [`add_slot`].
 pub(crate) fn note_viewed_mip(t: &Arc<MetalTexture>, level: u32) {
+    note_viewed_mip_with(t, level, mip_hygiene_on());
+}
+
+fn needs_mip_refresh(t: &MetalTexture, lvl: u8) -> bool {
+    if lvl.max(t.drop.min(255) as u8) < t.uploaded_min_mip.load(Ordering::Acquire) {
+        return true;
+    }
+    match t.tracked_state.load(Ordering::Acquire) {
+        1 => {
+            track_levels()
+                && t.layout
+                    .as_ref()
+                    .is_some_and(|l| t.tracked_now_for(l, lvl) > t.tracked_len.load(Ordering::Relaxed))
+        }
+        FINAL => t.final_stale_for(lvl),
+        _ => false,
+    }
+}
+
+fn note_viewed_mip_with(t: &Arc<MetalTexture>, level: u32, hygiene: bool) {
     if t.target || t.card || t.gpu_written.load(Ordering::Relaxed) {
         return;
     }
     let lvl = level.min(255) as u8;
-    let prev = t.min_viewed_mip.fetch_min(lvl, Ordering::AcqRel);
+    let Ok(prev_packed) = t.slot_mip.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+        let s = v >> 8;
+        let m = (v & 0xFF) as u8;
+        if (hygiene && s == 0) || m <= lvl {
+            None
+        } else {
+            Some((s << 8) | u64::from(lvl))
+        }
+    }) else {
+        return;
+    };
+    let prev = (prev_packed & 0xFF) as u8;
     if prev != u8::MAX && lvl < prev && t.tried.load(Ordering::Acquire) {
+        if hygiene && !needs_mip_refresh(t, lvl) {
+            HYG_REBIND_SAVED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         t.needs_mip_upload.store(true, Ordering::Release);
         t.checked.store(u64::MAX, Ordering::Relaxed);
         UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
-        HAS_UNTRIED.store(true, Ordering::Release);
+        HAS_UNTRIED.store(true, Ordering::SeqCst);
+        if hygiene {
+            HYG_REBIND_QUEUED.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1281,12 +1376,6 @@ pub(crate) fn note_view_made(t: &MetalTexture, level: Option<u32>) {
     t.views_made[level.map_or(4, |level| level.min(3) as usize)].fetch_add(1, Ordering::Relaxed);
 }
 
-/// Records that a live descriptor-heap slot now views `t` (and lists `t` in
-/// [`VIEWED`] once if it is CPU-fed). A copy never uploaded is uploaded
-/// before the next submission, and with `WINMAC_METAL_LATE_ENTRIES` also
-/// one whose memory was written or went unwatched since its upload
-/// ([`queue_upload`]). Whether the slot waits for an upload (always false
-/// without the switch).
 /// Opt-in `WINMAC_TEX_REVERIFY_DETACHED=1` (off by default): mark a texture
 /// unverified whenever its write-watch tracker is detached while `live_slots == 0`
 /// so re-binding re-hashes all pages and invalidates clamped finer mips. Pair with
@@ -1329,7 +1418,18 @@ fn should_detach_dead(dead_since: &AtomicU64, frame: u64, grace: u64) -> bool {
     }
 }
 
-pub(crate) fn add_slot(t: &Arc<MetalTexture>) -> bool {
+/// Records that a live descriptor-heap slot now views `t` (and lists `t` in
+/// [`VIEWED`] once if it is CPU-fed). Under `WINMAC_TEX_MIP_HYGIENE=1`, folds
+/// `viewed_mip` atomically into `slot_mip` alongside the slot-count increment.
+/// A copy never uploaded is uploaded before the next submission, and with
+/// `WINMAC_METAL_LATE_ENTRIES` also one whose memory was written or went
+/// unwatched since its upload ([`queue_upload`]). Whether the slot waits for
+/// an upload (always false without the switch).
+pub(crate) fn add_slot(t: &Arc<MetalTexture>, viewed_mip: Option<u8>) -> bool {
+    add_slot_with(t, viewed_mip, mip_hygiene_on())
+}
+
+fn add_slot_with(t: &Arc<MetalTexture>, viewed_mip: Option<u8>, hygiene: bool) -> bool {
     if t.target || t.card {
         return false;
     }
@@ -1340,19 +1440,48 @@ pub(crate) fn add_slot(t: &Arc<MetalTexture>) -> bool {
     if detach_grace_frames() != 0 {
         t.dead_since.store(0, Ordering::Relaxed);
     }
-    t.live_slots.fetch_add(1, Ordering::Relaxed);
+    let prev_packed = t
+        .slot_mip
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+            let slots = cur >> 8;
+            let old_mip = (cur & 0xFF) as u8;
+            let new_mip = match viewed_mip {
+                Some(l) if hygiene && !t.gpu_written.load(Ordering::Relaxed) => old_mip.min(l),
+                _ => old_mip,
+            };
+            Some(((slots + 1) << 8) | u64::from(new_mip))
+        })
+        .expect("fetch_update always returns Some");
+    let prev_slots = (prev_packed >> 8) as usize;
+    let prev_mip = (prev_packed & 0xFF) as u8;
     if !t.listed.swap(true, Ordering::Relaxed) {
         VIEWED.write().unwrap_or_else(|e| e.into_inner()).push(ViewedEntry::new(t.clone()));
     }
+    let mut queued_mip = false;
+    if hygiene && !t.gpu_written.load(Ordering::Acquire) && t.tried.load(Ordering::Acquire)
+        && let Some(l) = viewed_mip
+        && (prev_slots == 0 || (prev_mip != u8::MAX && l < prev_mip))
+    {
+        if needs_mip_refresh(t, l) {
+            t.needs_mip_upload.store(true, Ordering::Release);
+            t.checked.store(u64::MAX, Ordering::Relaxed);
+            UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
+            HAS_UNTRIED.store(true, Ordering::SeqCst);
+            queued_mip = true;
+            HYG_REBIND_QUEUED.fetch_add(1, Ordering::Relaxed);
+        } else {
+            HYG_REBIND_SAVED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     if crate::descriptor::metal::late_entries() {
-        return queue_upload(t);
+        return queue_upload(t) || queued_mip;
     }
     if (!t.tried.load(Ordering::Relaxed) || t.detached_unverified.load(Ordering::Acquire))
         && !t.gpu_written.load(Ordering::Relaxed)
     {
         t.checked.store(u64::MAX, Ordering::Relaxed);
         UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
-        HAS_UNTRIED.store(true, Ordering::Release);
+        HAS_UNTRIED.store(true, Ordering::SeqCst);
     }
     false
 }
@@ -1399,13 +1528,50 @@ pub(crate) fn take_stale_binds() -> u64 {
 
 /// Records that a live descriptor-heap slot stopped viewing `t`.
 pub(crate) fn remove_slot(t: &MetalTexture) {
+    remove_slot_with(t, mip_hygiene_on());
+}
+
+fn remove_slot_with(t: &MetalTexture, hygiene: bool) {
     if !t.target && !t.card {
         let f = crate::frame::current();
         if t.last_used.load(Ordering::Relaxed) != f {
             t.last_used.store(f, Ordering::Relaxed);
         }
-        t.live_slots.fetch_sub(1, Ordering::Relaxed);
+        let prev_packed = t
+            .slot_mip
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                let slots = cur >> 8;
+                let old_mip = (cur & 0xFF) as u8;
+                let new_slots = slots.saturating_sub(1);
+                let new_mip = if hygiene && new_slots == 0 { u8::MAX } else { old_mip };
+                Some((new_slots << 8) | u64::from(new_mip))
+            })
+            .expect("fetch_update always returns Some");
+        let prev_slots = (prev_packed >> 8) as usize;
+        let prev_mip = (prev_packed & 0xFF) as u8;
+        if hygiene && prev_slots == 1 && prev_mip != u8::MAX {
+            t.ever_reset_min_mip.store(true, Ordering::Relaxed);
+            HYG_UNBIND_RESETS.fetch_add(1, Ordering::Relaxed);
+        }
     }
+}
+
+/// Whether an entry drained from [`UNTRIED`] should be uploaded now.
+/// Under `hygiene`, dead entries (`live_slots == 0`) are skipped, marking
+/// never-uploaded (`!tried`) textures so copy destinations still upload them
+/// before partial GPU copies.
+fn should_upload_untried(t: &MetalTexture, late: bool, hygiene: bool) -> bool {
+    if t.gpu_written.load(Ordering::Relaxed) {
+        return false;
+    }
+    if hygiene && t.live_slots(Ordering::SeqCst) == 0 {
+        if !t.tried.load(Ordering::Relaxed) {
+            t.skipped_dead_untried.store(true, Ordering::Release);
+        }
+        HYG_DEAD_UNTRIED_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    late || !t.tried.load(Ordering::Relaxed) || t.needs_mip_upload.load(Ordering::Acquire)
 }
 
 struct UploadCmd {
@@ -1425,6 +1591,7 @@ struct DirtyWork {
     tex: Arc<MetalTexture>,
     tracked: bool,
     tried: bool,
+    viewed_mip: u8,
     copy: Vec<(usize, usize)>,
     zero: Vec<(usize, usize)>,
     sum: u64,
@@ -1443,7 +1610,7 @@ static NEXT_CHECK: AtomicU64 = AtomicU64::new(0);
 /// Uploads any newly bound CPU-fed textures queued by mid-frame `sync_heaps`
 /// that have not been tried yet in `frame`.
 pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
-    if !HAS_UNTRIED.swap(false, Ordering::AcqRel) {
+    if !HAS_UNTRIED.swap(false, Ordering::SeqCst) {
         return Vec::new();
     }
     let todo: Vec<Arc<MetalTexture>> = {
@@ -1453,16 +1620,20 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     let mut work: Vec<DirtyWork> = Vec::new();
     // `WINMAC_METAL_LATE_ENTRIES`: copies queued as stale ([`queue_upload`]) too.
     let late = crate::descriptor::metal::late_entries();
+    let hygiene = mip_hygiene_on();
     if late {
         let stale = todo
             .iter()
-            .filter(|t| t.tried.load(Ordering::Relaxed) && !t.needs_mip_upload.load(Ordering::Acquire) && !t.gpu_written.load(Ordering::Relaxed))
+            .filter(|t| {
+                (!hygiene || t.live_slots(Ordering::Relaxed) > 0)
+                    && t.tried.load(Ordering::Relaxed)
+                    && !t.needs_mip_upload.load(Ordering::Acquire)
+                    && !t.gpu_written.load(Ordering::Relaxed)
+            })
             .count();
         STALE_BINDS.fetch_add(stale as u64, Ordering::Relaxed);
     }
-    let untried = |t: &Arc<MetalTexture>| {
-        (late || !t.tried.load(Ordering::Relaxed) || t.needs_mip_upload.load(Ordering::Acquire)) && !t.gpu_written.load(Ordering::Relaxed)
-    };
+    let untried = |t: &Arc<MetalTexture>| should_upload_untried(t, late, hygiene);
     // `WINMAC_WATCH_BATCHES`: taken together, as a
     // frame's textures are.
     if crate::watch::batches() {
@@ -1526,10 +1697,30 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
 
 pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     let compact = viewed_scan();
-    let queued: Vec<Arc<MetalTexture>> = if !HAS_UNTRIED.swap(false, Ordering::AcqRel) {
+    let hygiene = mip_hygiene_on();
+    let queued: Vec<Arc<MetalTexture>> = if !HAS_UNTRIED.swap(false, Ordering::SeqCst) {
         Vec::new()
     } else if compact {
-        std::mem::take(&mut *UNTRIED.lock().unwrap_or_else(|e| e.into_inner()))
+        let raw = std::mem::take(&mut *UNTRIED.lock().unwrap_or_else(|e| e.into_inner()));
+        if hygiene {
+            raw.into_iter()
+                .filter(|t| {
+                    if t.gpu_written.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    if t.live_slots(Ordering::SeqCst) == 0 {
+                        if !t.tried.load(Ordering::Relaxed) {
+                            t.skipped_dead_untried.store(true, Ordering::Release);
+                        }
+                        HYG_DEAD_UNTRIED_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                        return false;
+                    }
+                    true
+                })
+                .collect()
+        } else {
+            raw
+        }
     } else {
         UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).clear();
         Vec::new()
@@ -1547,7 +1738,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         let mut i = 0usize;
         while i < viewed.len() {
             let gpu_w = viewed[i].tex.gpu_written.load(Ordering::Relaxed);
-            let live0 = viewed[i].tex.live_slots.load(Ordering::Relaxed) == 0;
+            let live0 = viewed[i].tex.live_slots(Ordering::Relaxed) == 0;
             if gpu_w || live0 {
                 if !gpu_w && grace != 0 && !should_detach_dead(&viewed[i].tex.dead_since, frame, grace) {
                     i += 1;
@@ -1559,7 +1750,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
                 }
                 t.listed.store(false, Ordering::Release);
                 // Re-check in case `add_slot` raced before `listed` cleared.
-                if t.live_slots.load(Ordering::Acquire) > 0 && !t.gpu_written.load(Ordering::Relaxed) {
+                if t.live_slots(Ordering::Acquire) > 0 && !t.gpu_written.load(Ordering::Relaxed) {
                     if !t.listed.swap(true, Ordering::AcqRel) {
                         viewed.push(ViewedEntry::new(t));
                     }
@@ -1631,7 +1822,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
                 continue;
             }
             let t = &e.tex;
-            if t.live_slots.load(Ordering::Relaxed) == 0 || t.gpu_written.load(Ordering::Relaxed) {
+            if t.live_slots(Ordering::Relaxed) == 0 || t.gpu_written.load(Ordering::Relaxed) {
                 continue;
             }
             let tried = t.tried.load(Ordering::Relaxed)
@@ -1782,14 +1973,24 @@ fn take_dirty_together(todo: Vec<Arc<MetalTexture>>, frame: u64, work: &mut Vec<
         memory: usize,
         len: usize,
         tried: bool,
+        viewed_mip: u8,
         mip_needed: bool,
         detached: bool,
     }
+    let hygiene = mip_hygiene_on();
     let mut pending: Vec<PendingTracked> = Vec::with_capacity(todo.len());
     // The textures to look at, with what was read of each before its tracker is made.
-    let mut eligible: Vec<(Arc<MetalTexture>, usize, usize, bool, bool)> = Vec::with_capacity(todo.len());
+    let mut eligible: Vec<(Arc<MetalTexture>, usize, usize, bool, u8, bool)> = Vec::with_capacity(todo.len());
     for t in todo {
         if t.target || t.gpu_written.load(Ordering::Relaxed) {
+            continue;
+        }
+        let (slots, viewed_mip) = t.slot_mip_snapshot(Ordering::Acquire);
+        if hygiene && slots == 0 {
+            if !t.tried.load(Ordering::Relaxed) {
+                t.skipped_dead_untried.store(true, Ordering::Release);
+            }
+            HYG_DEAD_TODO_SKIPPED.fetch_add(1, Ordering::Relaxed);
             continue;
         }
         let prev_frame = t.checked.swap(frame, Ordering::Relaxed);
@@ -1810,7 +2011,7 @@ fn take_dirty_together(todo: Vec<Arc<MetalTexture>>, frame: u64, work: &mut Vec<
         let mip_needed = t.needs_mip_upload.swap(false, Ordering::AcqRel);
         // mac (`WINMAC_FINAL_RANGES`): in a final range it has
         // no tracker and is taken once per generation.
-        match t.final_look(layout, tried, mip_needed, frame) {
+        match t.final_look(layout, tried, mip_needed, frame, viewed_mip, false) {
             FinalLook::No => {}
             FinalLook::Held => continue,
             FinalLook::Take(generation, copy, sum) => {
@@ -1821,7 +2022,7 @@ fn take_dirty_together(todo: Vec<Arc<MetalTexture>>, frame: u64, work: &mut Vec<
                     continue;
                 }
                 t.final_gen.store(generation, Ordering::Release);
-                work.push(DirtyWork { tex: t, tracked: true, tried, copy, zero: Vec::new(), sum });
+                work.push(DirtyWork { tex: t, tracked: true, tried, viewed_mip, copy, zero: Vec::new(), sum });
                 continue;
             }
         }
@@ -1829,27 +2030,27 @@ fn take_dirty_together(todo: Vec<Arc<MetalTexture>>, frame: u64, work: &mut Vec<
         // made again, wider (`WINMAC_METAL_TRACK_LEVELS`).
         if track_levels()
             && t.tracked_state.load(Ordering::Acquire) == 1
-            && t.tracked_now(layout) > t.tracked_len.load(Ordering::Relaxed)
+            && t.tracked_now_for(layout, viewed_mip) > t.tracked_len.load(Ordering::Relaxed)
         {
             t.detach_tracked();
         }
-        eligible.push((t, memory, len, tried, mip_needed));
+        eligible.push((t, memory, len, tried, viewed_mip, mip_needed));
     }
     // `WINMAC_WATCH_STRIPES`: the trackers of the
     // textures that have none yet are made in one hold of the guard lock.
     if crate::watch::tracks_together() {
         track_together(&eligible);
     }
-    for (t, memory, len, tried, mip_needed) in eligible {
+    for (t, memory, len, tried, viewed_mip, mip_needed) in eligible {
         let detached = t.detached_unverified.load(Ordering::Acquire);
-        if t.ensure_tracked() {
+        if t.ensure_tracked_for(viewed_mip) {
             if t.uploading.swap(true, Ordering::Acquire) {
                 if mip_needed {
                     t.needs_mip_upload.store(true, Ordering::Release);
                 }
                 continue;
             }
-            pending.push(PendingTracked { tex: t, memory, len, tried, mip_needed, detached });
+            pending.push(PendingTracked { tex: t, memory, len, tried, viewed_mip, mip_needed, detached });
         } else {
             let sum = sampled_sum(memory, len);
             if tried && !mip_needed && !detached && t.sum.load(Ordering::Relaxed) == sum {
@@ -1861,7 +2062,7 @@ fn take_dirty_together(todo: Vec<Arc<MetalTexture>>, frame: u64, work: &mut Vec<
                 }
                 continue;
             }
-            work.push(DirtyWork { tex: t, tracked: false, tried, copy: Vec::new(), zero: Vec::new(), sum });
+            work.push(DirtyWork { tex: t, tracked: false, tried, viewed_mip, copy: Vec::new(), zero: Vec::new(), sum });
         }
     }
     if pending.is_empty() {
@@ -1905,7 +2106,7 @@ fn take_dirty_together(todo: Vec<Arc<MetalTexture>>, frame: u64, work: &mut Vec<
             item.tex.uploading.store(false, Ordering::Release);
             continue;
         }
-        work.push(DirtyWork { tex: item.tex, tracked: true, tried: item.tried, copy, zero, sum: 0 });
+        work.push(DirtyWork { tex: item.tex, tracked: true, tried: item.tried, viewed_mip: item.viewed_mip, copy, zero, sum: 0 });
     }
 }
 
@@ -1914,11 +2115,11 @@ fn take_dirty_together(todo: Vec<Arc<MetalTexture>>, frame: u64, work: &mut Vec<
 /// there are two or more: made together (`watch::track_many`), so the guard
 /// lock is taken once for all. One that turns out not wholly trackable, or
 /// that got a tracker meanwhile, gives its new one back.
-fn track_together(eligible: &[(Arc<MetalTexture>, usize, usize, bool, bool)]) {
+fn track_together(eligible: &[(Arc<MetalTexture>, usize, usize, bool, u8, bool)]) {
     let need: Vec<(&Arc<MetalTexture>, usize, usize)> = eligible
         .iter()
         .filter(|(t, ..)| t.tracked_state.load(Ordering::Acquire) == 0)
-        .filter_map(|(t, memory, _, _, _)| Some((t, *memory, t.tracked_now(t.layout.as_ref()?))))
+        .filter_map(|(t, memory, _, _, viewed_mip, _)| Some((t, *memory, t.tracked_now_for(t.layout.as_ref()?, *viewed_mip))))
         .collect();
     if need.len() < 2 {
         return;
@@ -2447,7 +2648,6 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, want: Option<u32>, car
         tracked_len: std::sync::atomic::AtomicUsize::new(0),
         final_gen: AtomicU64::new(0),
         tried: AtomicBool::new(false),
-        min_viewed_mip: AtomicU8::new(u8::MAX),
         needs_mip_upload: AtomicBool::new(false),
         last_clamp: AtomicU8::new(u8::MAX),
         least_clamp: AtomicU8::new(u8::MAX),
@@ -2458,9 +2658,13 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, want: Option<u32>, car
         sum: AtomicU64::new(0),
         uploading: AtomicBool::new(false),
         listed: AtomicBool::new(false),
-        live_slots: AtomicUsize::new(0),
         dead_since: AtomicU64::new(0),
         detached_unverified: AtomicBool::new(false),
+        slot_mip: AtomicU64::new(MetalTexture::pack_slot_mip(0, u8::MAX)),
+        uploaded_min_mip: AtomicU8::new(u8::MAX),
+        skipped_dead_untried: AtomicBool::new(false),
+        ever_reset_min_mip: AtomicBool::new(false),
+        copied_unwatched: AtomicBool::new(false),
         last_used: AtomicU64::new(crate::frame::current()),
         est_bytes,
         views: RwLock::new(HashMap::new()),
@@ -2656,7 +2860,7 @@ pub(crate) fn pool_census(w: crate::streamed::Windows) -> PoolTextures {
         }
         let at = w.bound(t.memory);
         let end = (w.gpu + w.size).min(at + layout.size as usize);
-        let level_end = end.min(at + t.tracked_now(layout));
+        let level_end = end.min(at + t.tracked_now_for(layout, t.min_viewed_mip(Ordering::Acquire)));
         chains.push((at, end));
         levels.push((at, level_end));
         if matches!(t.tracked_state.load(Ordering::Relaxed), 1) {
@@ -2884,7 +3088,7 @@ fn resize(t: &Arc<MetalTexture>, key: (MemoryKey, u64), memory: usize, desc: &Re
     if n.drop != wanted {
         return t.clone();
     }
-    add_slot(&n);
+    add_slot(&n, want.map(|l| l.min(255) as u8));
     *next = Some(n.clone());
     PREPARED.lock().unwrap_or_else(|e| e.into_inner()).push((t.clone(), n, now, None));
     DEFERRED.with(|d| d.set(true));
@@ -3744,7 +3948,6 @@ impl MetalTexture {
                         tracked_len: std::sync::atomic::AtomicUsize::new(0),
                         final_gen: AtomicU64::new(0),
                         tried: AtomicBool::new(true),
-                        min_viewed_mip: AtomicU8::new(0),
                         needs_mip_upload: AtomicBool::new(false),
                         last_clamp: AtomicU8::new(u8::MAX),
                         least_clamp: AtomicU8::new(u8::MAX),
@@ -3755,9 +3958,13 @@ impl MetalTexture {
                         sum: AtomicU64::new(0),
                         uploading: AtomicBool::new(false),
                         listed: AtomicBool::new(false),
-                        live_slots: AtomicUsize::new(0),
                         dead_since: AtomicU64::new(0),
                         detached_unverified: AtomicBool::new(false),
+                        slot_mip: AtomicU64::new(MetalTexture::pack_slot_mip(0, 0)),
+                        uploaded_min_mip: AtomicU8::new(0),
+                        skipped_dead_untried: AtomicBool::new(false),
+                        ever_reset_min_mip: AtomicBool::new(false),
+                        copied_unwatched: AtomicBool::new(false),
                         last_used: AtomicU64::new(0),
                         est_bytes: 0,
                         views: RwLock::new(HashMap::new()),
@@ -3838,7 +4045,13 @@ impl MetalTexture {
     }
 
     /// Attaches a write-watch tracker for this texture if eligible (`tracked_state == 0`).
+    #[cfg(test)]
+    #[allow(dead_code)]
     fn ensure_tracked(&self) -> bool {
+        self.ensure_tracked_for(self.min_viewed_mip(Ordering::Acquire))
+    }
+
+    fn ensure_tracked_for(&self, viewed_mip: u8) -> bool {
         match self.tracked_state.load(Ordering::Acquire) {
             1 => return true,
             2 | FINAL => return false,
@@ -3848,7 +4061,7 @@ impl MetalTexture {
             self.tracked_state.store(2, Ordering::Release);
             return false;
         };
-        let len = self.tracked_now(layout);
+        let len = self.tracked_now_for(layout, viewed_mip);
         let end = self.memory + len;
         let made = crate::watch::track(self.memory, len, true).filter(|t| t.untracked(self.memory, end).is_empty());
         let mut g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
@@ -3874,27 +4087,75 @@ impl MetalTexture {
         }
     }
 
+    #[inline]
+    const fn pack_slot_mip(live_slots: usize, min_viewed_mip: u8) -> u64 {
+        ((live_slots as u64) << 8) | (min_viewed_mip as u64)
+    }
+
+    #[inline]
+    pub(crate) fn slot_mip_snapshot(&self, ord: Ordering) -> (usize, u8) {
+        let packed = self.slot_mip.load(ord);
+        ((packed >> 8) as usize, (packed & 0xFF) as u8)
+    }
+
+    #[inline]
+    pub(crate) fn live_slots(&self, ord: Ordering) -> usize {
+        self.slot_mip_snapshot(ord).0
+    }
+
+    #[inline]
+    pub(crate) fn min_viewed_mip(&self, ord: Ordering) -> u8 {
+        self.slot_mip_snapshot(ord).1
+    }
+
+    #[inline]
+    fn swap_min_viewed_mip(&self, mip: u8) -> u8 {
+        let prev = self
+            .slot_mip
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some((cur & !0xFF) | u64::from(mip))
+            })
+            .expect("fetch_update always returns Some");
+        (prev & 0xFF) as u8
+    }
+
+    /// True if `refresh_untried` / `refresh_viewed` skipped uploading this
+    /// texture while `live_slots == 0` and it has not been uploaded or written
+    /// by the GPU since.
+    #[inline]
+    pub(crate) fn skipped_unuploaded(&self) -> bool {
+        self.skipped_dead_untried.load(Ordering::Acquire)
+            && !self.tried.load(Ordering::Relaxed)
+            && !self.gpu_written.load(Ordering::Acquire)
+    }
+
     /// The bytes a tracker made now is for ([`tracked_bytes`]).
-    fn tracked_now(&self, layout: &winmac_formats::texture::Layout) -> usize {
+    fn tracked_now_for(&self, layout: &winmac_formats::texture::Layout, viewed_mip: u8) -> usize {
         let mips = self.mips.min(layout.mips.len() as u32);
-        tracked_bytes(layout, track_levels(), self.min_viewed_mip.load(Ordering::Acquire), self.drop, mips)
+        tracked_bytes(layout, track_levels(), viewed_mip, self.drop, mips)
     }
 
     /// mac (`WINMAC_FINAL_RANGES`): the generation of the final
     /// range that holds all the bytes a tracker of this texture would be
     /// for, if one does (`crate::finals`; the range is kept at the address
     /// the GPU is given, in the pager's window B).
-    fn final_cover(&self, layout: &winmac_formats::texture::Layout) -> Option<u64> {
+    fn final_cover(&self, layout: &winmac_formats::texture::Layout, viewed_mip: u8, force_all_mips: bool) -> Option<u64> {
         let at = crate::streamed::bound(self.memory);
-        crate::finals::covering(at, at + self.tracked_now(layout))
+        let len = if force_all_mips { layout.size as usize } else { self.tracked_now_for(layout, viewed_mip) };
+        crate::finals::covering(at, at + len)
     }
 
     /// Whether a texture held from a final range ([`FINAL`]) is to be
     /// looked at: its range is another now, or gone.
     fn final_stale(&self) -> bool {
+        self.final_stale_for(self.min_viewed_mip(Ordering::Acquire))
+    }
+
+    fn final_stale_for(&self, viewed_mip: u8) -> bool {
         let Some(layout) = self.layout.as_ref() else { return true };
         // With the check every look counts: its turn comes by the frame.
-        crate::finals::check() || self.final_cover(layout) != Some(self.final_gen.load(Ordering::Acquire))
+        crate::finals::check()
+            || self.final_cover(layout, viewed_mip, false) != Some(self.final_gen.load(Ordering::Acquire))
     }
 
     /// What the final ranges say of this texture at a look in frame
@@ -3902,12 +4163,20 @@ impl MetalTexture {
     /// state is [`FINAL`]; out of one again the state is 0, and the tracker
     /// then made starts with every page changed, so what was written
     /// meanwhile is found by the pages' hashes.
-    fn final_look(&self, layout: &winmac_formats::texture::Layout, tried: bool, mip_needed: bool, frame: u64) -> FinalLook {
+    fn final_look(
+        &self,
+        layout: &winmac_formats::texture::Layout,
+        tried: bool,
+        mip_needed: bool,
+        frame: u64,
+        viewed_mip: u8,
+        force_all_mips: bool,
+    ) -> FinalLook {
         if !crate::finals::on() {
             return FinalLook::No;
         }
         let state = self.tracked_state.load(Ordering::Acquire);
-        let Some(generation) = self.final_cover(layout) else {
+        let Some(generation) = self.final_cover(layout, viewed_mip, force_all_mips) else {
             if state == FINAL {
                 let _g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
                 self.tracked_state.store(0, Ordering::Release);
@@ -3931,7 +4200,7 @@ impl MetalTexture {
             self.final_gen.store(0, Ordering::Release);
             FINAL_COUNTS[FINAL_ENTERED].fetch_add(1, Ordering::Relaxed);
         }
-        let len = self.tracked_now(layout);
+        let len = if force_all_mips { layout.size as usize } else { self.tracked_now_for(layout, viewed_mip) };
         let whole = || vec![(self.memory, self.memory + len)];
         let sum = |on: bool| if on { sampled_sum(self.memory, len) } else { 0 };
         let check = crate::finals::check();
@@ -3997,6 +4266,7 @@ impl MetalTexture {
     pub(crate) fn gpu_wrote(&self) {
         self.written.store(crate::frame::current(), Ordering::Relaxed);
         self.gpu_written.store(true, Ordering::Relaxed);
+        self.skipped_dead_untried.store(false, Ordering::Release);
         self.tried.store(true, Ordering::Relaxed);
     }
 
@@ -4006,28 +4276,45 @@ impl MetalTexture {
     /// stream.
     #[cfg(test)]
     pub(crate) fn refresh(&self, frame: u64, stream: &mut Stream) -> Option<Staging> {
-        let (tracked, tried, copy, zero, sum) = self.take_dirty_inner(frame, false)?;
+        let (tracked, tried, _unwatched, viewed_mip, copy, zero, sum) =
+            self.take_dirty_inner(frame, false, false)?;
         let mut cmds = Vec::new();
         let mut batch = StagingBatch::default();
-        self.detile_dirty_inner(tracked, tried, &copy, &zero, sum, &mut cmds, &mut batch);
+        self.detile_dirty_inner(tracked, tried, false, None, viewed_mip, &copy, &zero, sum, &mut cmds, &mut batch);
         for c in cmds {
             stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
         }
         batch.finish()
     }
 
+    #[allow(clippy::type_complexity)]
+    fn take_refresh_now_with(
+        &self,
+        frame: u64,
+        hygiene: bool,
+    ) -> Option<(bool, bool, Option<usize>, u8, Vec<(usize, usize)>, Vec<(usize, usize)>, u64)> {
+        if !hygiene {
+            let prev = self.swap_min_viewed_mip(0);
+            if prev != 0 {
+                self.needs_mip_upload.store(true, Ordering::Release);
+            }
+        }
+        self.take_dirty_inner(frame, true, hygiene)
+    }
+
     /// Like [`refresh`], without the once-per-frame `checked` short-circuit,
     /// for copy sources (`CopyTextureRegion`) whose memory may have been
-    /// written again later in the same frame.
+    /// written again later in the same frame. Under `WINMAC_TEX_MIP_HYGIENE=1`,
+    /// uploads all mip levels for this copy pass without permanently pinning
+    /// `min_viewed_mip` to `0`, and promotes recurring unwatched copies to
+    /// full-chain tracking once.
     pub(crate) fn refresh_now(&self, frame: u64, stream: &mut Stream) -> Option<Staging> {
-        let prev = self.min_viewed_mip.swap(0, Ordering::AcqRel);
-        if prev != 0 {
-            self.needs_mip_upload.store(true, Ordering::Release);
-        }
-        let (tracked, tried, copy, zero, sum) = self.take_dirty_inner(frame, true)?;
+        let hygiene = mip_hygiene_on();
+        let (tracked, tried, unwatched_from, viewed_mip, copy, zero, sum) =
+            self.take_refresh_now_with(frame, hygiene)?;
         let mut cmds = Vec::new();
         let mut batch = StagingBatch::default();
-        self.detile_dirty_inner(tracked, tried, &copy, &zero, sum, &mut cmds, &mut batch);
+        self.detile_dirty_inner(tracked, tried, hygiene, unwatched_from, viewed_mip, &copy, &zero, sum, &mut cmds, &mut batch);
         for c in cmds {
             stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
         }
@@ -4035,12 +4322,38 @@ impl MetalTexture {
     }
 
     fn take_dirty(self: &Arc<Self>, frame: u64) -> Option<DirtyWork> {
-        let (tracked, tried, copy, zero, sum) = self.take_dirty_inner(frame, false)?;
-        Some(DirtyWork { tex: self.clone(), tracked, tried, copy, zero, sum })
+        let (tracked, tried, _unwatched, viewed_mip, copy, zero, sum) =
+            self.take_dirty_inner_with(frame, false, false, mip_hygiene_on())?;
+        Some(DirtyWork { tex: self.clone(), tracked, tried, viewed_mip, copy, zero, sum })
     }
 
-    fn take_dirty_inner(&self, frame: u64, force_check: bool) -> Option<(bool, bool, Vec<(usize, usize)>, Vec<(usize, usize)>, u64)> {
+    #[allow(clippy::type_complexity)]
+    fn take_dirty_inner(
+        &self,
+        frame: u64,
+        force_check: bool,
+        force_all_mips: bool,
+    ) -> Option<(bool, bool, Option<usize>, u8, Vec<(usize, usize)>, Vec<(usize, usize)>, u64)> {
+        self.take_dirty_inner_with(frame, force_check, force_all_mips, false)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn take_dirty_inner_with(
+        &self,
+        frame: u64,
+        force_check: bool,
+        force_all_mips: bool,
+        skip_dead: bool,
+    ) -> Option<(bool, bool, Option<usize>, u8, Vec<(usize, usize)>, Vec<(usize, usize)>, u64)> {
         if self.target || self.gpu_written.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (slots, viewed_mip) = self.slot_mip_snapshot(Ordering::Acquire);
+        if skip_dead && slots == 0 {
+            if !self.tried.load(Ordering::Relaxed) {
+                self.skipped_dead_untried.store(true, Ordering::Release);
+            }
+            HYG_DEAD_TODO_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         let prev_frame = self.checked.swap(frame, Ordering::Relaxed);
@@ -4061,7 +4374,7 @@ impl MetalTexture {
         }
         // mac (`WINMAC_FINAL_RANGES`): in a final range it has
         // no tracker and is taken once per generation.
-        match self.final_look(layout, tried, mip_needed, frame) {
+        match self.final_look(layout, tried, mip_needed, frame, viewed_mip, force_all_mips) {
             FinalLook::No => {}
             FinalLook::Held => return None,
             FinalLook::Take(generation, copy, sum) => {
@@ -4072,30 +4385,56 @@ impl MetalTexture {
                     return None;
                 }
                 self.final_gen.store(generation, Ordering::Release);
-                return Some((true, tried, copy, Vec::new(), sum));
+                return Some((true, tried, None, viewed_mip, copy, Vec::new(), sum));
             }
         }
+        let full_len = self.tracked_now_for(layout, 0);
+        let promoted = if force_all_mips
+            && self.tracked_state.load(Ordering::Acquire) == 1
+            && self.copied_unwatched.load(Ordering::Acquire)
+            && self.tracked_len.load(Ordering::Relaxed) < full_len
+        {
+            self.detach_tracked();
+            HYG_COPY_PROMOTED.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        };
+        let track_mip = if promoted { 0 } else { viewed_mip };
         // mac: a view names a finer level than the tracker covers: it is
         // made again, wider (`WINMAC_METAL_TRACK_LEVELS`).
-        if track_levels()
+        if !promoted
+            && track_levels()
             && self.tracked_state.load(Ordering::Acquire) == 1
-            && self.tracked_now(layout) > self.tracked_len.load(Ordering::Relaxed)
+            && self.tracked_now_for(layout, track_mip) > self.tracked_len.load(Ordering::Relaxed)
         {
             self.detach_tracked();
         }
         let detached = self.detached_unverified.load(Ordering::Acquire);
-        let is_tracked = self.ensure_tracked();
+        let is_tracked = self.ensure_tracked_for(track_mip);
+        let unwatched_from = if force_all_mips && is_tracked {
+            let tl = self.tracked_len.load(Ordering::Acquire);
+            if tl < full_len {
+                self.copied_unwatched.store(true, Ordering::Release);
+                HYG_COPY_UNWATCHED.fetch_add(1, Ordering::Relaxed);
+                Some(tl)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let (copy, zero, sum) = if is_tracked {
             let g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
             let Some(t) = g.as_ref() else { return None };
-            if tried && !mip_needed && !detached && t.clean() {
+            if tried && !mip_needed && !detached && unwatched_from.is_none() && t.clean() {
                 return None;
             }
             let (mut copy, zero) = t.take_split(memory, memory + len);
             if detached {
                 copy = vec![(memory, memory + len)];
             }
-            if tried && !mip_needed && !detached && copy.is_empty() && zero.is_empty() {
+            if tried && !mip_needed && !detached && unwatched_from.is_none() && copy.is_empty() && zero.is_empty() {
                 return None;
             }
             (copy, zero, 0)
@@ -4119,17 +4458,21 @@ impl MetalTexture {
             }
             return None;
         }
-        Some((is_tracked, tried, copy, zero, sum))
+        Some((is_tracked, tried, unwatched_from, viewed_mip, copy, zero, sum))
     }
 
     fn detile_dirty(&self, dw: &DirtyWork, cmds: &mut Vec<UploadCmd>, batch: &mut StagingBatch) {
-        self.detile_dirty_inner(dw.tracked, dw.tried, &dw.copy, &dw.zero, dw.sum, cmds, batch);
+        self.detile_dirty_inner(dw.tracked, dw.tried, false, None, dw.viewed_mip, &dw.copy, &dw.zero, dw.sum, cmds, batch);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn detile_dirty_inner(
         &self,
         is_tracked: bool,
         tried: bool,
+        force_all_mips: bool,
+        unwatched_from: Option<usize>,
+        viewed_mip: u8,
         copy: &[(usize, usize)],
         zero: &[(usize, usize)],
         sum: u64,
@@ -4170,6 +4513,7 @@ impl MetalTexture {
         let mut unmapped_pages: Vec<(usize, usize, usize)> = Vec::new();
         let mut plan: Vec<(usize, Band)> = Vec::new();
         let mut first_upload_subs: Vec<usize> = Vec::new();
+        let mut done_mip = 0u32;
         if is_tracked {
             for &(f, e) in copy {
                 for p in f / page..e.div_ceil(page) {
@@ -4181,11 +4525,18 @@ impl MetalTexture {
                     st.unmapped.insert(p);
                 }
             }
-            let min_mip = {
-                let v = self.min_viewed_mip.load(Ordering::Acquire);
-                if v == u8::MAX || u32::from(v) >= mips { 0 } else { u32::from(v) }
+            if let Some(tl) = unwatched_from {
+                for p in (memory + tl) / page..(memory + len).div_ceil(page) {
+                    st.unmapped.remove(&p);
+                }
+            }
+            let min_mip = if force_all_mips || viewed_mip == u8::MAX || u32::from(viewed_mip) >= mips {
+                0
+            } else {
+                u32::from(viewed_mip)
             };
-            if !tried && copy.is_empty() {
+            done_mip = min_mip;
+            if !tried && copy.is_empty() && unwatched_from.is_none() {
                 // Only mark viewed mips as zero/unmapped; leave finer unviewed mips
                 // at sentinel `0` so lowering `min_viewed_mip` later still inspects them.
                 for sub in 0..sub_count {
@@ -4206,6 +4557,8 @@ impl MetalTexture {
                     }
                 }
                 self.detached_unverified.store(false, Ordering::Release);
+                self.skipped_dead_untried.store(false, Ordering::Release);
+                self.uploaded_min_mip.fetch_min(min_mip.max(self.drop).min(255) as u8, Ordering::Release);
                 self.tried.store(true, Ordering::Relaxed);
                 self.uploading.store(false, Ordering::Release);
                 TILED.with(|buf| {
@@ -4257,6 +4610,15 @@ impl MetalTexture {
                 for &(f, e) in copy.iter().chain(zero) {
                     let lo = f.max(memory) / page;
                     let hi = e.min(memory + len).div_ceil(page);
+                    for p in lo..hi {
+                        if p >= first_page && p - first_page < num_pages {
+                            dirty_pis.push(p - first_page);
+                        }
+                    }
+                }
+                if let Some(tl) = unwatched_from {
+                    let lo = (memory + tl) / page;
+                    let hi = (memory + len).div_ceil(page);
                     for p in lo..hi {
                         if p >= first_page && p - first_page < num_pages {
                             dirty_pis.push(p - first_page);
@@ -4330,6 +4692,8 @@ impl MetalTexture {
                 && (0..sub_count).all(|sub| sub as u32 % mips < min_mip || st.hashes[sub] != 0)
             {
                 CLEAN_PLAN_SKIPS.fetch_add(1, Ordering::Relaxed);
+                self.skipped_dead_untried.store(false, Ordering::Release);
+                self.uploaded_min_mip.fetch_min(done_mip.max(self.drop).min(255) as u8, Ordering::Release);
                 self.sum.store(sum, Ordering::Relaxed);
                 self.uploading.store(false, Ordering::Release);
                 TILED.with(|buf| {
@@ -4397,6 +4761,8 @@ impl MetalTexture {
             if sum == 1 && !crate::texture::committed(memory as *const u8, len) {
                 self.sum.store(1, Ordering::Relaxed);
                 self.detached_unverified.store(false, Ordering::Release);
+                self.skipped_dead_untried.store(false, Ordering::Release);
+                self.uploaded_min_mip.fetch_min(self.drop.min(255) as u8, Ordering::Release);
                 self.tried.store(true, Ordering::Relaxed);
                 self.uploading.store(false, Ordering::Release);
                 TILED.with(|buf| {
@@ -4422,6 +4788,8 @@ impl MetalTexture {
                 }
             }
             self.detached_unverified.store(false, Ordering::Release);
+            self.skipped_dead_untried.store(false, Ordering::Release);
+            self.uploaded_min_mip.fetch_min(done_mip.max(self.drop).min(255) as u8, Ordering::Release);
             self.tried.store(true, Ordering::Relaxed);
             self.sum.store(sum, Ordering::Relaxed);
             self.uploading.store(false, Ordering::Release);
@@ -4434,7 +4802,7 @@ impl MetalTexture {
             return;
         }
         ensure_tiled(&mut tiled_vec);
-        {
+        let all_subs_ok = {
             let tiled = &mut tiled_vec[..len];
             // Read only the tiled bytes actually needed by the plan.
             let mut read_spans: Vec<(usize, usize)> = Vec::new();
@@ -4597,7 +4965,8 @@ impl MetalTexture {
                 TEST_UPLOADS.fetch_add(1, Ordering::Relaxed);
             }
             let _ = uploaded_any;
-        }
+            failed_subs.is_empty()
+        };
         TILED.with(|buf| {
             let mut slot = buf.borrow_mut();
             if tiled_vec.capacity() > slot.capacity() {
@@ -4605,6 +4974,10 @@ impl MetalTexture {
             }
         });
         self.detached_unverified.store(false, Ordering::Release);
+        self.skipped_dead_untried.store(false, Ordering::Release);
+        if all_subs_ok {
+            self.uploaded_min_mip.fetch_min(done_mip.max(self.drop).min(255) as u8, Ordering::Release);
+        }
         self.tried.store(true, Ordering::Relaxed);
         self.sum.store(sum, Ordering::Relaxed);
         self.uploading.store(false, Ordering::Release);
@@ -4943,7 +5316,10 @@ mod tests {
         }
         let texs: Vec<Arc<MetalTexture>> =
             [pool, pool + BYTES].iter().map(|&at| Arc::new(make(at, &desc, 0, None).expect("Metal texture"))).collect();
-        let tracked = texs[0].tracked_now(texs[0].layout.as_ref().expect("a layout"));
+        let tracked = texs[0].tracked_now_for(
+            texs[0].layout.as_ref().expect("a layout"),
+            texs[0].min_viewed_mip(Ordering::Acquire),
+        );
         assert!(tracked <= BYTES, "the first texture's bytes end before the second's");
         crate::finals::make(pool, pool + tracked);
         let round = |frame: u64, together: bool| -> Vec<usize> {
@@ -5199,7 +5575,11 @@ mod tests {
             detached_unverified: AtomicBool::new(false),
             final_gen: AtomicU64::new(0),
             tried: AtomicBool::new(true),
-            min_viewed_mip: AtomicU8::new(0),
+            slot_mip: AtomicU64::new(MetalTexture::pack_slot_mip(0, 0)),
+            uploaded_min_mip: AtomicU8::new(0),
+            skipped_dead_untried: AtomicBool::new(false),
+            ever_reset_min_mip: AtomicBool::new(false),
+            copied_unwatched: AtomicBool::new(false),
             needs_mip_upload: AtomicBool::new(false),
             last_clamp: AtomicU8::new(u8::MAX),
             least_clamp: AtomicU8::new(u8::MAX),
@@ -5210,9 +5590,77 @@ mod tests {
             sum: AtomicU64::new(0),
             uploading: AtomicBool::new(false),
             listed: AtomicBool::new(false),
-            live_slots: AtomicUsize::new(0),
             last_used: AtomicU64::new(0),
             est_bytes: 0,
+            views: RwLock::new(HashMap::new()),
+            drop: 0,
+            floor: 0,
+            finer_since: AtomicU64::new(u64::MAX),
+            next: Mutex::new(None),
+            ready_since: AtomicU64::new(u64::MAX),
+            twin: OnceLock::new(),
+            written: AtomicU64::new(u64::MAX),
+            evicted: AtomicBool::new(false),
+            reset_orphan: AtomicBool::new(false),
+            pool: None,
+        })
+    }
+
+    fn synthetic_cpu_texture(
+        memory: usize,
+        mips: u32,
+        layout: Option<winmac_formats::texture::Layout>,
+        min_mip: u8,
+        tried: bool,
+        uploaded_min_mip: u8,
+    ) -> Arc<MetalTexture> {
+        let est_bytes = layout.as_ref().map_or(0, |l| l.size);
+        let spans = layout
+            .as_ref()
+            .map(|l| subresource_spans(l, 1, mips))
+            .unwrap_or_default();
+        Arc::new(MetalTexture {
+            handle: 0,
+            resource_id: 0,
+            format: mtl::BC7_RGBA_UNORM,
+            console_format: 98,
+            kind: kind::TWO,
+            width: 1024,
+            height: 1024,
+            depth_or_layers: 1,
+            mips,
+            samples: 1,
+            target: false,
+            card: false,
+            gpu_written: AtomicBool::new(false),
+            usage: 0x11,
+            memory,
+            layout,
+            spans,
+            state: Mutex::new(RefreshState::default()),
+            checked: AtomicU64::new(1),
+            sum: AtomicU64::new(0),
+            uploading: AtomicBool::new(false),
+            listed: AtomicBool::new(true),
+            slot_mip: AtomicU64::new(MetalTexture::pack_slot_mip(0, min_mip)),
+            uploaded_min_mip: AtomicU8::new(uploaded_min_mip),
+            skipped_dead_untried: AtomicBool::new(false),
+            ever_reset_min_mip: AtomicBool::new(false),
+            copied_unwatched: AtomicBool::new(false),
+            last_used: AtomicU64::new(0),
+            est_bytes,
+            tracked: Mutex::new(None),
+            tracked_state: AtomicU8::new(0),
+            tracked_bit: AtomicU32::new(u32::MAX),
+            tracked_len: std::sync::atomic::AtomicUsize::new(0),
+            final_gen: AtomicU64::new(0),
+            tried: AtomicBool::new(tried),
+            needs_mip_upload: AtomicBool::new(false),
+            last_clamp: AtomicU8::new(u8::MAX),
+            least_clamp: AtomicU8::new(u8::MAX),
+            last_view: Default::default(),
+            views_made: Default::default(),
+            slot_levels: Default::default(),
             views: RwLock::new(HashMap::new()),
             drop: 0,
             floor: 0,
@@ -5288,5 +5736,231 @@ mod tests {
         if std::env::var_os("WINMAC_TEX_REVERIFY_DETACHED").is_none() {
             assert!(!reverify_detached_on());
         }
+    }
+
+    #[test]
+    fn slot_mip_atomic_pack_reset_on_unbind_and_ignore_unviewed_note() {
+        let tex = synthetic_cpu_texture(0, 8, None, u8::MAX, false, u8::MAX);
+        // Hygiene on: uncommitted view (live_slots == 0) must not poison min_viewed_mip.
+        note_viewed_mip_with(&tex, 0, true);
+        assert_eq!(tex.live_slots(Ordering::Acquire), 0);
+        assert_eq!(tex.min_viewed_mip(Ordering::Acquire), u8::MAX);
+
+        // First bind folds mip 3 atomically.
+        assert!(!add_slot_with(&tex, Some(3), true));
+        assert_eq!(tex.live_slots(Ordering::Acquire), 1);
+        assert_eq!(tex.min_viewed_mip(Ordering::Acquire), 3);
+
+        // Second bind with finer mip 1 lowers it; coarser bind 5 leaves it at 1.
+        assert!(!add_slot_with(&tex, Some(1), true));
+        assert!(!add_slot_with(&tex, Some(5), true));
+        assert_eq!(tex.live_slots(Ordering::Acquire), 3);
+        assert_eq!(tex.min_viewed_mip(Ordering::Acquire), 1);
+
+        // Partial unbinds keep min_viewed_mip at 1; final unbind resets to u8::MAX.
+        remove_slot_with(&tex, true);
+        remove_slot_with(&tex, true);
+        assert_eq!(tex.live_slots(Ordering::Acquire), 1);
+        assert_eq!(tex.min_viewed_mip(Ordering::Acquire), 1);
+        assert!(!tex.ever_reset_min_mip.load(Ordering::Relaxed));
+
+        remove_slot_with(&tex, true);
+        assert_eq!(tex.live_slots(Ordering::Acquire), 0);
+        assert_eq!(tex.min_viewed_mip(Ordering::Acquire), u8::MAX);
+        assert!(tex.ever_reset_min_mip.load(Ordering::Relaxed));
+
+        // Legacy mode (hygiene = false) retains min_viewed_mip across unbind.
+        assert!(!add_slot_with(&tex, None, false));
+        note_viewed_mip_with(&tex, 2, false);
+        assert_eq!(tex.min_viewed_mip(Ordering::Acquire), 2);
+        remove_slot_with(&tex, false);
+        assert_eq!(tex.live_slots(Ordering::Acquire), 0);
+        assert_eq!(tex.min_viewed_mip(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn dead_untried_skip_sets_skipped_unuploaded_and_clears_on_gpu_wrote() {
+        let tex = synthetic_cpu_texture(0, 8, None, u8::MAX, false, u8::MAX);
+        // Legacy mode still uploads dead untried entries.
+        assert!(should_upload_untried(&tex, false, false));
+        assert!(!tex.skipped_unuploaded());
+
+        // Hygiene mode skips dead untried entries and marks them for copy-dst safety.
+        assert!(!should_upload_untried(&tex, false, true));
+        assert!(tex.skipped_unuploaded());
+
+        // A live slot allows upload again.
+        assert!(!add_slot_with(&tex, Some(0), true));
+        assert!(should_upload_untried(&tex, false, true));
+        remove_slot_with(&tex, true);
+
+        // Once the GPU writes it, `skipped_unuploaded` clears permanently.
+        tex.gpu_wrote();
+        assert!(!tex.skipped_unuploaded());
+        assert!(!should_upload_untried(&tex, true, true));
+    }
+
+    #[test]
+    fn rebind_finer_than_uploaded_min_mip_queues_mip_upload() {
+        let tex = synthetic_cpu_texture(0, 8, None, u8::MAX, true, 3);
+        // Rebinding at mip 4 (>= uploaded_min_mip 3) does not request a finer upload.
+        assert!(!add_slot_with(&tex, Some(4), true));
+        assert!(!tex.needs_mip_upload.load(Ordering::Acquire));
+        remove_slot_with(&tex, true);
+
+        // Rebinding at mip 1 (< uploaded_min_mip 3) sets needs_mip_upload and invalidates checked.
+        tex.checked.store(42, Ordering::Relaxed);
+        assert!(!add_slot_with(&tex, Some(1), true));
+        assert!(tex.needs_mip_upload.load(Ordering::Acquire));
+        assert_eq!(tex.checked.load(Ordering::Relaxed), u64::MAX);
+        assert_eq!(tex.min_viewed_mip(Ordering::Acquire), 1);
+        remove_slot_with(&tex, true);
+    }
+
+    #[test]
+    fn non_sticky_take_dirty_preserves_coarse_min_viewed_mip() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+
+        let res = crate::resource::test_texture(1024, 1024, 98, 0);
+        let (_, mut desc) = crate::resource::texture_memory(res).expect("test texture desc");
+        desc.mip_levels = 11;
+        let layout = crate::resource::texture_layout(&desc).expect("BC7 layout").planes[0].layout.clone();
+        let len = layout.size as usize;
+        let alloc_len = len.next_multiple_of(crate::watch::PAGE);
+        // SAFETY: fresh write-watched allocation owned by this test.
+        let mem = unsafe {
+            VirtualAlloc(std::ptr::null(), alloc_len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(mem, 0);
+
+        let tex = synthetic_cpu_texture(mem, u32::from(desc.mip_levels).min(layout.mips.len() as u32), Some(layout.clone()), 3, true, 3);
+        // Attach a narrowed tracker strictly shorter than `layout.size` and drain it so it is clean.
+        let narrow_len = tracked_bytes(&layout, true, 3, 0, tex.mips);
+        assert!(narrow_len < len, "expected narrowed tracker {narrow_len} < {len}");
+        let tracked = crate::watch::track(mem, narrow_len, true).expect("track narrow range");
+        let _ = tracked.take_split(mem, mem + len);
+        assert!(tracked.clean());
+        {
+            let mut g = tex.tracked.lock().unwrap_or_else(|e| e.into_inner());
+            *g = Some(tracked);
+        }
+        tex.tracked_len.store(narrow_len, Ordering::Release);
+        tex.tracked_state.store(1, Ordering::Release);
+
+        // `force_all_mips = true` must NOT early-return on a clean narrowed tracker
+        // and must NOT mutate `min_viewed_mip` away from 3.
+        let taken = tex.take_dirty_inner(2, true, true);
+        let (is_tracked, _, unwatched_from, viewed_mip, _, _, _) =
+            taken.expect("force_all_mips must inspect unwatched bytes beyond tracked_len");
+        assert!(is_tracked);
+        assert_eq!(unwatched_from, Some(narrow_len));
+        assert_eq!(viewed_mip, 3);
+        assert_eq!(tex.min_viewed_mip(Ordering::Acquire), 3);
+        tex.uploading.store(false, Ordering::Release);
+
+        drop(tex.take_tracked());
+        drop(tex);
+        // SAFETY: allocation owned by this test.
+        unsafe { VirtualFree(mem as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn rebind_already_uploaded_and_watched_skips_redundant_mip_upload() {
+        let tex = synthetic_cpu_texture(0, 8, None, u8::MAX, true, 0);
+        tex.checked.store(42, Ordering::Relaxed);
+        assert!(!add_slot_with(&tex, Some(2), true));
+        assert!(!tex.needs_mip_upload.load(Ordering::Acquire));
+        assert_eq!(tex.checked.load(Ordering::Relaxed), 42);
+        assert_eq!(tex.min_viewed_mip(Ordering::Acquire), 2);
+        // Lowering via note_viewed_mip_with while already uploaded at mip 0 also skips.
+        note_viewed_mip_with(&tex, 1, true);
+        assert!(!tex.needs_mip_upload.load(Ordering::Acquire));
+        assert_eq!(tex.checked.load(Ordering::Relaxed), 42);
+        assert_eq!(tex.min_viewed_mip(Ordering::Acquire), 1);
+        remove_slot_with(&tex, true);
+    }
+
+    #[test]
+    fn concurrent_unbind_before_take_dirty_skips_dead_texture() {
+        let tex = synthetic_cpu_texture(0, 8, None, u8::MAX, false, u8::MAX);
+        assert!(!add_slot_with(&tex, Some(3), true));
+        assert_eq!(tex.live_slots(Ordering::Acquire), 1);
+        // Unbind before take_dirty_inner_with runs with skip_dead = true.
+        remove_slot_with(&tex, true);
+        assert_eq!(tex.live_slots(Ordering::Acquire), 0);
+        assert!(tex.take_dirty_inner_with(2, false, false, true).is_none());
+        assert!(tex.skipped_unuploaded());
+    }
+
+    #[test]
+    fn detile_done_mip_uses_captured_snapshot_not_reset_slot_mip() {
+        let res = crate::resource::test_texture(1024, 1024, 98, 0);
+        let (_, mut desc) = crate::resource::texture_memory(res).expect("test texture desc");
+        desc.mip_levels = 11;
+        let layout = crate::resource::texture_layout(&desc).expect("BC7 layout").planes[0].layout.clone();
+        let tex = synthetic_cpu_texture(0, u32::from(desc.mip_levels).min(layout.mips.len() as u32), Some(layout), u8::MAX, false, u8::MAX);
+        // Simulate unbind having reset slot_mip to u8::MAX after snapshot captured mip 3.
+        assert_eq!(tex.min_viewed_mip(Ordering::Acquire), u8::MAX);
+        let mut cmds = Vec::new();
+        let mut batch = StagingBatch::default();
+        tex.uploading.store(true, Ordering::Release);
+        tex.detile_dirty_inner(true, false, false, None, 3, &[], &[], 0, &mut cmds, &mut batch);
+        assert_eq!(tex.uploaded_min_mip.load(Ordering::Acquire), 3);
+        assert!(!tex.uploading.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn repeated_refresh_now_unwatched_promotes_second_copy() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+
+        let res = crate::resource::test_texture(1024, 1024, 98, 0);
+        let (_, mut desc) = crate::resource::texture_memory(res).expect("test texture desc");
+        desc.mip_levels = 11;
+        let layout = crate::resource::texture_layout(&desc).expect("BC7 layout").planes[0].layout.clone();
+        let len = layout.size as usize;
+        let alloc_len = len.next_multiple_of(crate::watch::PAGE);
+        // SAFETY: fresh write-watched allocation owned by this test.
+        let mem = unsafe {
+            VirtualAlloc(std::ptr::null(), alloc_len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(mem, 0);
+
+        let tex = synthetic_cpu_texture(mem, u32::from(desc.mip_levels).min(layout.mips.len() as u32), Some(layout.clone()), 3, true, 3);
+        let narrow_len = tracked_bytes(&layout, true, 3, 0, tex.mips);
+        assert!(narrow_len < len);
+        let tracked = crate::watch::track(mem, narrow_len, true).expect("track narrow range");
+        let _ = tracked.take_split(mem, mem + len);
+        assert!(tracked.clean());
+        {
+            let mut g = tex.tracked.lock().unwrap_or_else(|e| e.into_inner());
+            *g = Some(tracked);
+        }
+        tex.tracked_len.store(narrow_len, Ordering::Release);
+        tex.tracked_state.store(1, Ordering::Release);
+
+        // First copy inspects the unwatched tail without pinning min_viewed_mip.
+        let first = tex.take_refresh_now_with(2, true).expect("first copy");
+        assert_eq!(first.2, Some(narrow_len));
+        assert!(tex.copied_unwatched.load(Ordering::Acquire));
+        assert_eq!(tex.min_viewed_mip(Ordering::Acquire), 3);
+        tex.uploading.store(false, Ordering::Release);
+
+        // Second copy promotes the tracker once to full-chain width, still without pinning min_viewed_mip.
+        let second = tex.take_refresh_now_with(3, true).expect("second copy promotes");
+        assert_eq!(second.2, None);
+        assert_eq!(tex.tracked_len.load(Ordering::Acquire), len);
+        assert_eq!(tex.min_viewed_mip(Ordering::Acquire), 3);
+        tex.uploading.store(false, Ordering::Release);
+
+        drop(tex.take_tracked());
+        drop(tex);
+        // SAFETY: allocation owned by this test.
+        unsafe { VirtualFree(mem as *mut _, 0, MEM_RELEASE) };
     }
 }

@@ -4102,6 +4102,17 @@ impl Recording {
         }
     }
 
+    /// Uploads a copy destination first if `refresh_untried` / `refresh_viewed`
+    /// skipped it while `live_slots == 0` and it was never uploaded, so partial
+    /// GPU copies into it never leave sibling CPU-written mips/texels stale once
+    /// `gpu_wrote` runs.
+    fn fresh_dst_if_skipped(&mut self, t: &MetalTexture) {
+        if t.skipped_unuploaded() {
+            self.end_pass();
+            self.fresh(t);
+        }
+    }
+
     /// `CopyTextureRegion` on the GPU: texture to texture, buffer rows to a
     /// texture (title memory, read as the GPU runs the copy) and a texture
     /// to buffer rows (written into title memory, which the title reads
@@ -4182,6 +4193,7 @@ impl Recording {
                     };
                     self.end_pass();
                     self.fresh(&from);
+                    self.fresh_dst_if_skipped(&to);
                     let s = &mut self.current.stream;
                     emit_blit_before(s);
                     s.download(from.handle, level, slice, origin, src_size, scratch, 0, row, image);
@@ -4212,6 +4224,7 @@ impl Recording {
                     };
                     self.end_pass();
                     self.fresh(&from);
+                    self.fresh_dst_if_skipped(&to);
                     self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
                     self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
                     let s = &mut self.current.stream;
@@ -4249,6 +4262,7 @@ impl Recording {
                 };
                 self.end_pass();
                 self.fresh(&from);
+                self.fresh_dst_if_skipped(&to);
                 self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
                 self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
                 let s = &mut self.current.stream;
@@ -4278,6 +4292,7 @@ impl Recording {
                 if !plain(&to) || !format::holds_title_texels(to.format, f.format) {
                     return false;
                 }
+                self.fresh_dst_if_skipped(&to);
                 let place = crate::metal::memory::translate(base as u64 + offset, bytes);
                 if let Some(place) = place.filter(|p| p.left as u64 >= bytes) {
                     self.end_pass();

@@ -87,6 +87,10 @@ struct SlotMeta {
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
     /// The first level of `texture`'s view, 3 for that or coarser.
     level: u8,
+    /// Raw most-detailed mip level of `texture`'s view for non-target SRVs,
+    /// folded atomically into `slot_mip` inside `add_slot` (or passed to
+    /// `note_viewed_mip` on same-texture updates) under `WINMAC_TEX_MIP_HYGIENE=1`.
+    viewed_mip: Option<u8>,
     /// `WINMAC_METAL_TEX_VIEW_LEVELS`: `texture` lacks a level its view names
     /// for now (`crate::metal::texture::take_deferred`): the slot is looked
     /// at again.
@@ -153,6 +157,7 @@ struct CachedMetalView {
     stride_val: u32,
     null_view: u64,
     level: u8,
+    viewed_mip: Option<u8>,
     owner: Option<Weak<crate::metal::texture::MetalTexture>>,
     texture: Option<Weak<crate::metal::texture::MetalTexture>>,
     depth: Option<(Weak<crate::metal::texture::MetalTexture>, bool)>,
@@ -180,6 +185,7 @@ struct ResolvedCachedView {
     stride_val: u32,
     null_view: u64,
     level: u8,
+    viewed_mip: Option<u8>,
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
     depth: Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
     wrap: Option<BufferWrap>,
@@ -273,6 +279,7 @@ fn lookup_buffer_cache(key: u64) -> Option<ResolvedCachedView> {
             stride_val: c.stride_val,
             null_view: c.null_view,
             level: 0,
+            viewed_mip: None,
             texture: None,
             depth: None,
             wrap: Some(wrap),
@@ -353,6 +360,7 @@ fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> 
         stride_val: cached.stride_val,
         null_view: cached.null_view,
         level: cached.level,
+        viewed_mip: cached.viewed_mip,
         texture,
         depth,
         wrap: None,
@@ -1461,6 +1469,7 @@ impl MetalHeap {
         self.show_shadow(idx_u, meta.shadow.take());
         let revisit = meta.revisit;
         let new_tex = meta.texture;
+        let new_viewed_mip = meta.viewed_mip;
         let new_depth = meta.depth;
         let new_texback = meta.texback;
         let wrap_id = meta.wrap_id;
@@ -1492,6 +1501,7 @@ impl MetalHeap {
                 stride_val,
                 null_view,
                 level: meta.level,
+                viewed_mip: new_viewed_mip,
                 owner: meta.cache_owner.as_ref().map(Arc::downgrade),
                 texture: new_tex.as_ref().map(Arc::downgrade),
                 depth: new_depth.as_ref().map(|(t, unordered)| (Arc::downgrade(t), *unordered)),
@@ -1523,6 +1533,7 @@ impl MetalHeap {
                 stride_val,
                 null_view,
                 level: 0,
+                viewed_mip: None,
                 owner: None,
                 texture: None,
                 depth: None,
@@ -1552,7 +1563,7 @@ impl MetalHeap {
             if !same_tex {
                 old_tex = match new_tex {
                     Some(t) => {
-                        late = crate::metal::texture::add_slot(&t);
+                        late = crate::metal::texture::add_slot(&t, new_viewed_mip);
                         self.tex_bits[idx_u >> 6].fetch_or(bit, Ordering::Release);
                         stripe.insert(index, t)
                     }
@@ -1564,8 +1575,15 @@ impl MetalHeap {
                 if let Some(old) = &old_tex {
                     crate::metal::texture::remove_slot(old);
                 }
-            } else if late_entries() && let Some(t) = &new_tex {
-                late = crate::metal::texture::queue_upload(t);
+            } else if let Some(t) = &new_tex {
+                if crate::metal::texture::mip_hygiene_on()
+                    && let Some(l) = new_viewed_mip
+                {
+                    crate::metal::texture::note_viewed_mip(t, u32::from(l));
+                }
+                if late_entries() {
+                    late = crate::metal::texture::queue_upload(t);
+                }
             }
         }
         if let Some(dt) = new_depth {
@@ -1707,7 +1725,7 @@ impl MetalHeap {
             if !same_tex {
                 old_tex = match hit.texture {
                     Some(t) => {
-                        late = crate::metal::texture::add_slot(&t);
+                        late = crate::metal::texture::add_slot(&t, hit.viewed_mip);
                         self.tex_bits[idx_u >> 6].fetch_or(bit, Ordering::Release);
                         stripe.insert(index, t)
                     }
@@ -1719,8 +1737,15 @@ impl MetalHeap {
                 if let Some(old) = &old_tex {
                     crate::metal::texture::remove_slot(old);
                 }
-            } else if late_entries() && let Some(t) = &hit.texture {
-                late = crate::metal::texture::queue_upload(t);
+            } else if let Some(t) = &hit.texture {
+                if crate::metal::texture::mip_hygiene_on()
+                    && let Some(l) = hit.viewed_mip
+                {
+                    crate::metal::texture::note_viewed_mip(t, u32::from(l));
+                }
+                if late_entries() {
+                    late = crate::metal::texture::queue_upload(t);
+                }
             }
         }
         if let Some(dt) = hit.depth {
@@ -3262,6 +3287,9 @@ fn texture_entry_of(
                 _ => pt.kind,
             };
             let level = level.min(pt.mips.saturating_sub(1));
+            if !t.target && !t.card {
+                meta.viewed_mip = Some(level.min(255) as u8);
+            }
             let max_slices = pt.depth_or_layers.max(1);
             let slice = slice.min(max_slices.saturating_sub(1));
             let slices = if matches!(kind, 0 | 2) { 1 } else { slices.min(max_slices.saturating_sub(slice)).max(1) };
@@ -3289,7 +3317,12 @@ fn texture_entry_of(
             && crate::resource::texture_memory(res).is_some_and(|(_, rd)| crate::resource::pc_format(rd.format) == 67)
     };
     let Some(d) = desc else {
-        crate::metal::texture::note_viewed_mip(&t, 0);
+        if !t.target && !t.card {
+            meta.viewed_mip = Some(0);
+        }
+        if !crate::metal::texture::mip_hygiene_on() {
+            crate::metal::texture::note_viewed_mip(&t, 0);
+        }
         crate::metal::texture::note_view_made(&t, None);
         let format = if rgb9e5_default(resource) { format::mtl::RGB9E5_FLOAT } else { t.format };
         let swizzle = if unordered { 0 } else { srv_swizzle(format, 0x1688, no_alpha(t.console_format, format)) };
@@ -3345,7 +3378,12 @@ fn texture_entry_of(
     let level = level.min(t.mips.saturating_sub(1));
     let levels = levels.min(t.mips.saturating_sub(level)).max(1);
     let (level, levels) = crate::metal::mipcard::visible_levels(level, levels, first);
-    crate::metal::texture::note_viewed_mip(&t, level);
+    if !t.target && !t.card {
+        meta.viewed_mip = Some(level.min(255) as u8);
+    }
+    if !crate::metal::texture::mip_hygiene_on() {
+        crate::metal::texture::note_viewed_mip(&t, level);
+    }
     crate::metal::texture::note_view_made(&t, Some(level));
     meta.level = level.min(3) as u8;
     let max_slices = if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) };
@@ -4994,6 +5032,7 @@ mod tests {
             stride_val: 16,
             null_view: 3,
             level: 0,
+            viewed_mip: None,
             owner: None,
             texture: None,
             depth: None,
@@ -5031,6 +5070,7 @@ mod tests {
             stride_val: 0,
             null_view: 0,
             level: 0,
+            viewed_mip: None,
             owner: None,
             texture: None,
             depth: None,
