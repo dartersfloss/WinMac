@@ -5,6 +5,17 @@
 // All macOS 26+ APIs are guarded by API_AVAILABLE(macos(26.0)) so macOS 15.0
 // dual-arch builds compile cleanly with -Werror=unguarded-availability-new.
 
+#ifndef RES_BUCKET_MAX
+static inline void residency_attach_m4_queue(id<MTL4CommandQueue> q) API_AVAILABLE(macos(26.0))
+{
+    if (residency && !detach_on()) [q addResidencySet:residency];
+}
+static inline void residency_use_on_m4_cb(id<MTL4CommandBuffer> cb) API_AVAILABLE(macos(26.0))
+{
+    if (residency && detach_on()) [cb useResidencySet:residency];
+}
+#endif
+
 enum {
     MTL4_TRAIL_RING = 64,
     MTL4_TRAIL_PIPES = 8,
@@ -228,10 +239,7 @@ static enum mtl4_probe_result mtl4_probe_queue_locked(
         return MTL4_PROBE_LATE;
     }
     // Flush pending residency updates so probe buffers are guaranteed resident on `q`.
-    os_unfair_lock_lock(&residency_lock);
-    drain_pending_residency();
-    if (residency_dirty) { pace_residency(residency); if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
-    os_unfair_lock_unlock(&residency_lock);
+    residency_commit_dirty(NULL);
 
     u64 t0 = now_ns();
     u64 tok = ++mtl4_probe_seq;
@@ -248,7 +256,7 @@ static enum mtl4_probe_result mtl4_probe_queue_locked(
         return MTL4_PROBE_LATE;
     }
     [pcb beginCommandBufferWithAllocator:pa];
-    if (residency && detach_on()) [pcb useResidencySet:residency];
+    residency_use_on_m4_cb(pcb);
     id<MTL4ComputeCommandEncoder> pce = [pcb computeCommandEncoder];
     if (!pce) {
         [pcb endCommandBuffer];
@@ -301,7 +309,7 @@ static int mtl4_replace_queue_locked(const char *reason, u64 at_serial, int fata
         fprintf(stderr, "winmac_metal: mtl4 failed to create replacement command queue (%s)\n", reason ?: "?");
         return 0;
     }
-    if (residency && !detach_on()) [new_q addResidencySet:residency];
+    residency_attach_m4_queue(new_q);
 
     if (fatal) {
         if (event && last_serial > event.signaledValue) event.signaledValue = last_serial;
@@ -428,7 +436,7 @@ static void mtl4_check_disp_queue_health_locked(
         fprintf(stderr, "winmac_metal: mtl4 failed to create replacement display queue\n");
         return;
     }
-    if (residency && !detach_on()) [new_dq addResidencySet:residency];
+    residency_attach_m4_queue(new_dq);
     if (dp >= 2 && mtl4_xev && mtl4_xval > mtl4_xev.signaledValue) {
         mtl4_xev.signaledValue = mtl4_xval;
     }

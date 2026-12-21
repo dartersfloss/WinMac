@@ -51,38 +51,42 @@ static u64 res_held_limit_bytes(void)
     });
     return v;
 }
-static os_unfair_lock lazy_res_lock = OS_UNFAIR_LOCK_INIT;
-static NSMutableOrderedSet<id<MTLAllocation>> *lazy_res_removes;
-static u64 lazy_res_held_bytes;
+static os_unfair_lock lazy_res_lock[RES_BUCKET_MAX] = { OS_UNFAIR_LOCK_INIT, OS_UNFAIR_LOCK_INIT, OS_UNFAIR_LOCK_INIT };
+static NSMutableOrderedSet<id<MTLAllocation>> *lazy_res_removes[RES_BUCKET_MAX];
+static u64 lazy_res_held_bytes[RES_BUCKET_MAX];
+static _Atomic u64 lazy_res_held_pub[RES_BUCKET_MAX];
 static u64 lazy_res_last_present_ns;
-static void lazy_res_cancel(id<MTLAllocation> allocation)
+static void lazy_res_cancel(id<MTLAllocation> allocation, int bucket)
 {
-    if (!allocation || !res_remove_lazy_on()) return;
-    os_unfair_lock_lock(&lazy_res_lock);
-    if (lazy_res_removes && [lazy_res_removes containsObject:allocation]) {
-        [lazy_res_removes removeObject:allocation];
+    if (!allocation || !res_remove_lazy_on() || (res_partition_on() && bucket == RES_BUCKET_TRANSIENT)) return;
+    os_unfair_lock_lock(&lazy_res_lock[bucket]);
+    if (lazy_res_removes[bucket] && [lazy_res_removes[bucket] containsObject:allocation]) {
+        [lazy_res_removes[bucket] removeObject:allocation];
         u64 sz = allocation.allocatedSize;
-        lazy_res_held_bytes = (sz >= lazy_res_held_bytes) ? 0 : (lazy_res_held_bytes - sz);
+        lazy_res_held_bytes[bucket] = (sz >= lazy_res_held_bytes[bucket]) ? 0 : (lazy_res_held_bytes[bucket] - sz);
+        atomic_store_explicit(&lazy_res_held_pub[bucket], lazy_res_held_bytes[bucket], memory_order_release);
     }
-    os_unfair_lock_unlock(&lazy_res_lock);
+    os_unfair_lock_unlock(&lazy_res_lock[bucket]);
 }
-static NSArray<id<MTLAllocation>> *lazy_res_pop(NSUInteger limit)
+static NSArray<id<MTLAllocation>> *lazy_res_pop(int bucket, NSUInteger limit)
 {
-    os_unfair_lock_lock(&lazy_res_lock);
-    if (!lazy_res_removes || lazy_res_removes.count == 0) {
-        os_unfair_lock_unlock(&lazy_res_lock);
+    os_unfair_lock_lock(&lazy_res_lock[bucket]);
+    NSMutableOrderedSet<id<MTLAllocation>> *q = lazy_res_removes[bucket];
+    if (!q || q.count == 0) {
+        os_unfair_lock_unlock(&lazy_res_lock[bucket]);
         return nil;
     }
-    NSUInteger n = (limit == 0 || limit >= lazy_res_removes.count) ? lazy_res_removes.count : limit;
+    NSUInteger n = (limit == 0 || limit >= q.count) ? q.count : limit;
     NSRange r = NSMakeRange(0, n);
     // Autoreleased so popped allocations stay alive until `@autoreleasepool`
-    // drains outside `residency_lock`.
-    NSArray<id<MTLAllocation>> *out = [[lazy_res_removes array] subarrayWithRange:r];
-    [lazy_res_removes removeObjectsInRange:r];
+    // drains outside the bucket residency lock.
+    NSArray<id<MTLAllocation>> *out = [[q array] subarrayWithRange:r];
+    [q removeObjectsInRange:r];
     u64 freed = 0;
     for (id<MTLAllocation> a in out) freed += a.allocatedSize;
-    lazy_res_held_bytes = (freed >= lazy_res_held_bytes) ? 0 : (lazy_res_held_bytes - freed);
-    os_unfair_lock_unlock(&lazy_res_lock);
+    lazy_res_held_bytes[bucket] = (freed >= lazy_res_held_bytes[bucket]) ? 0 : (lazy_res_held_bytes[bucket] - freed);
+    atomic_store_explicit(&lazy_res_held_pub[bucket], lazy_res_held_bytes[bucket], memory_order_release);
+    os_unfair_lock_unlock(&lazy_res_lock[bucket]);
     return out;
 }
 static void res_note_present(void)
@@ -92,56 +96,66 @@ static void res_note_present(void)
     u64 prev = lazy_res_last_present_ns;
     lazy_res_last_present_ns = now;
     if (prev != 0 && now - prev >= res_remove_long_ns()) return;
-    NSArray<id<MTLAllocation>> *slice = lazy_res_pop(res_remove_slice());
-    if (!slice || slice.count == 0) return;
-    os_unfair_lock_lock(&residency_lock);
-    residency_batch_remove(residency, slice);
-    residency_dirty = 1;
-    if (commit_lines_on()) drained_removes += slice.count;
-    os_unfair_lock_unlock(&residency_lock);
-    // `slice` releases its allocations off-lock here when autoreleased.
+    int part = res_partition_on();
+    int n = res_bucket_count();
+    NSUInteger slice_cap = res_remove_slice();
+    for (int i = 0; i < n; i++) {
+        if (part && i == RES_BUCKET_TRANSIENT) continue;
+        struct res_bucket *b = &res_buckets[i];
+        if (!b->set) continue;
+        NSArray<id<MTLAllocation>> *slice = lazy_res_pop(i, slice_cap);
+        if (!slice || slice.count == 0) continue;
+        os_unfair_lock_lock(&b->lock);
+        residency_batch_remove(b->set, slice);
+        atomic_store_explicit(&b->dirty, 1, memory_order_release);
+        if (commit_lines_on()) drained_removes += slice.count;
+        os_unfair_lock_unlock(&b->lock);
+        // `slice` releases its allocations off-lock here when autoreleased.
+    }
 }
-// Called with residency_lock held before re-adding pending additions.
-static void lazy_res_drain_locked(void)
+// Called with `b->lock` held before re-adding pending additions.
+static void lazy_res_drain_locked(struct res_bucket *b, int bucket)
 {
-    if (!res_remove_lazy_on()) return;
-    os_unfair_lock_lock(&lazy_res_lock);
-    u64 held = lazy_res_held_bytes;
-    NSUInteger count = lazy_res_removes ? lazy_res_removes.count : 0;
-    os_unfair_lock_unlock(&lazy_res_lock);
+    if (!res_remove_lazy_on() || (res_partition_on() && bucket == RES_BUCKET_TRANSIENT)) return;
+    os_unfair_lock_lock(&lazy_res_lock[bucket]);
+    u64 held = lazy_res_held_bytes[bucket];
+    NSUInteger count = lazy_res_removes[bucket] ? lazy_res_removes[bucket].count : 0;
+    os_unfair_lock_unlock(&lazy_res_lock[bucket]);
     if (count == 0) return;
     NSUInteger take = 0;
     if (held >= res_held_limit_bytes()) {
         take = count;
-    } else if (residency_dirty) {
+    } else if (atomic_load_explicit(&b->dirty, memory_order_relaxed)) {
         take = res_remove_slice();
     }
     if (take == 0) return;
-    NSArray<id<MTLAllocation>> *popped = lazy_res_pop(take);
-    residency_batch_remove(residency, popped);
+    NSArray<id<MTLAllocation>> *popped = lazy_res_pop(bucket, take);
+    residency_batch_remove(b->set, popped);
     if (popped.count) {
-        residency_dirty = 1;
+        atomic_store_explicit(&b->dirty, 1, memory_order_release);
         if (commit_lines_on()) drained_removes += popped.count;
     }
 }
-static int lazy_res_unresident(id<MTLAllocation> allocation)
+static int lazy_res_unresident(id<MTLAllocation> allocation, int bucket)
 {
-    if (!res_remove_lazy_on()) return 0;
+    if (!res_remove_lazy_on() || (res_partition_on() && bucket == RES_BUCKET_TRANSIENT)) return 0;
+    struct res_bucket *b = &res_buckets[bucket];
     if (res_queue_on()) {
-        os_unfair_lock_lock(&pend_lock);
-        if ([pend_add containsObject:allocation]) {
-            [pend_add removeObject:allocation];
-            os_unfair_lock_unlock(&pend_lock);
+        os_unfair_lock_lock(&b->pend_lock);
+        if ([b->pend_add containsObject:allocation]) {
+            [b->pend_add removeObject:allocation];
+            os_unfair_lock_unlock(&b->pend_lock);
             return 1;
         }
-        os_unfair_lock_unlock(&pend_lock);
+        os_unfair_lock_unlock(&b->pend_lock);
     }
-    os_unfair_lock_lock(&lazy_res_lock);
-    if (!lazy_res_removes) lazy_res_removes = [NSMutableOrderedSet new];
-    if (![lazy_res_removes containsObject:allocation]) {
-        [lazy_res_removes addObject:allocation];
-        lazy_res_held_bytes += allocation.allocatedSize;
+    os_unfair_lock_lock(&lazy_res_lock[bucket]);
+    if (!lazy_res_removes[bucket]) lazy_res_removes[bucket] = [NSMutableOrderedSet new];
+    if (![lazy_res_removes[bucket] containsObject:allocation]) {
+        [lazy_res_removes[bucket] addObject:allocation];
+        lazy_res_held_bytes[bucket] += allocation.allocatedSize;
+        atomic_store_explicit(&lazy_res_held_pub[bucket], lazy_res_held_bytes[bucket], memory_order_release);
     }
-    os_unfair_lock_unlock(&lazy_res_lock);
+    os_unfair_lock_unlock(&lazy_res_lock[bucket]);
     return 1;
 }

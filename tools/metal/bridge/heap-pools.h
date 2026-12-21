@@ -270,9 +270,7 @@ static NTSTATUS memory(void *p)
             os_unfair_lock_lock(&buf_heap_lock);
             pool_bytes_locked(buf_heaps, &a->buf, &a->buf_used);
             os_unfair_lock_unlock(&buf_heap_lock);
-            os_unfair_lock_lock(&residency_lock);
-            a->resident = residency.allocatedSize;
-            os_unfair_lock_unlock(&residency_lock);
+            residency_totals(&a->resident, NULL);
         }
     }
     return 0;
