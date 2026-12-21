@@ -947,6 +947,7 @@ pub(crate) fn host_shader_with(
                 let hash = blake3::hash(c).to_hex()[..16].to_owned();
                 tracing::info!(hash = %hash, "ray queries: not used for this program: it reads its hits' vertices and there is no positions' pool (WINMAC_METAL_RT_POSITIONS_MB)");
                 let _ = winmac_shader::emit::queries::last_why();
+                let _ = winmac_shader::emit::queries::last_taken();
                 let plain = winmac_shader::emit::Options { ray_queries: false, ..options };
                 translate(plain)
             }
@@ -956,8 +957,9 @@ pub(crate) fn host_shader_with(
         if options.ray_queries {
             let hash = blake3::hash(c).to_hex()[..16].to_owned();
             let slots = winmac_shader::emit::queries::SLOT_STRUCTURE..winmac_shader::emit::queries::SLOT_STRUCTURE + winmac_shader::emit::queries::STRUCTURES;
+            let taken = winmac_shader::emit::queries::last_taken();
             match (&made, winmac_shader::emit::queries::last_why()) {
-                (Ok(h), _) if h.root_srvs.iter().any(|s| slots.contains(s)) => {
+                (Ok(h), _) if taken || h.root_srvs.iter().any(|s| slots.contains(s)) => {
                     tracing::info!(hash = %hash, "ray queries: the program's walks are translated as host ray queries")
                 }
                 (_, Some(why)) => tracing::info!(hash = %hash, why = %why, "ray queries: not used for this program"),

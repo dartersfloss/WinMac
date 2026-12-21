@@ -456,6 +456,8 @@ pub(crate) enum Kept {
 static MAP: RwLock<BTreeMap<u64, Arc<Built>>> = RwLock::new(BTreeMap::new());
 /// Bumped on every mutation to [`MAP`] so per-thread lookup caches invalidate without locking.
 static MAP_GEN: AtomicU64 = AtomicU64::new(1);
+/// Bumped only when a top-level (`Built::top`) entry in [`MAP`] changes.
+static TOP_GEN: AtomicU64 = AtomicU64::new(1);
 
 const LIVE_CACHE_LEN: usize = 4;
 
@@ -533,17 +535,21 @@ fn publish_batch(pending: &mut Vec<(u64, Option<Arc<Built>>)>) {
     }
     let mut displaced: Vec<Arc<Built>> = Vec::with_capacity(pending.len());
     let mut ended_count = 0u64;
+    let mut touched_top = false;
     {
         let mut m = map();
         for (dest, built) in pending.drain(..) {
             match built {
                 Some(b) => {
+                    touched_top |= b.top;
                     if let Some(old) = m.insert(dest, b) {
+                        touched_top |= old.top;
                         displaced.push(old);
                     }
                 }
                 None => {
                     if let Some(old) = m.remove(&dest) {
+                        touched_top |= old.top;
                         ended_count += 1;
                         displaced.push(old);
                     }
@@ -551,11 +557,19 @@ fn publish_batch(pending: &mut Vec<(u64, Option<Arc<Built>>)>) {
             }
         }
         MAP_GEN.fetch_add(1, Ordering::Release);
+        if touched_top {
+            TOP_GEN.fetch_add(1, Ordering::Release);
+        }
     }
     if ended_count != 0 {
         count(C_ENDED, ended_count);
     }
     drop(displaced);
+}
+
+/// Monotonic generation bumped only when a top-level structure changes in [`MAP`].
+pub(crate) fn top_gen() -> u64 {
+    TOP_GEN.load(Ordering::Acquire)
 }
 
 /// The structure named `at`.
@@ -583,8 +597,11 @@ pub(crate) fn ended(at: u64) {
     let gone = {
         let mut m = map();
         let g = m.remove(&at);
-        if g.is_some() {
+        if let Some(ref b) = g {
             MAP_GEN.fetch_add(1, Ordering::Release);
+            if b.top {
+                TOP_GEN.fetch_add(1, Ordering::Release);
+            }
         }
         g
     };
@@ -618,6 +635,9 @@ fn end_range(from: u64, to: u64) -> u64 {
         let removed: Vec<Arc<Built>> = names.into_iter().filter_map(|a| m.remove(&a)).collect();
         if !removed.is_empty() {
             MAP_GEN.fetch_add(1, Ordering::Release);
+            if removed.iter().any(|b| b.top) {
+                TOP_GEN.fetch_add(1, Ordering::Release);
+            }
         }
         removed
     };
@@ -698,6 +718,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, compact: bool) {
                 if let Some(old) = m.remove(&dest) {
                     ended_one = true;
                     MAP_GEN.fetch_add(1, Ordering::Release);
+                    if old.top {
+                        TOP_GEN.fetch_add(1, Ordering::Release);
+                    }
                     displaced.push(old);
                 }
             }
@@ -731,6 +754,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, compact: bool) {
                     displaced.push(old);
                 }
                 MAP_GEN.fetch_add(1, Ordering::Release);
+                if from.top || displaced.iter().any(|b| b.top) {
+                    TOP_GEN.fetch_add(1, Ordering::Release);
+                }
             }
         }
     }
@@ -922,6 +948,9 @@ pub(crate) fn copy_into(m: &Metal, stream: &mut Stream, dest: u64, source: u64, 
         let mut m = map();
         let old = m.insert(dest, built.clone());
         MAP_GEN.fetch_add(1, Ordering::Release);
+        if built.top || old.as_ref().is_some_and(|b| b.top) {
+            TOP_GEN.fetch_add(1, Ordering::Release);
+        }
         old
     };
     drop(displaced);
@@ -2024,10 +2053,24 @@ struct Empty {
     data: Arc<Buffer>,
 }
 
+static EMPTY_MADE: OnceLock<Option<Empty>> = OnceLock::new();
+
+/// Header GPU address of an already-built top level at `title`, or the
+/// already-initialized empty top level (0 if neither exists yet). Never
+/// submits GPU work, so safe to call under descriptor-heap locks.
+pub(crate) fn header_now(title: u64) -> u64 {
+    if title != 0
+        && let Some(built) = structure(title).filter(|b| b.top)
+        && let Some(header) = built.header()
+    {
+        return header;
+    }
+    EMPTY_MADE.get().and_then(|e| e.as_ref()).map_or(0, |e| e.data.gpu)
+}
+
 /// Made at the first trace through a view that names nothing, in a submission of its own.
 fn empty(m: &Metal) -> Option<&'static Empty> {
-    static MADE: OnceLock<Option<Empty>> = OnceLock::new();
-    MADE.get_or_init(|| {
+    EMPTY_MADE.get_or_init(|| {
         let stand = stand_in(m)?;
         let mut desc = [RtDesc { top: 1, count: 1, ..Default::default() }];
         if !m.structure_sizes(&mut desc) || desc[0].size == 0 {
@@ -2135,6 +2178,33 @@ pub(crate) fn empty_program(hash: &str) -> bool {
         list
     });
     !list.is_empty() && list.iter().any(|h| h.eq_ignore_ascii_case(hash))
+}
+
+/// Logs the first dispatch of a program that traces through the resource heap.
+pub(crate) fn heap_query_bound(hash: &str) {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|h| h == hash) {
+        said.push(hash.to_owned());
+        tracing::info!(hash, "ray queries: a program's first dispatch that traces through the resource heap");
+    }
+}
+
+/// Header GPU address of the empty top-level acceleration structure without
+/// bumping `TRACED` counters.
+pub(crate) fn empty_header() -> Option<u64> {
+    empty(super::metal()?).map(|e| e.data.gpu)
+}
+
+/// Header GPU address and lifetime guard of the built top level at `title` for
+/// resource-heap slots, without bumping `TRACED` or scanning `built.ranges`.
+pub(crate) fn top_for_heap(title: u64) -> Option<(u64, Kept)> {
+    if title == 0 {
+        return None;
+    }
+    let built = structure(title).filter(|b| b.top)?;
+    let header = built.header()?;
+    Some((header, Kept::Built(built)))
 }
 
 /// Structure views bound for a replacement's query since the start: to the top level built at

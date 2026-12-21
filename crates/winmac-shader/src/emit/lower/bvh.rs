@@ -261,9 +261,29 @@ impl Lower<'_> {
     ///   under the cap;
     /// * a register nothing reads, or one the walk leaves as it was: its
     ///   value on entry.
+    fn query_structure(&mut self, structure: crate::emit::queries::Structure) -> Result<V, Why> {
+        use crate::emit::queries::{SLOT_STRUCTURE, Structure, USER_STRUCTURE};
+        match structure {
+            Structure::Table { k, slot, dword } => {
+                let free = self.x.native.layout.iter().map(|rp| u32::from(rp.user_data) + rp.sgprs).max().unwrap_or(0);
+                let index = free + 4 + u32::from(k);
+                self.user_reads.insert(
+                    index,
+                    UserData { index, slot, root: RootType::Other(USER_STRUCTURE + u32::from(k)), dword },
+                );
+                self.s.user_data = self.s.user_data.max(index + 1);
+                Ok(self.s.structure_handle(SLOT_STRUCTURE + k))
+            }
+            Structure::Heap { load } => {
+                self.heap[0] = true;
+                let index = self.heap_index(load, 0, false)?;
+                Ok(self.s.heap_structure_handle(self.cur, index, false))
+            }
+        }
+    }
+
     fn query(&mut self, inst: &Inst, q: &crate::emit::queries::Planned, b: usize, i: usize) -> Result<(), Why> {
         use crate::emit::bitcode::Attr;
-        use crate::emit::queries::{SLOT_STRUCTURE, USER_STRUCTURE};
         use crate::ir::sites::{Cull, Opaque, Role, TMin};
         const FORCE_OPAQUE: u32 = 0x01;
         const ACCEPT_FIRST_HIT: u32 = 0x04;
@@ -294,15 +314,8 @@ impl Lower<'_> {
             });
         }
         // The host is told which of the title's views the structure is: a
-        // user-data dword it does not fill, past the console's own.
-        let free = self.x.native.layout.iter().map(|rp| u32::from(rp.user_data) + rp.sgprs).max().unwrap_or(0);
-        let index = free + 4 + u32::from(q.k);
-        self.user_reads.insert(
-            index,
-            UserData { index, slot: q.slot, root: RootType::Other(USER_STRUCTURE + u32::from(q.k)), dword: q.dword },
-        );
-        self.s.user_data = self.s.user_data.max(index + 1);
-        let structure = self.s.structure_handle(SLOT_STRUCTURE + q.k);
+        // table slot (user-data dword it does not fill) or a heap index.
+        let structure = self.query_structure(q.structure)?;
         // Occlusion-only walks that read no distance, barycentrics, facing, or
         // committed hit fields can end BVH traversal on the first opaque hit.
         let accept_first = q.query.fields.is_empty()
@@ -432,7 +445,6 @@ impl Lower<'_> {
         i: usize,
     ) -> Result<(), Why> {
         use crate::emit::bitcode::Attr;
-        use crate::emit::queries::{SLOT_STRUCTURE, USER_STRUCTURE};
         use crate::ir::sites::{Cull, Mask, Opaque};
         let guard = self.guard(b, i)?;
         let read = |l: &mut Self, reg: Reg| -> Result<V, Why> {
@@ -467,14 +479,7 @@ impl Lower<'_> {
                 self.s.m.bin(self.cur, Bin::And, x, valid_bits)
             }
         };
-        let free = self.x.native.layout.iter().map(|rp| u32::from(rp.user_data) + rp.sgprs).max().unwrap_or(0);
-        let index = free + 4 + u32::from(q.k);
-        self.user_reads.insert(
-            index,
-            UserData { index, slot: q.slot, root: RootType::Other(USER_STRUCTURE + u32::from(q.k)), dword: q.dword },
-        );
-        self.s.user_data = self.s.user_data.max(index + 1);
-        let structure = self.s.structure_handle(SLOT_STRUCTURE + q.k);
+        let structure = self.query_structure(q.structure)?;
         let flags = match q.query.opaque {
             Opaque::Force => 0x01,
             Opaque::Only => 0x80,
@@ -762,7 +767,7 @@ impl Lower<'_> {
         let f32t = self.s.t.f32;
         // The dwords of the field of the committed hit (`false`) or of the
         // candidate, of the query `rq` whose structure is view `k`.
-        let of = |l: &mut Self, candidate: bool, rq: V, k: u8| -> Vec<V> {
+        let of = |l: &mut Self, candidate: bool, rq: V, k: Option<u8>| -> Vec<V> {
             let c = l.cur;
             let state = |l: &mut Self, opcode: u32| l.s.op(l.cur, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, opcode, &[rq]);
             match field {
@@ -810,6 +815,7 @@ impl Lower<'_> {
                 Field::TriangleVertex => {
                     use crate::emit::queries::{NO_COPY, SLOT_INSTANCES, SLOT_POOL};
                     let slot = vertex.expect("made above");
+                    let k = k.expect("triangle vertices require a table structure");
                     let instances = l.s.root_uav_handle(SLOT_INSTANCES + k, false);
                     let pool = l.s.root_uav_handle(SLOT_POOL, false);
                     let instance = state(l, if candidate { 201 } else { 207 });
@@ -863,11 +869,19 @@ impl Lower<'_> {
                 }
             }
         };
-        // The structure view of each query.
-        let view = |at: usize| -> u8 {
-            crate::emit::queries::current().and_then(|plan| plan.queries.iter().find(|q| q.query.at == at).map(|q| q.k)).unwrap_or(0)
+        // The structure view of each query (`None` for a heap-indexed view).
+        let view = |at: usize| -> Option<u8> {
+            crate::emit::queries::current().and_then(|plan| {
+                plan.queries.iter().find(|q| q.query.at == at).and_then(|q| match q.structure {
+                    crate::emit::queries::Structure::Table { k, .. } => Some(k),
+                    crate::emit::queries::Structure::Heap { .. } => None,
+                })
+            })
         };
-        let views: Vec<u8> = queries.iter().map(|q| view(q.0)).collect();
+        let views: Vec<Option<u8>> = queries.iter().map(|q| view(q.0)).collect();
+        if field == Field::TriangleVertex && views.iter().any(Option::is_none) {
+            return Err("triangle vertices from a heap structure");
+        }
         let zeros = |l: &mut Self, xs: &[V]| -> Vec<(V, V)> {
             let zero = l.s.m.i32(0);
             xs.iter().map(|&x| (x, zero)).collect()

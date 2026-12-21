@@ -229,6 +229,8 @@ pub(crate) struct Segment {
     /// `WINMAC_METAL_RT`: the Metal structures and layer buffers its build and view commands
     /// name, kept alive until it finishes on the GPU.
     structures: Vec<crate::metal::rt::Kept>,
+    /// `(twin_ptr, rt::top_gen(), twin.structure_epoch())` last refreshed for heap-indexed RTAS slots.
+    heap_structures_epoch: Option<(usize, u64, u64)>,
     /// The wraps and spans its commands name, kept alive while it lives.
     pub(crate) pins: crate::metal::memory::Pins,
     /// `memory::move_epoch()` captured before the first command in this segment
@@ -917,6 +919,29 @@ impl Recording {
             let side = if uav { TWIN } else { DEPTH };
             self.use_depth_twin(&t, side, uav);
         }
+    }
+
+    /// Refreshes active bindless `ResourceDescriptorHeap` RTAS entries in the
+    /// bound view heap's twin before dispatching a heap-indexed ray-query shader.
+    fn refresh_heap_structures(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        if !p.heap_ray_queries {
+            return;
+        }
+        if p.heap_only_rtas && crate::mac_switches::ray_queries() {
+            if let Some((shader, _)) = p.stages.first() {
+                crate::metal::rt::heap_query_bound(&shader.hash);
+            }
+        }
+        let Some(twin) = self.view_twin() else { return };
+        if !twin.has_structures() {
+            return;
+        }
+        let epoch = (std::ptr::from_ref(twin) as usize, crate::metal::rt::top_gen(), twin.structure_epoch());
+        if self.current.heap_structures_epoch == Some(epoch) {
+            return;
+        }
+        twin.refresh_structures(&mut self.current.structures);
+        self.current.heap_structures_epoch = Some(epoch);
     }
 
     /// The view and sampler heaps' Metal twins; with no view heap bound,
@@ -2695,6 +2720,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             }
         }
         r.apply_pending_twin_uses();
+        r.refresh_heap_structures(p);
         r.initialize_probe_rays(p);
         // A barrier held at the end of the stream that is about memory this dispatch cannot reach stays behind
         // it: the dispatch need not wait for the ones before it.
@@ -3777,6 +3803,7 @@ impl Recording {
                 return true;
             }
             self.apply_pending_twin_uses();
+            self.refresh_heap_structures(p);
             if let Some(wait) = drain_before(self.pipeline as This) {
                 self.current.stream.drain(wait);
             }

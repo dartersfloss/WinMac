@@ -91,6 +91,10 @@ pub(crate) struct MetalPipeline {
     #[cfg_attr(not(windows), allow(dead_code))]
     overlay_src: std::sync::Mutex<Option<Box<OverlaySrc>>>,
     overlay: std::sync::OnceLock<Option<Handle>>,
+    /// Compute shader reads the resource heap and uses inline ray queries.
+    pub(crate) heap_ray_queries: bool,
+    /// `heap_ray_queries` with no table-bound structure slots (`t248..t251`).
+    pub(crate) heap_only_rtas: bool,
 }
 
 /// A wire pipeline's first program (a container with its root signature), made again with the bridge's
@@ -625,6 +629,11 @@ impl MetalPipeline {
                         tracing::info!(handle = format_args!("{:#x}", p.handle), ?shaders, threads = ?p.threads, "metal: compute pipeline made");
                     }
                     let barrier_after = barrier_after_pipes().contains(&shaders[0].hash.to_ascii_lowercase());
+                    let heap_ray_queries = host[0].0.heap && host[0].0.uses_ray_queries();
+                    let structure_slots = winmac_shader::emit::queries::SLOT_STRUCTURE
+                        ..winmac_shader::emit::queries::SLOT_STRUCTURE + winmac_shader::emit::queries::STRUCTURES;
+                    let heap_only_rtas =
+                        heap_ray_queries && !host[0].0.root_srvs.iter().any(|s| structure_slots.contains(s));
                     Some(count_made(0, MetalPipeline {
                     compute: true,
                     mesh: false,
@@ -643,6 +652,8 @@ impl MetalPipeline {
                     barrier_after,
                     overlay_src: Default::default(),
                     overlay: Default::default(),
+                    heap_ray_queries,
+                    heap_only_rtas,
                 }))
                 }
                 Err(_) if crate::metal::not_cached() => None,
@@ -779,6 +790,8 @@ impl MetalPipeline {
             barrier_after: false,
             overlay_src: std::sync::Mutex::new(overlay_src),
             overlay: Default::default(),
+            heap_ray_queries: false,
+            heap_only_rtas: false,
         }))
     }
 }
