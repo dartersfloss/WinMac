@@ -32,8 +32,40 @@ pub fn enable() {
 }
 
 pub fn current() -> Option<Style> {
-    style(LAST.load(Ordering::Relaxed), super::menu_prompts())
+    let last = LAST.load(Ordering::Relaxed);
+    // macOS port: `WINMAC_PAD_ICONS=playstation` draws PlayStation icons for a pad that comes through Wine's XInput
+    // (a DualShock 4 there reads as an Xbox pad; only a DualSense has the native route).
+    if last == XBOX && pad_icons_playstation() {
+        return Some(Style::PlayStation);
+    }
+    // macOS port: `WINMAC_NATIVE_PAD_ICONS=xbox` keeps the title's own Xbox icons for a pad on the native route that
+    // is no DualSense (an Xbox-layout pad that calls itself a DualShock 4).
+    if last == NATIVE && native_pad_icons_xbox() {
+        return None;
+    }
+    style(last, super::menu_prompts())
 }
+
+fn native_pad_icons_xbox() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WINMAC_NATIVE_PAD_ICONS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("xbox")))
+}
+
+fn prompts_on_connect() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WINMAC_PROMPTS_ON_CONNECT").as_deref() != Ok("0"))
+}
+
+fn pad_icons_playstation() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("WINMAC_PAD_ICONS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("playstation"))
+    })
+}
+
+/// macOS port: polls in a row with no pad before the prompts go back to keys, so a slot that reads empty for a
+/// moment (a re-armed XInput read) does not flip them.
+const GONE_POLLS: u32 = 30;
 
 fn style(last: u8, menu: bool) -> Option<Style> {
     match last {
@@ -210,6 +242,9 @@ pub(super) struct Tracker {
     last: u8,
     #[cfg(any(windows, test))]
     hid: HidDetector,
+    /// macOS port: a pad was there at the last poll, and polls since the last pad went.
+    present: bool,
+    absent_polls: u32,
 }
 
 impl Tracker {
@@ -299,6 +334,25 @@ impl Tracker {
             .any(|(now, old)| now.is_some_and(|p| moved(old.unwrap_or_default(), p)))
         {
             self.last = family;
+        }
+        // macOS port: a pad that connects switches the prompts to it at once, and when every pad has gone (for
+        // `GONE_POLLS` polls in a row) they go back to keys, without waiting for a button or a key.
+        // `WINMAC_PROMPTS_ON_CONNECT=0` leaves them to the last button, stick or key as before.
+        let present = connection != 0 || pads.iter().any(Option::is_some);
+        if present {
+            if !self.present && prompts_on_connect() {
+                self.last = family;
+            }
+            self.present = true;
+            self.absent_polls = 0;
+        } else if self.present {
+            self.absent_polls += 1;
+            if self.absent_polls >= GONE_POLLS {
+                self.present = false;
+                if prompts_on_connect() {
+                    self.last = KEYS;
+                }
+            }
         }
         self.mouse = mouse;
         self.pads = pads;
@@ -473,6 +527,7 @@ mod tests {
         assert_eq!(t.last, NATIVE);
         t.update([None; PADS], &[], rest, 0, &[]);
         assert_eq!(t.last, XBOX);
+        t.update(pads, &[], rest, 0, &[]);
         t.update(
             pads,
             &[],
@@ -489,6 +544,28 @@ mod tests {
         pads[0].as_mut().unwrap().right_trigger = 0.7;
         t.update(pads, &[], rest, 0, &[]);
         assert_eq!(t.last, XBOX);
+    }
+
+    #[test]
+    fn prompts_switch_when_a_pad_connects_and_back_when_all_go() {
+        let mut t = Tracker::default();
+        let rest = PadState::default();
+        let keys = [KeyState { virtual_key: b'W', ..KeyState::default() }];
+        t.update([None; PADS], &keys, rest, 0, &[]);
+        assert_eq!(t.last, KEYS);
+        let mut pads = [None; PADS];
+        pads[1] = Some(rest);
+        t.update(pads, &keys, rest, 0, &[]);
+        assert_eq!(t.last, XBOX, "a pad at rest that appears takes the prompts");
+        t.update([None; PADS], &[], rest, 0, &[]);
+        assert_eq!(t.last, XBOX, "one empty read keeps them");
+        t.update(pads, &[], rest, 0, &[]);
+        for _ in 0..GONE_POLLS {
+            t.update([None; PADS], &[], rest, 0, &[]);
+        }
+        assert_eq!(t.last, KEYS);
+        t.update([None; PADS], &[], rest, 9, &[]);
+        assert_eq!(t.last, NATIVE, "a native pad that connects takes them too");
     }
 
     #[test]
