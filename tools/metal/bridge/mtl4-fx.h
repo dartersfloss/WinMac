@@ -881,7 +881,8 @@ static BOOL present_mtl4_body_impl(
                                 fg4.aspectRatio = (float)out_w / (float)out_h;
                                 fg4.shouldResetHistory = reset_fg || fg_was_projected;
                                 fg4.depthReversed = fg_snap_depth_rev ? YES : NO;
-                                fg4.fence = mtl4_rfence_armed ? mtl4_rfence : mtl4_fence;
+                                mtl4_sync_before_fx(cb_fg4);
+                                fg4.fence = mtl4_fence;
                                 [fg4 encodeToCommandBuffer:cb_fg4];
                                 fg4.colorTexture = nil; fg4.prevColorTexture = nil;
                                 fg4.depthTexture = nil; fg4.motionTexture = nil;

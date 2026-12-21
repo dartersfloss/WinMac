@@ -1892,6 +1892,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (!renc) { ok = 0; break; }
                 [renc waitForFence:mtl4_fence beforeEncoderStages:M4_ALL_RENDER];
                 if (mtl4_rfence_armed) [renc waitForFence:mtl4_rfence beforeEncoderStages:M4_ALL_RENDER];
+                if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) {
+                    [renc barrierAfterQueueStages:MTLStageAll beforeStages:M4_ALL_RENDER
+                                visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
+                    mtl4_need_queue_bar = 0;
+                }
                 [renc updateFence:mtl4_fence afterEncoderStages:M4_ALL_RENDER];
                 [renc endEncoding];
                 mtl4_rfence_armed = 0;
@@ -1926,6 +1931,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     if (!renc) { ok = 0; break; }
                     [renc waitForFence:mtl4_fence beforeEncoderStages:M4_ALL_RENDER];
                     if (mtl4_rfence_armed) [renc waitForFence:mtl4_rfence beforeEncoderStages:M4_ALL_RENDER];
+                    if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) {
+                        [renc barrierAfterQueueStages:MTLStageAll beforeStages:M4_ALL_RENDER
+                                    visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
+                        mtl4_need_queue_bar = 0;
+                    }
                     [renc setRenderPipelineState:cp];
                     [renc setScissorRect:(MTLScissorRect){ (NSUInteger)cx, (NSUInteger)cy, (NSUInteger)rw, (NSUInteger)rh }];
                     [at_clear setAddress:cv_gpu atIndex:0];
@@ -2839,7 +2849,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 ts4.depthReversed = (uflags & 0x8ull) != 0 ? YES : NO;
                                 ts4.preExposure = (isfinite(pre_exp) && pre_exp > 0.0f) ? pre_exp : 1.0f;
                                 ts4.reset = (reset || just_created) ? YES : NO;
-                                ts4.fence = mtl4_rfence_armed ? mtl4_rfence : mtl4_fence;
+                                mtl4_sync_before_fx(cb4);
+                                ts4.fence = mtl4_fence;
                                 if (gt4_heap && gt_n < GT_MAX) {
                                     [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n)];
                                     gt_cur = &gt_rec[gt_n]; memset(gt_cur, 0, sizeof(*gt_cur)); M4_GT_PRE();
@@ -3168,7 +3179,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 ss4.outputTexture = out_tex;
                                 ss4.inputContentWidth = in_w;
                                 ss4.inputContentHeight = in_h;
-                                ss4.fence = mtl4_rfence_armed ? mtl4_rfence : mtl4_fence;
+                                mtl4_sync_before_fx(cb4);
+                                ss4.fence = mtl4_fence;
                                 if (gt4_heap && gt_n < GT_MAX) {
                                     [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n)];
                                     gt_cur = &gt_rec[gt_n]; memset(gt_cur, 0, sizeof(*gt_cur)); M4_GT_PRE();

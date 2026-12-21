@@ -315,6 +315,7 @@ static int mtl4_replace_queue_locked(const char *reason, u64 at_serial, int fata
     mtl4_rfence_armed = 0;
     mtl4_last_was_render = 0;
     mtl4_need_queue_bar = 1;
+    mtl4_bootstrap_fence(new_q, nf);
     mtl4_last_on_m3 = 0;
     mtl4_mark_floor = last_serial;
     mtl4_mark_expected = 0;
