@@ -97,12 +97,7 @@ static int mtl4_blit_coalesce_mode(void)
 
 static int mtl4_halt_on_fault(void)
 {
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("WINMAC_MTL4_HALT_ON_FAULT");
-        on = (e && !strcmp(e, "0")) ? 0 : 1;
-    }
-    return on;
+    return 1;
 }
 
 static int mtl4_wait_secs(void)
@@ -120,26 +115,12 @@ static int mtl4_wait_secs(void)
 
 static int mtl4_mesh_war_mode(void)
 {
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("WINMAC_MTL4_MESH_WAR");
-        on = (e && !strcmp(e, "0")) ? 0 : 1;
-    }
-    return on;
+    return 1;
 }
 
 static int mtl4_rt_split_n(void)
 {
-    static int n = -1;
-    if (n < 0) {
-        const char *e = getenv("WINMAC_MTL4_RT_SPLIT");
-        if (!e || !e[0]) n = 0;
-        else {
-            int v = atoi(e);
-            n = v > 0 ? v : 0;
-        }
-    }
-    return n;
+    return 0;
 }
 
 // --- Out-of-order completion watermark ---

@@ -7,7 +7,7 @@ Every submission of the title mixes draws and dispatches: 22,468 of them in the 
 
 D3DMetal's results reach title memory only through WinMac's CPU copy-back. So native work can't consume D3D12 results inside a submission, and the reverse is the same.
 
-A submission therefore runs **all native or all D3D12**, chosen per submission, behind `WINMAC_METAL_SUBMIT=1`. D3D12 remains the fallback for anything the native side refuses: a pipeline not made, a texture not supported, an unknown command. Ordering between the two queues uses D10: `BeforeD3D`/`AfterD3D` at submission boundaries only.
+A submission in this legacy M3 interleave design would run **all native or all D3D12**, chosen per submission (superseded by the standalone `WINMAC_GPU=metal` backend). D3D12 remains the fallback for anything the native side refuses: a pipeline not made, a texture not supported, an unknown command. Ordering between the two queues uses D10: `BeforeD3D`/`AfterD3D` at submission boundaries only.
 
 ## Measured: passes and clears (N17, indoor test scene, 69 frame lines of 5 s)
 - 159,696 render target changes that reach the host list (after the bind cache).
@@ -54,7 +54,7 @@ What remains:
 1. Textures (workstream C) and the two missing pipeline kinds (A, B).
 2. The mirror heap and the top-level argument buffer, filled beside the D3D12 path, checked against what the D3D12 path binds (census: entries per draw that resolve).
 3. A recorder: `draw.rs` calls feed a native command list as well as the host list (`WINMAC_METAL_RECORD=1`). It counts how many submissions could go native whole, and why the others can't.
-4. `WINMAC_METAL_SUBMIT=1`: such submissions execute natively and skip the D3D12 list. Correctness is checked by frame capture against the D3D12 path in the indoor test scene and the opening sequence. Then frame time, pacing and loading are benchmarked.
+4. Whole-submission native execution (implemented in the standalone `WINMAC_GPU=metal` backend): submissions execute natively and skip the D3D12 list. Correctness is checked by frame capture against the D3D12 path in the indoor test scene and the opening sequence. Then frame time, pacing and loading are benchmarked.
 
 ## Measured: the count-only recorder (step 3), 16 GB M4, indoor test scene
 `WINMAC_METAL=1 WINMAC_METAL_PIPELINES=1 WINMAC_METAL_RECORD=1`, Series S at 1280x720. This was the second run, with converted stages from the converter's disk cache, so the pipelines were made: compute 1,215/1,215, render 1,775/1,782 by the end. About 9 minutes of play.

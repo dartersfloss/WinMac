@@ -86,12 +86,7 @@ static int mtl4_queue_recovery_on(void)
 
 static int mtl4_gpu_trail_on(void)
 {
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("WINMAC_MTL4_GPU_TRAIL");
-        on = (e && !strcmp(e, "0")) ? 0 : 1;
-    }
-    return on;
+    return mtl4_queue_recovery_on();
 }
 
 static int mtl4_test_queue_replace_at(void)

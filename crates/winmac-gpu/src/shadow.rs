@@ -2095,8 +2095,7 @@ pub(crate) fn take_copies(copies: [usize; 2]) {
 /// written pages, read marks, atomic lock words; all zero), for native
 /// argument buffers (`WINMAC_METAL_ARGS=1`). Native work writes its marks
 /// and takes its locks there; reading them back after a native submission
-/// belongs to the native submission itself (`WINMAC_METAL_SUBMIT`), which
-/// does not exist yet.
+/// belongs to whole-submission native execution (superseded by `WINMAC_GPU=metal`).
 pub(crate) fn native_view_writes(memory: bool) -> Option<u64> {
     static NATIVE: [std::sync::OnceLock<Option<crate::native_metal::args::Table>>; 2] =
         [const { std::sync::OnceLock::new() }; 2];
