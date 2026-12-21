@@ -330,6 +330,14 @@ impl Lower<'_> {
         let rq = self.s.op(top, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         self.query_handles.push((q.query.at, rq));
         // Only a ray the host can be given is traced; another is a miss.
+        let dyn_flags = match q.query.flags {
+            None => self.s.m.i32(0),
+            Some(v) => {
+                let x = self.i32_of(v)?;
+                let valid_bits = self.s.m.i32(0x3FF);
+                self.s.m.bin(self.cur, Bin::And, x, valid_bits)
+            }
+        };
         let valid = self.ray_valid(&ray, t_min);
         let traced = match guard {
             Some(g) => self.s.m.bin(self.cur, Bin::And, g, valid),
@@ -337,7 +345,6 @@ impl Lower<'_> {
         };
         let at = self.begin_guarded(Some(traced));
         let c = self.cur;
-        let zero = self.s.m.i32(0);
         let mask = self.s.m.i32(u32::from(q.query.mask));
         self.s.op(
             c,
@@ -345,7 +352,7 @@ impl Lower<'_> {
             Attr::NoUnwind,
             void,
             179,
-            &[rq, structure, zero, mask, ray[1], ray[2], ray[3], t_min, ray[4], ray[5], ray[6], ray[0]],
+            &[rq, structure, dyn_flags, mask, ray[1], ray[2], ray[3], t_min, ray[4], ray[5], ray[6], ray[0]],
         );
         let (step, done) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::Br(step));
@@ -452,6 +459,14 @@ impl Lower<'_> {
                 self.s.m.bin(self.cur, Bin::And, x, low)
             }
         };
+        let dyn_flags = match c.flags {
+            None => self.s.m.i32(0),
+            Some(reg) => {
+                let x = read(self, reg)?;
+                let valid_bits = self.s.m.i32(0x3FF);
+                self.s.m.bin(self.cur, Bin::And, x, valid_bits)
+            }
+        };
         let free = self.x.native.layout.iter().map(|rp| u32::from(rp.user_data) + rp.sgprs).max().unwrap_or(0);
         let index = free + 4 + u32::from(q.k);
         self.user_reads.insert(
@@ -497,7 +512,7 @@ impl Lower<'_> {
             Attr::NoUnwind,
             void,
             179,
-            &[rq, structure, zero, mask, ray[1], ray[2], ray[3], t_min, ray[4], ray[5], ray[6], ray[0]],
+            &[rq, structure, dyn_flags, mask, ray[1], ray[2], ray[3], t_min, ray[4], ray[5], ray[6], ray[0]],
         );
         self.end_guarded(at, &[]);
         for &(reg, k) in &c.fixed {

@@ -1156,6 +1156,8 @@ pub struct Query {
     /// stepping instruction, and `ray`, `t_min`, `results` and `replaced`
     /// say nothing.
     pub candidates: Option<Candidates>,
+    /// Dynamic `RayFlags` value from before the walk, if not fixed.
+    pub flags: Option<Value>,
 }
 
 impl Query {
@@ -1170,6 +1172,9 @@ impl Query {
         };
         self.ray.iter_mut().for_each(new);
         if let TMin::Value(v) = &mut self.t_min {
+            new(v);
+        }
+        if let Some(v) = &mut self.flags {
             new(v);
         }
         for out in &mut self.results {
@@ -1191,6 +1196,10 @@ struct Traced {
     /// value, made before the walk.
     t_min: Option<(Reg, Value)>,
     opaque: Opaque,
+    /// Dynamic `RayFlags` register when the walk decodes cull bits from a
+    /// register instead of a compile-time constant, with its value before the
+    /// walk.
+    flags: Option<(Reg, Value)>,
 }
 
 /// A candidate's initial filters can occupy several blocks: each excludes
@@ -1593,7 +1602,11 @@ fn traced(p: &Program, flow: &Flow, site: &Site, pre_at: usize, candidates: bool
         [c] if c == Cull::Front as u8 => Cull::Front,
         _ => return Err("a walk with more than one cull"),
     };
-    Ok(Traced { view, view_also, root, mask, cull, t_min, opaque })
+    let flags = flags_register(p, flow, head, body)?;
+    if flags.is_some() && cull != Cull::None {
+        return Err("a walk with both fixed and register ray flags");
+    }
+    Ok(Traced { view, view_also, root, mask, cull, t_min, opaque, flags })
 }
 
 /// `p` with the walk `site` taken out and one instruction in its place that
@@ -1800,7 +1813,8 @@ pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static
     q.phis.clear();
     q.insts = vec![carrier];
     q.exit = super::Exit::Jump(number[kept]);
-    let Traced { view, view_also, root, mask, cull, t_min, opaque } = traced(p, &flow, site, pre_at, false, None)?;
+    let Traced { view, view_also, root, mask, cull, t_min, opaque, flags } = traced(p, &flow, site, pre_at, false, None)?;
+    let flags = flags.map(|(_, v)| v);
     let t_min = match t_min {
         None => TMin::Zero,
         Some((_, v)) => TMin::Value(v),
@@ -1809,7 +1823,22 @@ pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static
         return Err("a walk whose instance mask is a register's");
     };
     let program = Program { wave64: p.wave64, blocks, inputs: p.inputs.clone(), thread_counts: p.thread_counts };
-    let query = Query { at: first.offset, ray, mask, cull, t_min, opaque, results, fields: site.fields.clone(), view, view_also, root, replaced, candidates: None };
+    let query = Query {
+        at: first.offset,
+        ray,
+        mask,
+        cull,
+        t_min,
+        opaque,
+        results,
+        fields: site.fields.clone(),
+        view,
+        view_also,
+        root,
+        replaced,
+        candidates: None,
+        flags,
+    };
     Ok((program, query))
 }
 
@@ -1851,6 +1880,69 @@ fn mask_register(p: &Program, flow: &Flow, body: &BTreeSet<usize>) -> Option<Reg
     let (Some(reg), None) = (found.next(), found.next()) else { return None };
     let written = body.iter().any(|&b| p.blocks[b].insts.iter().any(|i| i.write(reg).is_some()));
     (!written).then_some(reg)
+}
+
+/// The register a walk's dynamic `RayFlags` are in, where cull bits are
+/// decoded from bits 5:4 (`v_bfe_i32 dst, reg, 4, 2` feeding `v_max_i32 _, -1,
+/// dst`) rather than hardcoded.
+fn flags_register(p: &Program, flow: &Flow, head: usize, body: &BTreeSet<usize>) -> Result<Option<(Reg, Value)>, &'static str> {
+    let mut found = std::collections::BTreeMap::new();
+    for &b in body {
+        for bfe in &p.blocks[b].insts {
+            if bfe.name() != "v_bfe_i32" {
+                continue;
+            }
+            let Fields::Valu(valu) = &bfe.fields else { continue };
+            if valu.src.len() < 3 || constant(&valu.src[1]) != Some(4) || constant(&valu.src[2]) != Some(2) {
+                continue;
+            }
+            let Some(made) = bfe.writes.first().map(|w| w.1) else { continue };
+            let clamped = flow.readers.get(&made).is_some_and(|r| {
+                r.iter().any(|&(rb, ri)| {
+                    if !body.contains(&rb) {
+                        return false;
+                    }
+                    let max = &p.blocks[rb].insts[ri];
+                    let Fields::Valu(m) = &max.fields else { return false };
+                    max.name() == "v_max_i32" && m.src.iter().any(|o| constant(o) == Some(u32::MAX))
+                })
+            });
+            if !clamped {
+                continue;
+            }
+            let reg = match valu.src[0] {
+                Operand::Vector { reg, .. } => Reg::V(reg),
+                Operand::Scalar { code, .. } if code < 104 => Reg::S(code),
+                _ => return Err("a walk whose ray flags are not in a register"),
+            };
+            let Some(read_v) = bfe.read(reg) else {
+                return Err("a walk whose ray flags are not in a register");
+            };
+            let val = match word(p, flow, head, body, read_v) {
+                Word::Before(x) | Word::Carried { entry: x } => x,
+                Word::Inside => return Err("a walk whose ray flags register is written in the walk"),
+            };
+            if let Some(&prev) = found.get(&reg)
+                && prev != val
+            {
+                return Err("a walk with more than one ray flags register");
+            }
+            found.insert(reg, val);
+        }
+    }
+    let mut found = found.into_iter();
+    match (found.next(), found.next()) {
+        (None, None) => Ok(None),
+        (Some((reg, val)), None) => {
+            let written = body.iter().any(|&b| p.blocks[b].insts.iter().any(|i| i.write(reg).is_some()));
+            if written {
+                Err("a walk whose ray flags register is written in the walk")
+            } else {
+                Ok(Some((reg, val)))
+            }
+        }
+        _ => Err("a walk with more than one ray flags register"),
+    }
 }
 
 /// The instance masks the loop `body` tests: each a query's
@@ -2625,5 +2717,57 @@ mod tests {
         assert!(!flow.operands[&(0, 0)].contains(&Value(1)));
         assert!(flow.operands[&(0, 0)].contains(&Value(3)));
         assert!(!flow.passes[&(0, 0)].contains(&(Value(3), Value(4))));
+    }
+
+    #[test]
+    fn flags_register_reads_unwritten_bfe_max_pattern() {
+        // Synthetic `v_bfe_i32 v10, v3, 4, 2` -> `v_max_i32 v10, -1, v10`.
+        let bfe_bytes: Vec<u8> = [0xD549_000A_u32, 0x0209_0903, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let max_bytes: Vec<u8> = [0x2414_14C1_u32, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let bfe_m = gfx10::decode(&bfe_bytes).unwrap().into_iter().next().unwrap();
+        let max_m = gfx10::decode(&max_bytes).unwrap().into_iter().next().unwrap();
+        let mut bfe_f = bfe_m.fields(false);
+        if let Fields::Valu(v) = &mut bfe_f {
+            v.src = vec![Operand::Vector { reg: 3, dwords: 1 }, Operand::Const(132), Operand::Const(130)];
+        }
+        let mut max_f = max_m.fields(false);
+        if let Fields::Valu(v) = &mut max_f {
+            v.src = vec![Operand::Const(193), Operand::Vector { reg: 10, dwords: 1 }];
+        }
+        let bfe = Inst {
+            machine: bfe_m.clone(),
+            fields: bfe_f.clone(),
+            reads: vec![(Reg::V(3), Value(1))],
+            writes: vec![(Reg::V(10), Value(2))],
+        };
+        let max = Inst {
+            machine: max_m.clone(),
+            fields: max_f.clone(),
+            reads: vec![(Reg::V(10), Value(2))],
+            writes: vec![(Reg::V(10), Value(3))],
+        };
+        let body: BTreeSet<usize> = [0].into_iter().collect();
+        let p = Program {
+            wave64: false,
+            blocks: vec![Block { offset: 0, preds: Vec::new(), phis: Vec::new(), insts: vec![bfe, max], exit: Exit::End }],
+            inputs: vec![(Reg::V(3), Value(1))],
+            thread_counts: false,
+        };
+        let flow = Flow::of(&p);
+        assert_eq!(flags_register(&p, &flow, 0, &body), Ok(Some((Reg::V(3), Value(1)))));
+
+        // Writing v3 inside the walk must be rejected.
+        let mut p_written = p.clone();
+        p_written.blocks[0].insts.push(Inst {
+            machine: max_m,
+            fields: max_f,
+            reads: vec![(Reg::V(3), Value(1))],
+            writes: vec![(Reg::V(3), Value(4))],
+        });
+        let flow_written = Flow::of(&p_written);
+        assert_eq!(
+            flags_register(&p_written, &flow_written, 0, &body),
+            Err("a walk whose ray flags register is written in the walk")
+        );
     }
 }
