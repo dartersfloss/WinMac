@@ -383,6 +383,38 @@ pub extern "system" fn SuspendThread(thread: *mut c_void) -> u32 {
     host::suspend_thread(thread)
 }
 
+fn priority_cap_parse(raw: Option<&str>) -> Option<i32> {
+    raw?.trim().parse::<i32>().ok().map(|n| n.clamp(-15, 15))
+}
+
+fn priority_cap() -> Option<i32> {
+    static CAP: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let raw = std::env::var("WINMAC_THREAD_PRIORITY_CAP").ok();
+        let cap = priority_cap_parse(raw.as_deref());
+        if let Some(c) = cap {
+            tracing::info!(cap = c, "WINMAC_THREAD_PRIORITY_CAP active");
+        }
+        cap
+    })
+}
+
+fn apply_priority_cap(priority: i32, cap: Option<i32>) -> i32 {
+    match cap {
+        Some(c) if priority > c && priority < 0x10000 => c,
+        _ => priority,
+    }
+}
+
+/// Forwards `SetThreadPriority`, optionally capping priorities above
+/// `WINMAC_THREAD_PRIORITY_CAP` (leaving `THREAD_MODE_BACKGROUND_*`
+/// `>= 0x10000` untouched) and logging each thread's first ask per `(tid, asked)`.
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    let applied = apply_priority_cap(priority, priority_cap());
+    host::note_priority(thread, priority, applied);
+    host::set_thread_priority(thread, applied)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -416,6 +448,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SuspendThread),
+            hle_export!(SetThreadPriority),
         ],
     }
 }
@@ -584,6 +617,37 @@ mod host {
         }
         host!("kernel32.dll", "SuspendThread": extern "system" fn(*mut c_void) -> u32)(thread)
     }
+
+    pub(super) fn set_thread_priority(thread: *mut c_void, priority: i32) -> i32 {
+        host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(
+            thread, priority,
+        )
+    }
+
+    pub(super) fn note_priority(thread: *mut c_void, asked: i32, applied: i32) {
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+        static SEEN: Mutex<Option<HashSet<(u32, i32)>>> = Mutex::new(None);
+        let tid =
+            host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread);
+        let first = {
+            let mut guard = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let set = guard.get_or_insert_with(HashSet::new);
+            set.len() < 512 && set.insert((tid, asked))
+        };
+        if first {
+            let start = start_address(thread);
+            let title = winmac_loader::in_title_image(start);
+            tracing::info!(
+                tid,
+                asked,
+                applied,
+                title,
+                start = format_args!("{start:#x}"),
+                "SetThreadPriority"
+            );
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -653,6 +717,12 @@ mod host {
     pub(super) fn suspend_thread(_: *mut c_void) -> u32 {
         0
     }
+
+    pub(super) fn set_thread_priority(_: *mut c_void, _: i32) -> i32 {
+        1
+    }
+
+    pub(super) fn note_priority(_: *mut c_void, _: i32, _: i32) {}
 }
 
 #[cfg(test)]
@@ -837,5 +907,23 @@ mod tests {
             let last = unsafe { windows_sys::Win32::Foundation::GetLastError() };
             assert_eq!(last, ERROR_INSUFFICIENT_BUFFER);
         }
+    }
+
+    #[test]
+    fn priority_cap_clamps_normal_priorities_and_preserves_background_mode() {
+        assert_eq!(priority_cap_parse(None), None);
+        assert_eq!(priority_cap_parse(Some("")), None);
+        assert_eq!(priority_cap_parse(Some("nope")), None);
+        assert_eq!(priority_cap_parse(Some("0")), Some(0));
+        assert_eq!(priority_cap_parse(Some(" -99 ")), Some(-15));
+        assert_eq!(priority_cap_parse(Some("99")), Some(15));
+
+        assert_eq!(apply_priority_cap(2, None), 2);
+        assert_eq!(apply_priority_cap(2, Some(0)), 0);
+        assert_eq!(apply_priority_cap(-1, Some(0)), -1);
+        assert_eq!(apply_priority_cap(0, Some(0)), 0);
+        // THREAD_MODE_BACKGROUND_BEGIN / END pass through untouched.
+        assert_eq!(apply_priority_cap(0x10000, Some(0)), 0x10000);
+        assert_eq!(apply_priority_cap(0x20000, Some(0)), 0x20000);
     }
 }
