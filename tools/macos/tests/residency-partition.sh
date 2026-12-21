@@ -90,6 +90,13 @@ int main(void) {
 
         u64 tot_bytes = 0, tot_count = 0;
         residency_totals(&tot_bytes, &tot_count);
+        if (res_remove_lazy_on()) {
+            assert(res_buckets[RES_BUCKET_TRANSIENT].set.allocationCount == 0);
+            assert(tot_count == 2);
+            res_note_present();
+            residency_commit_dirty("lazy_flush");
+            residency_totals(&tot_bytes, &tot_count);
+        }
         assert(tot_count == 0);
         printf("residency-partition: PASS (3 buckets isolated, transient-only commit verified, clean teardown)\n");
         return 0;

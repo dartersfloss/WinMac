@@ -5642,6 +5642,8 @@ mod tests {
             sum: AtomicU64::new(0),
             uploading: AtomicBool::new(false),
             listed: AtomicBool::new(true),
+            dead_since: AtomicU64::new(0),
+            detached_unverified: AtomicBool::new(false),
             slot_mip: AtomicU64::new(MetalTexture::pack_slot_mip(0, min_mip)),
             uploaded_min_mip: AtomicU8::new(uploaded_min_mip),
             skipped_dead_untried: AtomicBool::new(false),

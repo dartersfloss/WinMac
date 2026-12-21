@@ -1738,7 +1738,7 @@ static id<MTLRenderPipelineState> mtl4_build_render_pipeline_flex(
     }
     if (basePso) {
         NSError *spec_err = nil;
-        int s = mtl4_acquire_slot_rdlock(archive_kind);
+        int s = mtl4_acquire_slot_wrlock(archive_kind);
         id<MTL4Compiler> comp4 = mtl4_compilers[archive_kind][s];
         id<MTLRenderPipelineState> spec = comp4
             ? [comp4 newRenderPipelineStateBySpecializationWithDescriptor:d4 pipeline:basePso error:&spec_err]

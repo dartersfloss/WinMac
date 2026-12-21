@@ -389,6 +389,7 @@ static id<MTLResidencySet> residency;
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
 static int residency_dirty = 0;
 static void drain_pending_residency(void) {}
+static void residency_commit_dirty(const char *w) { (void)w; }
 static void pace_residency(id<MTLResidencySet> r) { (void)r; }
 static int keep_ms(void) { return 0; }
 static void keep_resident(void) {}
