@@ -2185,6 +2185,9 @@ static PIN_STATE: Mutex<Option<PinState>> = Mutex::new(None);
 #[derive(Default)]
 pub(crate) struct Pins {
     handles: std::collections::HashSet<super::Handle>,
+    /// 1-entry MRU skipping `HashSet::insert` on consecutive translations
+    /// hitting the same wrap handle.
+    last_handle: super::Handle,
     /// True if any `translate` / `translate_root_view` missed or crossed a gap
     /// during this `collecting` scope.
     pub(crate) had_miss: bool,
@@ -2195,6 +2198,7 @@ impl Pins {
     /// duplicate pin counts.
     pub(crate) fn extend_from(&mut self, mut other: Pins) {
         self.had_miss |= other.had_miss;
+        self.last_handle = 0;
         if other.handles.is_empty() {
             return;
         }
@@ -2294,12 +2298,16 @@ pub(crate) fn pin(handle: super::Handle) {
 
 fn collect(handle: super::Handle) {
     SINK.with(|s| {
-        if let Some(pins) = s.borrow_mut().as_mut()
-            && pins.handles.insert(handle)
-        {
-            let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            let state = state.get_or_insert_with(PinState::default);
-            *state.counts.entry(handle).or_default() += 1;
+        if let Some(pins) = s.borrow_mut().as_mut() {
+            if handle != 0 && pins.last_handle == handle {
+                return;
+            }
+            pins.last_handle = handle;
+            if pins.handles.insert(handle) {
+                let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                let state = state.get_or_insert_with(PinState::default);
+                *state.counts.entry(handle).or_default() += 1;
+            }
         }
     });
 }
@@ -4310,5 +4318,31 @@ mod tests {
         // Items aged >= 64 frames bypass the cap via the backstop.
         assert_eq!(pop_grave_bounded(&mut grave, 80, 1), vec![2, 3, 4]);
         assert!(grave.is_empty());
+    }
+
+    #[test]
+    fn pins_mru_skips_redundant_inserts_and_keeps_pin_count_exact() {
+        let h1 = 0xfeed_0001u64;
+        let h2 = 0xfeed_0002u64;
+        let ((), pins) = collecting(|| {
+            for _ in 0..8 {
+                pin(h1);
+            }
+            pin(h2);
+            pin(h2);
+            pin(h1);
+        });
+        assert_eq!(pins.handles.len(), 2);
+        {
+            let state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let st = state.as_ref().expect("pin state initialized");
+            assert_eq!(st.counts.get(&h1).copied(), Some(1));
+            assert_eq!(st.counts.get(&h2).copied(), Some(1));
+        }
+        drop(pins);
+        let state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let st = state.as_ref().expect("pin state initialized");
+        assert_eq!(st.counts.get(&h1).copied(), None);
+        assert_eq!(st.counts.get(&h2).copied(), None);
     }
 }

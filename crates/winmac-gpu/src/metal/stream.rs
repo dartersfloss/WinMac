@@ -1119,24 +1119,32 @@ impl Stream {
             // root constant's offset).
             unsafe { bytes.as_ptr().cast::<u8>().add(unit * 16 + byte).cast::<u32>().read_unaligned() }
         };
-        let mut last_root: Option<(u64, (Handle, u64, u64, u64, Option<u32>))> = None;
-        let now: Vec<(Handle, u64, u64, u64, Option<u32>)> = self
+        // Direct-mapped 512-entry stack cache keyed by `(va, eff_len, root_view)`
+        // so repeated root-view and buffer fixups across draws in one segment skip
+        // redundant wrap/span lookups while still pinning every unique wrap via `resolve`.
+        const CACHE_N: usize = 512;
+        type Resolved = (Handle, u64, u64, u64, Option<u32>);
+        let mut cache: [Option<((u64, u64, bool), Resolved)>; CACHE_N] = [None; CACHE_N];
+        let mut resolve_cached = |va: u64, len: u64, root_view: bool| -> Resolved {
+            let eff_len = if root_view { 0 } else { len };
+            let key = (va, eff_len, root_view);
+            let h = (va ^ (u64::from(root_view) << 63))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ eff_len.wrapping_mul(0x517c_c1b7_2722_0a95);
+            let slot = ((h >> 55) as usize) & (CACHE_N - 1);
+            if let Some((k, v)) = cache[slot]
+                && k == key
+            {
+                return v;
+            }
+            let v = resolve(va, len, root_view);
+            cache[slot] = Some((key, v));
+            v
+        };
+        let now: Vec<Resolved> = self
             .fixups
             .iter()
-            .map(|f| {
-                if matches!(f.fix, Fix::PairIndex { .. } | Fix::WrapOffset { .. }) {
-                    if let Some((va, res)) = last_root
-                        && va == f.va
-                    {
-                        return res;
-                    }
-                    let res = resolve(f.va, f.len, true);
-                    last_root = Some((f.va, res));
-                    res
-                } else {
-                    resolve(f.va, f.len, false)
-                }
-            })
+            .map(|f| resolve_cached(f.va, f.len, matches!(f.fix, Fix::PairIndex { .. } | Fix::WrapOffset { .. })))
             .collect();
         let moved = self.fixups.iter().zip(&now).any(|(f, &(handle, offset, wrap_offset, gpu, id))| match f.fix {
             Fix::Place { handle: h, offset: o } => self.words[h] != handle || self.words[o] != offset,
@@ -1322,6 +1330,34 @@ mod tests {
         assert_eq!(w[49], 32 | 10 << 16);
         assert_eq!(&w[50..59], &[1, 7, 48, 60, 256, 100, 8, 0, 77]);
         assert_eq!(s.fixups[1].fix, Fix::Place { handle: 51, offset: 52 }, "the pass's source");
+    }
+
+    #[test]
+    fn resolved_caches_repeated_root_and_buffer_fixups() {
+        use std::cell::Cell;
+
+        let mut s = Stream::default();
+        for _ in 0..8 {
+            s.dispatch(9, [64, 1, 1], (3, 4), &[0u8; 32], [1, 1, 1]);
+            s.fix_bytes(&[
+                ArgFix::Gpu { byte: 0, va: 0x2000_0000, len: 64 },
+                ArgFix::Gpu { byte: 8, va: 0x2000_0000, len: 128 },
+                ArgFix::WrapOffset { byte: 16, va: 0x2000_0000 },
+                ArgFix::PairIndex { byte: 20, va: 0x2000_0000, first: 0, uav: false },
+            ]);
+        }
+        let calls = Cell::new(0usize);
+        let res = s.resolved(|va, len, root| {
+            calls.set(calls.get() + 1);
+            if root {
+                (10, 16, 32, va + 0x1000, Some(2))
+            } else {
+                (11, len, 0, va + len, None)
+            }
+        });
+        assert!(res.is_some());
+        // 3 unique keys across 32 fixups: (va, 64, false), (va, 128, false), (va, 0, true).
+        assert_eq!(calls.get(), 3);
     }
 }
 
