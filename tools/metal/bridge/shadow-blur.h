@@ -135,8 +135,8 @@ static BOOL shadowEligible(const uint64_t *args, id<MTLBuffer> heap)
         !entries[input*3+2] && !entries[input*3+5];
 }
 
-static id<MTLBuffer> shadowEncode(id<MTLCommandBuffer> commands, id<MTLComputeCommandEncoder> encoder,
-                                 id<MTLComputePipelineState> original, id<MTLBuffer> heap, uint32_t vertical)
+static id<MTLBuffer> shadowEncodeRoute(id<MTLCommandBuffer> commands, id<MTLComputeCommandEncoder> encoder,
+                                       id<MTLBuffer> heap, uint32_t vertical)
 {
     id<MTLBuffer> route=[commands.device newBufferWithLength:32 options:MTLResourceStorageModeShared];
     if (!route || !shadowPipeline) return nil;
@@ -168,9 +168,5 @@ static id<MTLBuffer> shadowEncode(id<MTLCommandBuffer> commands, id<MTLComputeCo
     [encoder setBuffer:heap offset:0 atIndex:5];
     [encoder setBuffer:heap offset:0 atIndex:6];
     [encoder dispatchThreadgroups:MTLSizeMake(vertical?32:16,vertical?16:32,1) threadsPerThreadgroup:threads];
-    [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers|MTLBarrierScopeTextures];
-    [encoder setComputePipelineState:original];
-    [encoder dispatchThreadgroupsWithIndirectBuffer:route indirectBufferOffset:0 threadsPerThreadgroup:threads];
-    [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers|MTLBarrierScopeTextures];
     return route;
 }

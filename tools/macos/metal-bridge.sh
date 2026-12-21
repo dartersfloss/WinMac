@@ -6788,8 +6788,27 @@ static NTSTATUS submit(void *p)
                     BOOL vertical = o[0] == atomic_load(&shadowHandles[1]);
                     if ((vertical || o[0] == atomic_load(&shadowHandles[0])) &&
                         shadowEligible(o, OBJ(o[1])) &&
-                        shadowProbe(vertical) &&
-                        shadowEncode(commands, compute, OBJ(o[0]), OBJ(o[1]), vertical)) break;
+                        shadowProbe(vertical)) {
+                        id<MTLBuffer> route = shadowEncodeRoute(commands, compute, OBJ(o[1]), vertical);
+                        if (route) {
+                            // End and reopen compute encoder so the indirect command processor sees route[0].
+                            END_COMPUTE COMPUTE
+                            [compute setComputePipelineState:OBJ(o[0])];
+                            cur_cpipe = o[0];
+                            [compute setBuffer:OBJ(o[1]) offset:0 atIndex:0];
+                            cur_ch0 = o[1];
+                            if (o[2]) { [compute setBuffer:OBJ(o[2]) offset:0 atIndex:1]; cur_ch1 = o[2]; }
+                            bind_compute_args(compute, (const void *)(uintptr_t)o[3], o[4], tlab, tlab_ptr,
+                                              tlab_cap, &tlab_used, &cur_ctlab, reuse_args ? &compute_args : NULL);
+                            [compute dispatchThreadgroupsWithIndirectBuffer:route indirectBufferOffset:0
+                                                      threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers|MTLBarrierScopeTextures];
+                            compute_dirty = 1;
+                            previous_indirect_buffer = 0;
+                            compute_wrote_since_enc = 1;
+                            break;
+                        }
+                    }
                 }
                 [compute dispatchThreadgroups:MTLSizeMake(o[5], o[6], o[7])
                         threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];

@@ -116,13 +116,15 @@ static MTL4RenderPassDescriptor *mtl4_make_render_pass_desc(
 }
 
 static int mtl4_shadow_encode(
-    id<MTL4ComputeCommandEncoder> ce4, id<MTL4ArgumentTable> at_c,
+    id<MTL4CommandBuffer> cb4, id<MTL4ComputeCommandEncoder> __strong *ce4_io,
+    id<MTL4ArgumentTable> at_c,
     id<MTLComputePipelineState> original, id<MTLBuffer> heap, uint32_t vertical,
     uint8_t *tlab_ptr, uint64_t tlab_gpu, size_t tlab_cap, size_t *tlab_used,
     NSMutableArray **cb_retain, NSMutableArray **unres_list,
     NSMutableArray<void (^)(int)> **cb_post_done) API_AVAILABLE(macos(26.0))
 {
-    if (!shadowPipeline || !heap) return 0;
+    id<MTL4ComputeCommandEncoder> ce4 = ce4_io ? *ce4_io : nil;
+    if (!cb4 || !ce4 || !shadowPipeline || !heap) return 0;
     id<MTLBuffer> route = [device newBufferWithLength:32
                                               options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
     if (!route) return 0;
@@ -132,6 +134,7 @@ static int mtl4_shadow_encode(
     if (!*unres_list) *unres_list = [NSMutableArray new];
     [*unres_list addObject:route];
 
+    const MTLStages ce_all = MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure;
     [ce4 barrierAfterEncoderStages:MTLStageDispatch
                beforeEncoderStages:MTLStageDispatch
                  visibilityOptions:MTL4VisibilityOptionDevice];
@@ -142,9 +145,14 @@ static int mtl4_shadow_encode(
     [at_c setAddress:heap.gpuAddress atIndex:6];
     [ce4 dispatchThreadgroups:MTLSizeMake(vertical ? 32 : 16, vertical ? 16 : 32, 1)
         threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-    [ce4 barrierAfterEncoderStages:MTLStageDispatch
-               beforeEncoderStages:MTLStageDispatch
-                 visibilityOptions:MTL4VisibilityOptionDevice];
+    // End and reopen compute encoder so the indirect command processor sees route[0].
+    [ce4 updateFence:mtl4_fence afterEncoderStages:ce_all];
+    [ce4 endEncoding];
+    ce4 = [cb4 computeCommandEncoder];
+    *ce4_io = ce4;
+    if (!ce4) return 0;
+    [ce4 waitForFence:mtl4_fence beforeEncoderStages:ce_all];
+    [ce4 setArgumentTable:at_c];
     [ce4 setComputePipelineState:original];
     [ce4 dispatchThreadgroupsWithIndirectBuffer:route.gpuAddress
                           threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -759,9 +767,15 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (o[0] && o[1] && o[8] == 8 && o[9] == 8 && o[5] == 32 && o[6] == 32) {
                     int sv = (o[0] == atomic_load(&shadowHandles[0])) ? 0 : ((o[0] == atomic_load(&shadowHandles[1])) ? 1 : -1);
                     if (sv >= 0 && shadowProbe((unsigned)sv) && shadowEligible(o, OBJ(o[1]))) {
-                        did_shadow = mtl4_shadow_encode(ce4, at_c, OBJ(o[0]), OBJ(o[1]), (uint32_t)sv,
+                        did_shadow = mtl4_shadow_encode(cb4, &ce4, at_c, OBJ(o[0]), OBJ(o[1]), (uint32_t)sv,
                                                         tlab_ptr, tlab_gpu, tlab_cap, &tlab_used,
                                                         &cb_retain, &unres_list, &cb_post_done);
+                        if (!ce4) { ok = 0; break; }
+                        if (did_shadow) {
+                            ce4_stages_dirty = 0;
+                            M4_BLIT_RESET();
+                            acc_n = 0;
+                        }
                     }
                 }
                 if (!did_shadow) {
