@@ -9317,10 +9317,16 @@ static NTSTATUS structure(void *p)
         if (a->op == 0) {
             struct rt_desc *d = (struct rt_desc *)(uintptr_t)a->descs;
             for (u64 i = 0; i < a->count; i++) {
-                MTLAccelerationStructureDescriptor *desc = d[i].top
-                    ? (MTLAccelerationStructureDescriptor *)rt_top(0, 0, 0, 0, d[i].count, d[i].usage)
-                    : (MTLAccelerationStructureDescriptor *)rt_bottom((const u64 *)(uintptr_t)d[i].geometries, d[i].count, d[i].usage | 0x200, 0);
-                MTLAccelerationStructureSizes sizes = [device accelerationStructureSizesWithDescriptor:desc];
+                MTLAccelerationStructureSizes sizes;
+#if WINMAC_HAVE_MTL4
+                if (!mtl4_rt_sizes_try(d[i].top, d[i].count, (const u64 *)(uintptr_t)d[i].geometries, d[i].usage, &sizes))
+#endif
+                {
+                    MTLAccelerationStructureDescriptor *desc = d[i].top
+                        ? (MTLAccelerationStructureDescriptor *)rt_top(0, 0, 0, 0, d[i].count, d[i].usage)
+                        : (MTLAccelerationStructureDescriptor *)rt_bottom((const u64 *)(uintptr_t)d[i].geometries, d[i].count, d[i].usage | 0x200, 0);
+                    sizes = [device accelerationStructureSizesWithDescriptor:desc];
+                }
                 d[i].size = sizes.accelerationStructureSize;
                 d[i].scratch = sizes.buildScratchBufferSize;
                 d[i].refit_scratch = sizes.refitScratchBufferSize;
