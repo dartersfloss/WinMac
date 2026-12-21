@@ -496,7 +496,7 @@ static int fg_pass_capture_mtl4(
     float smv_sy = fg_mv_scale_custom ? fg_mv_sy : 1.0f;
     struct fg_snap_args sa = {
         (uint32_t)w, (uint32_t)h, smv_sx, smv_sy, (uint32_t)(rev ? 1u : 0u),
-        fg_clean() ? (1u | (mfx_fg_sky_dilate_enabled() ? 0u : 4u)) : 0u,
+        fg_pass_clean_mode(),
     };
 
     id<MTL4CommandAllocator> calloc4 = (id<MTL4CommandAllocator>)mtl4_pres_alloc[cap_slot];
@@ -590,7 +590,7 @@ static int fg_pass_capture_mtl4(
     mtl4_last_on_m3 = 0;
 
     fg_pass_populate_snap_meta(t, rev);
-    fg_pass_log_once("m4-present", t->depth, t->motion, rev, smv_sx, smv_sy);
+    fg_pass_log_once("m4-present", t->depth, t->motion, rev, smv_sx, smv_sy, sa.clean);
     return 1;
 }
 

@@ -53,6 +53,25 @@ static int fg_pass_reverse_z_override(void)
     return rev;
 }
 
+// Honor WINMAC_METALFX_FG_PRESERVE=1 (Mode 2: repair invalid/sentinel motion
+// vectors without 3x3 foreground motion dilation) just like K_TEMPORAL_UPSCALE.
+static int fg_pass_preserve_motion(void)
+{
+    static dispatch_once_t once;
+    static int preserve = 0;
+    dispatch_once(&once, ^{
+        const char *pm = getenv("WINMAC_METALFX_FG_PRESERVE");
+        preserve = (pm && !strcmp(pm, "1")) ? 1 : 0;
+    });
+    return preserve;
+}
+
+static uint32_t fg_pass_clean_mode(void)
+{
+    if (!fg_clean()) return 0u;
+    return (fg_pass_preserve_motion() ? 2u : 1u) | (mfx_fg_sky_dilate_enabled() ? 0u : 4u);
+}
+
 static inline int fg_pass_reverse_for_compare(NSUInteger compare)
 {
     switch ((MTLCompareFunction)compare) {
@@ -145,7 +164,7 @@ static void fg_pass_note_targets_raw(
                 if (reverse_z >= 0 || slot->depth != depth) slot->depth_reversed = reverse_z;
                 slot->depth = depth;
             }
-            if (motion) slot->motion = motion;
+            if (motion && (!slot->motion || !slot->depth || depth != nil)) slot->motion = motion;
         }
     }
 
@@ -207,8 +226,30 @@ static void fg_pass_note_m4_pass(
 }
 #endif
 
-// Detects when an incoming K_PASS is about to clear or discard a previously
-// recorded (depth, motion) pair so the caller can snapshot it before the pass.
+static inline id<MTLTexture> fg_pass_root_tex(id<MTLTexture> t)
+{
+    while (t && t.parentTexture) t = t.parentTexture;
+    return t;
+}
+
+static inline int fg_pass_tex_aliases(id<MTLTexture> a, id<MTLTexture> b)
+{
+    if (!a || !b) return 0;
+    if (a == b) return 1;
+    id<MTLTexture> ra = fg_pass_root_tex(a), rb = fg_pass_root_tex(b);
+    if (ra == rb) return 1;
+    id<MTLHeap> ha = ra.heap, hb = rb.heap;
+    if (!ha || ha != hb || ha.type != MTLHeapTypePlacement) return 0;
+    NSUInteger asz = ra.allocatedSize, bsz = rb.allocatedSize;
+    if (!asz || !bsz) return 0;
+    NSUInteger a0 = ra.heapOffset, a1 = a0 + asz;
+    NSUInteger b0 = rb.heapOffset, b1 = b0 + bsz;
+    return a0 < b1 && b0 < a1;
+}
+
+// Detects when an incoming K_PASS is about to clear, discard, or alias-overwrite
+// a previously recorded (depth, motion) pair — or transitions from internal render
+// resolution to an upscaled color pass — so the caller can snapshot before the pass.
 static int fg_pass_will_overwrite(const u64 *o, struct fg_pass_targets **out_slot)
 {
     if (!fg_pass_capture_enabled() || fg_temporal_seen
@@ -220,29 +261,65 @@ static int fg_pass_will_overwrite(const u64 *o, struct fg_pass_targets **out_slo
 
     static const MTLLoadAction loads[3] = { MTLLoadActionLoad, MTLLoadActionClear, MTLLoadActionDontCare };
     static const MTLStoreAction stores[2] = { MTLStoreActionStore, MTLStoreActionDontCare };
+    id<MTLTexture> rm = fg_pass_root_tex(best->motion);
+    id<MTLTexture> rd = fg_pass_root_tex(best->depth);
+    int has_color = 0;
+
     for (int i = 0; i < 8; i++) {
         const u64 *c = o + 5 * i;
         if (!c[0]) continue;
+        has_color = 1;
         __unsafe_unretained id<MTLTexture> ct = OBJ(c[0]);
-        if (ct == best->motion) {
+        id<MTLTexture> rc = fg_pass_root_tex(ct);
+        if (rc == rm) {
             MTLLoadAction la = loads[(c[2] & 0xff) % 3];
             MTLStoreAction sa = stores[((c[2] >> 8) & 0xff) % 2];
             if (la != MTLLoadActionLoad || sa != MTLStoreActionStore) {
                 *out_slot = best;
                 return 1;
             }
+        } else if (fg_pass_tex_aliases(rc, rm) || fg_pass_tex_aliases(rc, rd)) {
+            *out_slot = best;
+            return 1;
         }
     }
     const u64 *dp = o + 40;
     if (dp[0]) {
         __unsafe_unretained id<MTLTexture> dt = OBJ(dp[0]);
-        if (dt == best->depth) {
+        id<MTLTexture> rdt = fg_pass_root_tex(dt);
+        if (rdt == rd) {
             MTLLoadAction la = loads[(dp[2] & 0xff) % 3];
             MTLStoreAction sa = stores[((dp[2] >> 8) & 0xff) % 2];
             if (la != MTLLoadActionLoad || sa != MTLStoreActionStore) {
                 *out_slot = best;
                 return 1;
             }
+        } else if (fg_pass_tex_aliases(rdt, rd) || fg_pass_tex_aliases(rdt, rm)) {
+            *out_slot = best;
+            return 1;
+        }
+    }
+    const u64 *st = o + 44;
+    if (st[0]) {
+        __unsafe_unretained id<MTLTexture> stt = OBJ(st[0]);
+        id<MTLTexture> rst = fg_pass_root_tex(stt);
+        if (rst != rd && (fg_pass_tex_aliases(rst, rd) || fg_pass_tex_aliases(rst, rm))) {
+            *out_slot = best;
+            return 1;
+        }
+    }
+    // Internal-to-upscaled K_PASS transition (e.g. 1706x960 -> 2560x1440 or
+    // 2560x1440 -> 3840x2160): snapshot once post-upscale / UI color passes
+    // start at a larger aspect-compatible output size. Require a color target
+    // and non-layered pass so square or depth-only shadow atlases never trigger.
+    if (has_color && o[51] <= 1
+        && best->width >= 960 && best->height >= 540
+        && o[48] >= best->width + 320 && o[49] >= best->height + 180) {
+        u64 lhs = (u64)o[48] * (u64)best->height;
+        u64 rhs = (u64)o[49] * (u64)best->width;
+        if (3 * rhs <= 4 * lhs && 3 * lhs <= 4 * rhs) {
+            *out_slot = best;
+            return 1;
         }
     }
     return 0;
@@ -257,15 +334,15 @@ static void fg_pass_reset_frame(void)
     atomic_store_explicit(&fg_pass_ready, 0, memory_order_release);
 }
 
-static void fg_pass_log_once(const char *where, id<MTLTexture> d, id<MTLTexture> m, int rev, float mv_sx, float mv_sy)
+static void fg_pass_log_once(const char *where, id<MTLTexture> d, id<MTLTexture> m, int rev, float mv_sx, float mv_sy, uint32_t clean)
 {
     if (atomic_fetch_add(&fg_pass_logged, 1) == 0) {
         fprintf(stderr,
-                "winmac_metal: FG pass-capture active (%s, depth=%lux%lu fmt=%lu rev=%d, mv=%lux%lu fmt=%lu, mv_scale=%.2f,%.2f)\n",
+                "winmac_metal: FG pass-capture active (%s, depth=%lux%lu fmt=%lu rev=%d, mv=%lux%lu fmt=%lu, mv_scale=%.2f,%.2f, clean=%u)\n",
                 where ?: "pass",
                 (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat, rev,
                 (unsigned long)m.width, (unsigned long)m.height, (unsigned long)m.pixelFormat,
-                mv_sx, mv_sy);
+                mv_sx, mv_sy, clean);
     }
 }
 
@@ -276,8 +353,8 @@ static void fg_pass_populate_snap_meta(const struct fg_pass_targets *t, int rev)
     fg_snap_mv_sx = 1.0f;
     fg_snap_mv_sy = 1.0f;
     fg_snap_near = 0.1f;
-    fg_snap_far = 1000.0f;
-    fg_snap_fov = 60.0f;
+    fg_snap_far = rev ? 10000.0f : 1000.0f;
+    fg_snap_fov = 45.0f;
     fg_snap_dt = 0.0f;
     fg_snap_depth_rev = rev;
     fg_snap_reset = 0;
@@ -306,7 +383,7 @@ static int fg_pass_capture_m3(id<MTLTexture> color)
     float smv_sy = fg_mv_scale_custom ? fg_mv_sy : 1.0f;
     struct fg_snap_args sa = {
         (uint32_t)w, (uint32_t)h, smv_sx, smv_sy, (uint32_t)(rev ? 1u : 0u),
-        fg_clean() ? (1u | (mfx_fg_sky_dilate_enabled() ? 0u : 4u)) : 0u,
+        fg_pass_clean_mode(),
     };
 
     id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -339,6 +416,6 @@ static int fg_pass_capture_m3(id<MTLTexture> color)
     [cb commit];
 
     fg_pass_populate_snap_meta(t, rev);
-    fg_pass_log_once("m3-present", t->depth, t->motion, rev, smv_sx, smv_sy);
+    fg_pass_log_once("m3-present", t->depth, t->motion, rev, smv_sx, smv_sy, sa.clean);
     return 1;
 }
