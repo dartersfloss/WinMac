@@ -3850,7 +3850,7 @@ static NTSTATUS make_graphics(void *p)
                             MTL4RenderPipelineDescriptor *d4 = [MTL4RenderPipelineDescriptor new];
                             d4.vertexFunctionDescriptor = mtl4_fn_desc(&first_fn);
                             d4.fragmentFunctionDescriptor = fragment ? mtl4_fn_desc(&frag_fn) : nil;
-                            mtl4_fill_color_attachments(d4.colorAttachments, a);
+                            mtl4_fill_color_attachments(d4.colorAttachments, a->colors, a->blend);
                             d4.rasterSampleCount = a->samples ? a->samples : 1;
                             d4.alphaToCoverageState = a->alpha_to_coverage ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
                             int has_col4 = 0;
@@ -3858,7 +3858,8 @@ static NTSTATUS make_graphics(void *p)
                             d4.rasterizationEnabled = (fragment != nil || has_col4 || a->depth != 0 || a->stencil != 0) ? YES : NO;
                             d4.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology;
                             if (vdesc) d4.vertexDescriptor = vdesc;
-                            pipeline = mtl4_build_render_pipeline_dedup(ARCHIVE_KIND_RENDER, "render-mtl4", dkey, d4, &error);
+                            NSData *fkey = mtl4_flex_pso_on() ? MTL4_FLEX_BASE_KEY(a, 1, a->topology, 0, 0, in_n ? a->input : NULL, in_n * sizeof(a->input[0])) : nil;
+                            pipeline = mtl4_build_render_pipeline_dedup_flex(ARCHIVE_KIND_RENDER, "render-mtl4", dkey, d4, fkey, a->colors, dual, &error);
                         }
                         if (pipeline && prebuild_mode()) {
                             a->build_us = (now_ns() - t) / 1000;
@@ -3936,7 +3937,7 @@ static NTSTATUS make_graphics(void *p)
                             MTL4MeshRenderPipelineDescriptor *d4 = [MTL4MeshRenderPipelineDescriptor new];
                             d4.meshFunctionDescriptor = mtl4_fn_desc(&first_fn);
                             d4.fragmentFunctionDescriptor = fragment ? mtl4_fn_desc(&frag_fn) : nil;
-                            mtl4_fill_color_attachments(d4.colorAttachments, a);
+                            mtl4_fill_color_attachments(d4.colorAttachments, a->colors, a->blend);
                             d4.rasterSampleCount = a->samples ? a->samples : 1;
                             d4.alphaToCoverageState = a->alpha_to_coverage ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
                             int has_col4 = 0;
@@ -3947,7 +3948,8 @@ static NTSTATUS make_graphics(void *p)
                                 if ((threads & 31) == 0) d4.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = YES;
                                 apply_mesh_req_tpg(d4, mx, my, mz);
                             }
-                            pipeline = mtl4_build_render_pipeline_dedup(ARCHIVE_KIND_MESH, "mesh-mtl4", dkey, d4, &error);
+                            NSData *fkey = mtl4_flex_pso_on() ? MTL4_FLEX_BASE_KEY(a, 2, mx, my, mz, NULL, 0) : nil;
+                            pipeline = mtl4_build_render_pipeline_dedup_flex(ARCHIVE_KIND_MESH, "mesh-mtl4", dkey, d4, fkey, a->colors, dual, &error);
                         }
                         if (pipeline && prebuild_mode()) {
                             a->build_us = (now_ns() - t) / 1000;
@@ -4032,13 +4034,14 @@ static NTSTATUS make_graphics(void *p)
                             d4.objectFunctionDescriptor = mtl4_fn_desc(&first_fn);
                             d4.meshFunctionDescriptor = mtl4_fn_desc(&geom_fn);
                             d4.fragmentFunctionDescriptor = fragment ? mtl4_fn_desc(&frag_fn) : nil;
-                            mtl4_fill_color_attachments(d4.colorAttachments, a);
+                            mtl4_fill_color_attachments(d4.colorAttachments, a->colors, a->blend);
                             d4.rasterSampleCount = a->samples ? a->samples : 1;
                             d4.alphaToCoverageState = a->alpha_to_coverage ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
                             int has_col4 = 0;
                             for (int ci = 0; ci < 8; ci++) if (a->colors[ci]) { has_col4 = 1; break; }
                             d4.rasterizationEnabled = (fragment != nil || has_col4 || a->depth != 0 || a->stencil != 0) ? YES : NO;
-                            pipeline = mtl4_build_render_pipeline_dedup(ARCHIVE_KIND_GEOM, "geom-mtl4", dkey, d4, &error);
+                            NSData *fkey = mtl4_flex_pso_on() ? MTL4_FLEX_BASE_KEY(a, 3, (u64)vertex_output, (u64)payload, (u64)prims, NULL, 0) : nil;
+                            pipeline = mtl4_build_render_pipeline_dedup_flex(ARCHIVE_KIND_GEOM, "geom-mtl4", dkey, d4, fkey, a->colors, dual, &error);
                         }
                         if (pipeline && prebuild_mode()) {
                             a->build_us = (now_ns() - t) / 1000;

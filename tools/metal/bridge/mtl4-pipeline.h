@@ -696,6 +696,16 @@ static int is_shader_only_prewarm(void)
     return m && (!strcmp(m, "auto") || !strcmp(m, "1") || !strcmp(m, "only"));
 }
 
+static int mtl4_flex_pso_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("WINMAC_METAL_MTL4_FLEX_PSO");
+        v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+    }
+    return v;
+}
+
 static void init_cache(const char *given, BOOL archive_write)
 {
     gpu_family = mtl4_gpu_family(device);
@@ -724,7 +734,7 @@ static void init_cache(const char *given, BOOL archive_write)
     NSString *m3_tag = (htag == 1)
         ? m3_default_tag
         : [NSString stringWithFormat:@"metal-cache-v2-f%d-c%016llx-h%x", gpu_family, cid, htag];
-    NSString *m4_tag = [NSString stringWithFormat:@"metal-cache-m4-v2-f%d-c%016llx-h%x", gpu_family, cid, htag];
+    NSString *m4_tag = [NSString stringWithFormat:@"metal-cache-m4-v2-f%d-c%016llx-h%x%s", gpu_family, cid, htag, mtl4_flex_pso_on() ? "-flx1" : ""];
     NSString *m4_default_tag = [NSString stringWithFormat:@"metal-cache-m4-v2-f%d-c%016llx-h1", gpu_family, cid];
 
     // Preserve existing warm Metal 3 caches on gameplay launches and shader-only
@@ -1534,6 +1544,45 @@ static NSData *mtl4_render_pso_dedup_key(
     return [NSData dataWithBytes:digest length:CC_SHA256_DIGEST_LENGTH];
 }
 
+// Opt-in Metal 4 flexible render/mesh pipeline specialization (WINMAC_METAL_MTL4_FLEX_PSO=1).
+// Compiles an unspecialized base PSO (MTLPixelFormatUnspecialized + unspecialized blend/writeMask)
+// once per shader/vertex/sample/topology tuple, caches it in memory and in the isolated `-flx1`
+// MTL4Archive bucket, and specializes concrete RT-format/blend variants in ~50 us via
+// newRenderPipelineStateBySpecializationWithDescriptor:pipeline:error:.
+static os_unfair_lock mtl4_flex_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableDictionary<NSData *, id<MTLRenderPipelineState>> *mtl4_flex_bases;
+static _Atomic u64 mtl4_flex_base_hits;
+static _Atomic u64 mtl4_flex_spec_ok;
+static _Atomic u64 mtl4_flex_fallbacks;
+
+static NSData *mtl4_flex_base_key(
+    u64 kind,
+    const void *first, u64 first_len,
+    const void *geom, u64 geom_len,
+    const void *frag, u64 frag_len,
+    const u64 colors[8], u64 samples, int alpha_to_cov,
+    u64 extra0, u64 extra1, u64 extra2,
+    const void *inputs, u64 input_bytes)
+{
+    u64 slot_mask = 0;
+    for (int i = 0; i < 8; i++) if (colors[i]) slot_mask |= (1ull << i);
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    u64 hdr[10] = {
+        kind, first_len, geom_len, frag_len, slot_mask,
+        samples ? samples : 1, (u64)(alpha_to_cov != 0),
+        extra0, extra1, extra2,
+    };
+    CC_SHA256_Update(&ctx, hdr, (CC_LONG)sizeof(hdr));
+    if (first && first_len) CC_SHA256_Update(&ctx, first, (CC_LONG)first_len);
+    if (geom && geom_len) CC_SHA256_Update(&ctx, geom, (CC_LONG)geom_len);
+    if (frag && frag_len) CC_SHA256_Update(&ctx, frag, (CC_LONG)frag_len);
+    if (inputs && input_bytes) CC_SHA256_Update(&ctx, inputs, (CC_LONG)input_bytes);
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    return [NSData dataWithBytes:digest length:CC_SHA256_DIGEST_LENGTH];
+}
+
 API_AVAILABLE(macos(26.0))
 static void mtl4_fill_color_attachments(
     MTL4RenderPipelineColorAttachmentDescriptorArray *colors,
@@ -1611,6 +1660,104 @@ static id<MTLRenderPipelineState> mtl4_build_render_pipeline_dedup(
     int kind, const char *label, NSData *dkey, id desc, NSError **error_out) API_AVAILABLE(macos(26.0))
 {
     id<MTLRenderPipelineState> pso = mtl4_build_render_pipeline(kind, label, desc, error_out);
+    if (pso) {
+        mtl4_pso_cache_put(dkey, pso);
+        if (prebuild_mode()) mtl4_pso_prebuild_mark(dkey);
+    }
+    return pso;
+}
+
+#define MTL4_FLEX_BASE_KEY(a, kind_v, e0, e1, e2, inp_ptr, inp_bytes) \
+    mtl4_flex_base_key( \
+        (kind_v), (const void *)(uintptr_t)(a)->first, (a)->first_len, \
+        ((kind_v) == 3 ? (const void *)(uintptr_t)(a)->geometry : NULL), ((kind_v) == 3 ? (a)->geometry_len : 0), \
+        ((a)->fragment ? (const void *)(uintptr_t)(a)->fragment : NULL), ((a)->fragment ? (a)->fragment_len : 0), \
+        (a)->colors, (a)->samples, (a)->alpha_to_coverage != 0, \
+        (e0), (e1), (e2), (inp_ptr), (inp_bytes))
+
+static void mtl4_unspecialize_colors(MTL4RenderPipelineColorAttachmentDescriptorArray *ca, const u64 colors[8]) API_AVAILABLE(macos(26.0))
+{
+    for (int i = 0; i < 8; i++) {
+        if (!colors[i]) continue;
+        MTL4RenderPipelineColorAttachmentDescriptor *c = ca[i];
+        c.pixelFormat = MTLPixelFormatUnspecialized;
+        c.blendingState = MTL4BlendStateUnspecialized;
+        c.sourceRGBBlendFactor = MTLBlendFactorUnspecialized;
+        c.destinationRGBBlendFactor = MTLBlendFactorUnspecialized;
+        c.rgbBlendOperation = MTLBlendOperationUnspecialized;
+        c.sourceAlphaBlendFactor = MTLBlendFactorUnspecialized;
+        c.destinationAlphaBlendFactor = MTLBlendFactorUnspecialized;
+        c.alphaBlendOperation = MTLBlendOperationUnspecialized;
+        c.writeMask = MTLColorWriteMaskUnspecialized;
+    }
+}
+
+static id<MTLRenderPipelineState> mtl4_build_render_pipeline_flex(
+    int archive_kind, const char *label, MTL4PipelineDescriptor *d4,
+    NSData *base_key, const u64 colors[8], int dual, NSError **out_err) API_AVAILABLE(macos(26.0))
+{
+    if (!mtl4_flex_pso_on() || dual || !base_key) {
+        return mtl4_build_render_pipeline(archive_kind, label, d4, out_err);
+    }
+    int has_color = 0;
+    for (int i = 0; i < 8; i++) if (colors[i]) { has_color = 1; break; }
+    if (!has_color) {
+        return mtl4_build_render_pipeline(archive_kind, label, d4, out_err);
+    }
+    // Always check concrete archive first so any pre-existing specialized entry hits directly.
+    if (use_mtl4_archive_kind(archive_kind)) {
+        id<MTLRenderPipelineState> hit = mtl4_lookup_render_archive(archive_kind, d4);
+        if (hit) {
+            atomic_fetch_add(&archive_hits, 1);
+            return hit;
+        }
+    }
+    id<MTLRenderPipelineState> basePso = nil;
+    os_unfair_lock_lock(&mtl4_flex_lock);
+    if (mtl4_flex_bases) basePso = mtl4_flex_bases[base_key];
+    os_unfair_lock_unlock(&mtl4_flex_lock);
+    if (basePso) {
+        atomic_fetch_add_explicit(&mtl4_flex_base_hits, 1, memory_order_relaxed);
+    } else {
+        MTL4PipelineDescriptor *baseD = [d4 copy];
+        if ([baseD isKindOfClass:[MTL4RenderPipelineDescriptor class]]) {
+            mtl4_unspecialize_colors(((MTL4RenderPipelineDescriptor *)baseD).colorAttachments, colors);
+        } else if ([baseD isKindOfClass:[MTL4MeshRenderPipelineDescriptor class]]) {
+            mtl4_unspecialize_colors(((MTL4MeshRenderPipelineDescriptor *)baseD).colorAttachments, colors);
+        } else {
+            return mtl4_build_render_pipeline(archive_kind, label, d4, out_err);
+        }
+        NSError *base_err = nil;
+        basePso = mtl4_build_render_pipeline(archive_kind, label, baseD, &base_err);
+        if (basePso) {
+            os_unfair_lock_lock(&mtl4_flex_lock);
+            if (!mtl4_flex_bases) mtl4_flex_bases = [NSMutableDictionary new];
+            mtl4_flex_bases[base_key] = basePso;
+            os_unfair_lock_unlock(&mtl4_flex_lock);
+        }
+    }
+    if (basePso) {
+        NSError *spec_err = nil;
+        int s = mtl4_acquire_slot_rdlock(archive_kind);
+        id<MTL4Compiler> comp4 = mtl4_compilers[archive_kind][s];
+        id<MTLRenderPipelineState> spec = comp4
+            ? [comp4 newRenderPipelineStateBySpecializationWithDescriptor:d4 pipeline:basePso error:&spec_err]
+            : nil;
+        pthread_rwlock_unlock(&mtl4_slot_rwlock[archive_kind][s]);
+        if (spec) {
+            atomic_fetch_add_explicit(&mtl4_flex_spec_ok, 1, memory_order_relaxed);
+            return spec;
+        }
+    }
+    atomic_fetch_add_explicit(&mtl4_flex_fallbacks, 1, memory_order_relaxed);
+    return mtl4_build_render_pipeline(archive_kind, label, d4, out_err);
+}
+
+static id<MTLRenderPipelineState> mtl4_build_render_pipeline_dedup_flex(
+    int archive_kind, const char *label, NSData *dkey, MTL4PipelineDescriptor *d4,
+    NSData *fkey, const u64 colors[8], int dual, NSError **out_err) API_AVAILABLE(macos(26.0))
+{
+    id<MTLRenderPipelineState> pso = mtl4_build_render_pipeline_flex(archive_kind, label, d4, fkey, colors, dual, out_err);
     if (pso) {
         mtl4_pso_cache_put(dkey, pso);
         if (prebuild_mode()) mtl4_pso_prebuild_mark(dkey);
