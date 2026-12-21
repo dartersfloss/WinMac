@@ -2,6 +2,7 @@
 // MTLBinaryArchive fallback (with 8-slot offline prebuild builders and legacy
 // v0.1.7 archive compatibility), warm Metal 3 cache preservation, macOS 26/27
 // pipeline hints, and adaptive compiler XPC concurrency scaling.
+#include <CommonCrypto/CommonDigest.h>
 #include <sys/sysctl.h>
 
 struct converted_fn {
@@ -1482,3 +1483,138 @@ static void save_archive_at_exit(void)
 {
     flush_all_archives();
 }
+
+#if WINMAC_HAVE_MTL4
+// Metal 4 render/mesh/geom PSO deduplication cache.
+// MTL4RenderPipelineDescriptor and MTL4MeshRenderPipelineDescriptor are independent
+// of depth/stencil attachment pixel formats, so D3D12 PSOs differing only in
+// DSVFormat (or in dynamic rasterizer/depth-stencil state) compile to identical
+// Metal 4 pipelines. Strong-to-weak table avoids retaining released PSOs.
+static os_unfair_lock mtl4_pso_cache_lock = OS_UNFAIR_LOCK_INIT;
+static NSMapTable<NSData *, id<MTLRenderPipelineState>> *mtl4_pso_cache;
+static NSMutableSet<NSData *> *mtl4_pso_prebuild_seen;
+static _Atomic u64 mtl4_pso_dedup_hits;
+
+static NSData *mtl4_render_pso_dedup_key(
+    u64 kind,
+    const void *first, u64 first_len,
+    const void *geom, u64 geom_len,
+    const void *frag, u64 frag_len,
+    const u64 colors[8], const u64 blend[8],
+    u64 samples, int alpha_to_cov, int dual, int fg_comp,
+    u64 extra0, u64 extra1, u64 extra2,
+    const void *inputs, u64 input_bytes)
+{
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    u64 hdr[11] = {
+        kind,
+        first_len,
+        geom_len,
+        frag_len,
+        samples ? samples : 1,
+        (u64)(alpha_to_cov != 0),
+        (u64)(dual != 0),
+        (u64)(fg_comp != 0),
+        extra0,
+        extra1,
+        extra2,
+    };
+    u64 masked_blend[8];
+    for (int i = 0; i < 8; i++) masked_blend[i] = colors[i] ? blend[i] : 0;
+    CC_SHA256_Update(&ctx, hdr, (CC_LONG)sizeof(hdr));
+    CC_SHA256_Update(&ctx, colors, (CC_LONG)(8 * sizeof(u64)));
+    CC_SHA256_Update(&ctx, masked_blend, (CC_LONG)(8 * sizeof(u64)));
+    if (first && first_len) CC_SHA256_Update(&ctx, first, (CC_LONG)first_len);
+    if (geom && geom_len) CC_SHA256_Update(&ctx, geom, (CC_LONG)geom_len);
+    if (frag && frag_len) CC_SHA256_Update(&ctx, frag, (CC_LONG)frag_len);
+    if (inputs && input_bytes) CC_SHA256_Update(&ctx, inputs, (CC_LONG)input_bytes);
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    return [NSData dataWithBytes:digest length:CC_SHA256_DIGEST_LENGTH];
+}
+
+API_AVAILABLE(macos(26.0))
+static void mtl4_fill_color_attachments(
+    MTL4RenderPipelineColorAttachmentDescriptorArray *colors,
+    const u64 color_fmts[8], const u64 blend_words[8])
+{
+    for (int i = 0; i < 8; i++) {
+        if (!color_fmts[i]) continue;
+        MTL4RenderPipelineColorAttachmentDescriptor *c = colors[i];
+        u64 b = blend_words[i];
+        c.pixelFormat = (MTLPixelFormat)color_fmts[i];
+        c.blendingState = (b & 1) ? MTL4BlendStateEnabled : MTL4BlendStateDisabled;
+        c.sourceRGBBlendFactor = (MTLBlendFactor)(b >> 1 & 31);
+        c.destinationRGBBlendFactor = (MTLBlendFactor)(b >> 6 & 31);
+        c.rgbBlendOperation = (MTLBlendOperation)(b >> 11 & 7);
+        c.sourceAlphaBlendFactor = (MTLBlendFactor)(b >> 14 & 31);
+        c.destinationAlphaBlendFactor = (MTLBlendFactor)(b >> 19 & 31);
+        c.alphaBlendOperation = (MTLBlendOperation)(b >> 24 & 7);
+        c.writeMask = (MTLColorWriteMask)(b >> 27 & 15);
+    }
+}
+
+static id<MTLRenderPipelineState> mtl4_pso_cache_get(NSData *key)
+{
+    if (!key) return nil;
+    os_unfair_lock_lock(&mtl4_pso_cache_lock);
+    id<MTLRenderPipelineState> hit = mtl4_pso_cache ? [mtl4_pso_cache objectForKey:key] : nil;
+    os_unfair_lock_unlock(&mtl4_pso_cache_lock);
+    if (hit) atomic_fetch_add_explicit(&mtl4_pso_dedup_hits, 1, memory_order_relaxed);
+    return hit;
+}
+
+static void mtl4_pso_cache_put(NSData *key, id<MTLRenderPipelineState> pso)
+{
+    if (!key || !pso) return;
+    os_unfair_lock_lock(&mtl4_pso_cache_lock);
+    if (!mtl4_pso_cache) mtl4_pso_cache = [NSMapTable strongToWeakObjectsMapTable];
+    [mtl4_pso_cache setObject:pso forKey:key];
+    os_unfair_lock_unlock(&mtl4_pso_cache_lock);
+}
+
+static int mtl4_pso_prebuild_has(NSData *key)
+{
+    if (!key) return 0;
+    os_unfair_lock_lock(&mtl4_pso_cache_lock);
+    int hit = (mtl4_pso_prebuild_seen && [mtl4_pso_prebuild_seen containsObject:key]) ? 1 : 0;
+    os_unfair_lock_unlock(&mtl4_pso_cache_lock);
+    if (hit) atomic_fetch_add_explicit(&mtl4_pso_dedup_hits, 1, memory_order_relaxed);
+    return hit;
+}
+
+static void mtl4_pso_prebuild_mark(NSData *key)
+{
+    if (!key) return;
+    os_unfair_lock_lock(&mtl4_pso_cache_lock);
+    if (!mtl4_pso_prebuild_seen) mtl4_pso_prebuild_seen = [NSMutableSet new];
+    [mtl4_pso_prebuild_seen addObject:key];
+    os_unfair_lock_unlock(&mtl4_pso_cache_lock);
+}
+
+#define MTL4_PSO_DEDUP_KEY(a, kind_v, dual_v, e0, e1, e2, inp_ptr, inp_bytes) \
+    mtl4_render_pso_dedup_key( \
+        (kind_v), (const void *)(uintptr_t)(a)->first, (a)->first_len, \
+        ((kind_v) == 3 ? (const void *)(uintptr_t)(a)->geometry : NULL), ((kind_v) == 3 ? (a)->geometry_len : 0), \
+        ((a)->fragment ? (const void *)(uintptr_t)(a)->fragment : NULL), ((a)->fragment ? (a)->fragment_len : 0), \
+        (a)->colors, (a)->blend, (a)->samples, (a)->alpha_to_coverage != 0, (dual_v), fg_composite_blend(a) ? 1 : 0, \
+        (e0), (e1), (e2), (inp_ptr), (inp_bytes))
+
+#define MTL4_PSO_PREBUILD_SKIP(dkey, a, t) do { \
+    if (prebuild_mode() && mtl4_pso_prebuild_has(dkey)) { \
+        (a)->build_us = (now_ns() - (t)) / 1000; (a)->handle = 0; (a)->ok = 1; return 0; \
+    } \
+} while (0)
+
+static id<MTLRenderPipelineState> mtl4_build_render_pipeline_dedup(
+    int kind, const char *label, NSData *dkey, id desc, NSError **error_out) API_AVAILABLE(macos(26.0))
+{
+    id<MTLRenderPipelineState> pso = mtl4_build_render_pipeline(kind, label, desc, error_out);
+    if (pso) {
+        mtl4_pso_cache_put(dkey, pso);
+        if (prebuild_mode()) mtl4_pso_prebuild_mark(dkey);
+    }
+    return pso;
+}
+#endif

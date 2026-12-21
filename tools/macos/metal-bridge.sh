@@ -3895,26 +3895,6 @@ static BOOL fg_composite_blend(const struct graphics_args *a)
     return a->colors[0] == MTLPixelFormatRGBA8Unorm && a->blend[0] == over;
 }
 
-#if WINMAC_HAVE_MTL4
-API_AVAILABLE(macos(26.0))
-static void mtl4_fill_color_attachments(MTL4RenderPipelineColorAttachmentDescriptorArray *colors, const struct graphics_args *a)
-{
-    for (int i = 0; i < 8; i++) {
-        if (!a->colors[i]) continue;
-        MTL4RenderPipelineColorAttachmentDescriptor *c = colors[i];
-        u64 b = a->blend[i];
-        c.pixelFormat = (MTLPixelFormat)a->colors[i];
-        c.blendingState = (b & 1) ? MTL4BlendStateEnabled : MTL4BlendStateDisabled;
-        c.sourceRGBBlendFactor = (MTLBlendFactor)(b >> 1 & 31);
-        c.destinationRGBBlendFactor = (MTLBlendFactor)(b >> 6 & 31);
-        c.rgbBlendOperation = (MTLBlendOperation)(b >> 11 & 7);
-        c.sourceAlphaBlendFactor = (MTLBlendFactor)(b >> 14 & 31);
-        c.destinationAlphaBlendFactor = (MTLBlendFactor)(b >> 19 & 31);
-        c.alphaBlendOperation = (MTLBlendOperation)(b >> 24 & 7);
-        c.writeMask = (MTLColorWriteMask)(b >> 27 & 15);
-    }
-}
-#endif
 #include "wire-overlay.h"
 static NTSTATUS make_graphics(void *p)
 {
@@ -4016,18 +3996,23 @@ static NTSTATUS make_graphics(void *p)
 #if WINMAC_HAVE_MTL4
                 if (mtl4_compiler_active && mtl4_compilers[ARCHIVE_KIND_RENDER][0]) {
                     if (@available(macOS 26.0, *)) {
-                        MTL4RenderPipelineDescriptor *d4 = [MTL4RenderPipelineDescriptor new];
-                        d4.vertexFunctionDescriptor = mtl4_fn_desc(&first_fn);
-                        d4.fragmentFunctionDescriptor = fragment ? mtl4_fn_desc(&frag_fn) : nil;
-                        mtl4_fill_color_attachments(d4.colorAttachments, a);
-                        d4.rasterSampleCount = a->samples ? a->samples : 1;
-                        d4.alphaToCoverageState = a->alpha_to_coverage ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
-                        int has_col4 = 0;
-                        for (int ci = 0; ci < 8; ci++) if (a->colors[ci]) { has_col4 = 1; break; }
-                        d4.rasterizationEnabled = (fragment != nil || has_col4 || a->depth != 0 || a->stencil != 0) ? YES : NO;
-                        d4.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology;
-                        if (vdesc) d4.vertexDescriptor = vdesc;
-                        pipeline = mtl4_build_render_pipeline(ARCHIVE_KIND_RENDER, "render-mtl4", d4, &error);
+                        u64 in_n = a->inputs < 16 ? a->inputs : 16;
+                        NSData *dkey = MTL4_PSO_DEDUP_KEY(a, 1, dual, a->topology, 0, 0, in_n ? a->input : NULL, in_n * sizeof(a->input[0]));
+                        MTL4_PSO_PREBUILD_SKIP(dkey, a, t);
+                        if (!(pipeline = mtl4_pso_cache_get(dkey))) {
+                            MTL4RenderPipelineDescriptor *d4 = [MTL4RenderPipelineDescriptor new];
+                            d4.vertexFunctionDescriptor = mtl4_fn_desc(&first_fn);
+                            d4.fragmentFunctionDescriptor = fragment ? mtl4_fn_desc(&frag_fn) : nil;
+                            mtl4_fill_color_attachments(d4.colorAttachments, a);
+                            d4.rasterSampleCount = a->samples ? a->samples : 1;
+                            d4.alphaToCoverageState = a->alpha_to_coverage ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
+                            int has_col4 = 0;
+                            for (int ci = 0; ci < 8; ci++) if (a->colors[ci]) { has_col4 = 1; break; }
+                            d4.rasterizationEnabled = (fragment != nil || has_col4 || a->depth != 0 || a->stencil != 0) ? YES : NO;
+                            d4.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology;
+                            if (vdesc) d4.vertexDescriptor = vdesc;
+                            pipeline = mtl4_build_render_pipeline_dedup(ARCHIVE_KIND_RENDER, "render-mtl4", dkey, d4, &error);
+                        }
                         if (pipeline && prebuild_mode()) {
                             a->build_us = (now_ns() - t) / 1000;
                             a->handle = 0;
@@ -4098,21 +4083,25 @@ static NTSTATUS make_graphics(void *p)
 #if WINMAC_HAVE_MTL4
                 if (mtl4_compiler_active && mtl4_compilers[ARCHIVE_KIND_MESH][0]) {
                     if (@available(macOS 26.0, *)) {
-                        MTL4MeshRenderPipelineDescriptor *d4 = [MTL4MeshRenderPipelineDescriptor new];
-                        d4.meshFunctionDescriptor = mtl4_fn_desc(&first_fn);
-                        d4.fragmentFunctionDescriptor = fragment ? mtl4_fn_desc(&frag_fn) : nil;
-                        mtl4_fill_color_attachments(d4.colorAttachments, a);
-                        d4.rasterSampleCount = a->samples ? a->samples : 1;
-                        d4.alphaToCoverageState = a->alpha_to_coverage ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
-                        int has_col4 = 0;
-                        for (int ci = 0; ci < 8; ci++) if (a->colors[ci]) { has_col4 = 1; break; }
-                        d4.rasterizationEnabled = (fragment != nil || has_col4 || a->depth != 0 || a->stencil != 0) ? YES : NO;
-                        if (threads) {
-                            d4.maxTotalThreadsPerMeshThreadgroup = threads;
-                            if ((threads & 31) == 0) d4.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = YES;
-                            apply_mesh_req_tpg(d4, mx, my, mz);
+                        NSData *dkey = MTL4_PSO_DEDUP_KEY(a, 2, dual, mx, my, mz, NULL, 0);
+                        MTL4_PSO_PREBUILD_SKIP(dkey, a, t);
+                        if (!(pipeline = mtl4_pso_cache_get(dkey))) {
+                            MTL4MeshRenderPipelineDescriptor *d4 = [MTL4MeshRenderPipelineDescriptor new];
+                            d4.meshFunctionDescriptor = mtl4_fn_desc(&first_fn);
+                            d4.fragmentFunctionDescriptor = fragment ? mtl4_fn_desc(&frag_fn) : nil;
+                            mtl4_fill_color_attachments(d4.colorAttachments, a);
+                            d4.rasterSampleCount = a->samples ? a->samples : 1;
+                            d4.alphaToCoverageState = a->alpha_to_coverage ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
+                            int has_col4 = 0;
+                            for (int ci = 0; ci < 8; ci++) if (a->colors[ci]) { has_col4 = 1; break; }
+                            d4.rasterizationEnabled = (fragment != nil || has_col4 || a->depth != 0 || a->stencil != 0) ? YES : NO;
+                            if (threads) {
+                                d4.maxTotalThreadsPerMeshThreadgroup = threads;
+                                if ((threads & 31) == 0) d4.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = YES;
+                                apply_mesh_req_tpg(d4, mx, my, mz);
+                            }
+                            pipeline = mtl4_build_render_pipeline_dedup(ARCHIVE_KIND_MESH, "mesh-mtl4", dkey, d4, &error);
                         }
-                        pipeline = mtl4_build_render_pipeline(ARCHIVE_KIND_MESH, "mesh-mtl4", d4, &error);
                         if (pipeline && prebuild_mode()) {
                             a->build_us = (now_ns() - t) / 1000;
                             a->handle = 0;
@@ -4189,17 +4178,21 @@ static NTSTATUS make_graphics(void *p)
 #if WINMAC_HAVE_MTL4
                 if (mtl4_compiler_active && mtl4_compilers[ARCHIVE_KIND_GEOM][0]) {
                     if (@available(macOS 26.0, *)) {
-                        MTL4MeshRenderPipelineDescriptor *d4 = [MTL4MeshRenderPipelineDescriptor new];
-                        d4.objectFunctionDescriptor = mtl4_fn_desc(&first_fn);
-                        d4.meshFunctionDescriptor = mtl4_fn_desc(&geom_fn);
-                        d4.fragmentFunctionDescriptor = fragment ? mtl4_fn_desc(&frag_fn) : nil;
-                        mtl4_fill_color_attachments(d4.colorAttachments, a);
-                        d4.rasterSampleCount = a->samples ? a->samples : 1;
-                        d4.alphaToCoverageState = a->alpha_to_coverage ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
-                        int has_col4 = 0;
-                        for (int ci = 0; ci < 8; ci++) if (a->colors[ci]) { has_col4 = 1; break; }
-                        d4.rasterizationEnabled = (fragment != nil || has_col4 || a->depth != 0 || a->stencil != 0) ? YES : NO;
-                        pipeline = mtl4_build_render_pipeline(ARCHIVE_KIND_GEOM, "geom-mtl4", d4, &error);
+                        NSData *dkey = MTL4_PSO_DEDUP_KEY(a, 3, dual, (u64)vertex_output, (u64)payload, (u64)prims, NULL, 0);
+                        MTL4_PSO_PREBUILD_SKIP(dkey, a, t);
+                        if (!(pipeline = mtl4_pso_cache_get(dkey))) {
+                            MTL4MeshRenderPipelineDescriptor *d4 = [MTL4MeshRenderPipelineDescriptor new];
+                            d4.objectFunctionDescriptor = mtl4_fn_desc(&first_fn);
+                            d4.meshFunctionDescriptor = mtl4_fn_desc(&geom_fn);
+                            d4.fragmentFunctionDescriptor = fragment ? mtl4_fn_desc(&frag_fn) : nil;
+                            mtl4_fill_color_attachments(d4.colorAttachments, a);
+                            d4.rasterSampleCount = a->samples ? a->samples : 1;
+                            d4.alphaToCoverageState = a->alpha_to_coverage ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
+                            int has_col4 = 0;
+                            for (int ci = 0; ci < 8; ci++) if (a->colors[ci]) { has_col4 = 1; break; }
+                            d4.rasterizationEnabled = (fragment != nil || has_col4 || a->depth != 0 || a->stencil != 0) ? YES : NO;
+                            pipeline = mtl4_build_render_pipeline_dedup(ARCHIVE_KIND_GEOM, "geom-mtl4", dkey, d4, &error);
+                        }
                         if (pipeline && prebuild_mode()) {
                             a->build_us = (now_ns() - t) / 1000;
                             a->handle = 0;
