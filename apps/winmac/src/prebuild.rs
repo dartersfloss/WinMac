@@ -24,7 +24,7 @@ use winmac_game::{sgd5, shaderpack};
 use winmac_gpu::pipeline::{self, Prebuild};
 use winmac_shader::{Container, FourCC, HwStage, native_programs};
 
-use crate::shader::{MAX_FILE, Source, sources};
+use crate::shader::{MAX_FILE, Source, databases_and_sources};
 use crate::translate::lock;
 
 /// Where a native program's container is: file, source, and its stage.
@@ -47,13 +47,25 @@ fn remember_first<K: std::hash::Hash + Eq>(map: &mut HashMap<K, Found>, key: K, 
 impl ProgramIndex {
     fn insert(&mut self, id: ProgramId, found: Found, engine_hashes: &[u64]) {
         if !self.prefer_engine {
-            self.first.entry(id).or_insert(found);
+            remember_first(&mut self.first, id, found);
             return;
         }
         let stage = found.2;
         remember_first(&mut self.stages, (id, stage), found);
         for &hash in engine_hashes {
             remember_first(&mut self.engine, (id, hash, stage), found);
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        for (k, v) in other.first {
+            remember_first(&mut self.first, k, v);
+        }
+        for (k, v) in other.stages {
+            remember_first(&mut self.stages, k, v);
+        }
+        for (k, v) in other.engine {
+            remember_first(&mut self.engine, k, v);
         }
     }
 
@@ -74,6 +86,49 @@ const FIRST_GRAPHICS_STAGES: &[HwStage] = &[HwStage::Vs, HwStage::Ms];
 enum Job {
     Graphics(usize),
     Compute(usize),
+}
+
+/// `WINMAC_PREBUILD_COMPUTE_ONLY=1`: opt-in mode that restricts prebuild to
+/// compute pipelines only (skipping graphics pipelines).
+fn compute_only_on() -> bool {
+    std::env::var("WINMAC_PREBUILD_COMPUTE_ONLY")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn select_jobs(compute_len: usize, graphics_len: usize, compute_only: bool) -> Vec<Job> {
+    let mut jobs: Vec<Job> = (0..compute_len).map(Job::Compute).collect();
+    if !compute_only {
+        jobs.extend((0..graphics_len).map(Job::Graphics));
+    }
+    jobs
+}
+
+/// Estimated compile weight for LPT (Longest Processing Time first) ordering:
+/// sum of native stage program byte lengths, with a graphics tie-breaker.
+fn job_lpt_weight(
+    job: Job,
+    compute: &[shaderpack::Compute<'_>],
+    graphics: &[shaderpack::Graphics<'_>],
+) -> (usize, bool) {
+    match job {
+        Job::Compute(i) => (compute[i].stage.program.len(), false),
+        Job::Graphics(i) => (
+            graphics[i]
+                .stages
+                .iter()
+                .flatten()
+                .map(|s| s.program.len())
+                .sum(),
+            true,
+        ),
+    }
+}
+
+/// Orders `todo` so early-used pipelines (`later == false`) always run first,
+/// and within each priority bucket heaviest pipelines run first (LPT) to
+/// minimize worker tail latency.
+fn sort_todo_lpt(todo: &mut [(bool, Job)], weight: impl Fn(Job) -> (usize, bool)) {
+    todo.sort_by_key(|&(later, job)| (later, std::cmp::Reverse(weight(job)), job));
 }
 
 pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
@@ -98,8 +153,10 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
         .cloned()
         .map(winmac_core::normalize_host_path)
         .collect();
-    // The files that hold shaders (or the pack itself).
-    let files: Vec<(PathBuf, Vec<u8>)> = paths
+    // The files that hold shaders (or the pack itself): pre-filter and read
+    // in parallel (up to 4 I/O workers), then sort by path for deterministic
+    // ordering across runs.
+    let candidates: Vec<PathBuf> = paths
         .iter()
         .flat_map(|root| {
             walkdir::WalkDir::new(root)
@@ -107,10 +164,33 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
                 .filter_map(Result::ok)
         })
         .filter(|e| e.file_type().is_file() && e.metadata().is_ok_and(|m| m.len() <= MAX_FILE))
-        .filter(|e| crate::discovery::has_shader_or_pack(e.path()).unwrap_or(false))
-        .filter_map(|e| Some((e.path().to_owned(), std::fs::read(e.path()).ok()?)))
-        .filter(|(_, d)| d.starts_with(shaderpack::MAGIC) || !sources(d).is_empty())
+        .map(|e| e.into_path())
         .collect();
+    let io_workers = threads.clamp(1, 4).min(candidates.len().max(1));
+    let next_candidate = AtomicUsize::new(0);
+    let loaded_files: Mutex<Vec<(PathBuf, Vec<u8>)>> = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..io_workers {
+            s.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let i = next_candidate.fetch_add(1, Ordering::Relaxed);
+                    let Some(path) = candidates.get(i) else { break };
+                    if crate::discovery::has_shader_or_pack(path).unwrap_or(false)
+                        && let Ok(data) = std::fs::read(path)
+                    {
+                        local.push((path.clone(), data));
+                    }
+                }
+                if !local.is_empty() {
+                    lock(&loaded_files).extend(local);
+                }
+            });
+        }
+    });
+    let mut files = loaded_files.into_inner().unwrap_or_else(|e| e.into_inner());
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
     // It ships beside the shader databases.
     let found = (files.iter())
         .filter(|(_, d)| d.starts_with(shaderpack::MAGIC) || sgd5::is_sgd5(d))
@@ -123,15 +203,35 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
     let graphics: Vec<shaderpack::Graphics> = pack.graphics().collect();
     let compute: Vec<shaderpack::Compute> = pack.compute().collect();
 
-    // Every container by the hash instructions its native program starts
-    // with, which the pack's programs start with too.
-    let sources: Vec<Vec<Source>> = files.iter().map(|(_, d)| sources(d)).collect();
+    // Parse each file's SGD5 databases and raw DXBC sources once (in parallel
+    // when multiple files are present), preserving `files` index order.
     let prefer_engine = metal;
     let use_pack_compute = metal;
+    let parse_workers = threads.max(1).min(files.len().max(1));
+    let next_file = AtomicUsize::new(0);
+    type ParsedFile<'a> = (Vec<sgd5::Database<'a>>, Vec<Source<'a>>);
+    let parsed_slots: Vec<Mutex<Option<ParsedFile<'_>>>> =
+        (0..files.len()).map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..parse_workers {
+            s.spawn(|| {
+                loop {
+                    let i = next_file.fetch_add(1, Ordering::Relaxed);
+                    let Some((_, data)) = files.get(i) else { break };
+                    let pair = databases_and_sources(data);
+                    *lock(&parsed_slots[i]) = Some(pair);
+                }
+            });
+        }
+    });
+    let mut sources: Vec<Vec<Source<'_>>> = Vec::with_capacity(files.len());
     let mut databases = Vec::new();
     let mut engine_hashes = Vec::with_capacity(files.len());
-    for (_, data) in &files {
-        let file_databases = sgd5::databases(data);
+    for slot in parsed_slots {
+        let (file_databases, file_sources) = slot
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_default();
         let mut hashes = HashMap::<usize, Vec<u64>>::new();
         if prefer_engine {
             for shader in file_databases.iter().flat_map(|db| db.shaders.iter().flatten()) {
@@ -140,7 +240,12 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
         }
         databases.extend(file_databases);
         engine_hashes.push(hashes);
+        sources.push(file_sources);
     }
+
+    // Every container by the hash instructions its native program starts
+    // with, which the pack's programs start with too. Each worker fills a
+    // thread-local index with zero lock contention and merges once at exit.
     let programs = Mutex::new(ProgramIndex { prefer_engine, ..ProgramIndex::default() });
     for (f, list) in sources.iter().enumerate() {
         let next = AtomicUsize::new(0);
@@ -148,6 +253,7 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
         std::thread::scope(|s| {
             for _ in 0..threads.min(list.len()) {
                 s.spawn(|| {
+                    let mut local = ProgramIndex { prefer_engine, ..ProgramIndex::default() };
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(source) = list.get(i) else { break };
@@ -159,9 +265,10 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
                             Source::Raw { .. } => &[],
                         };
                         for (id, stage) in program_ids(&bytes) {
-                            lock(&programs).insert(id, (f, i, stage), engine_hashes);
+                            local.insert(id, (f, i, stage), engine_hashes);
                         }
                     }
+                    lock(&programs).merge(local);
                 });
             }
         });
@@ -251,8 +358,15 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
         };
         format!("[{}]", names.join(", "))
     };
-    let mut jobs: Vec<Job> = (0..compute.len()).map(Job::Compute).collect();
-    jobs.extend((0..graphics.len()).map(Job::Graphics));
+    let compute_only = compute_only_on();
+    if compute_only {
+        eprintln!(
+            "WINMAC_PREBUILD_COMPUTE_ONLY=1: pre-building compute pipelines only ({} compute, {} graphics skipped)",
+            compute.len(),
+            graphics.len()
+        );
+    }
+    let jobs = select_jobs(compute.len(), graphics.len(), compute_only);
     // Diagnostics, `WINMAC_PREBUILD_KEYS=<file>`: make nothing, list each
     // record's key (what a run lists pipelines by) with its shaders and
     // state as a run's `WINMAC_PIPELINE_LOG` has them, or why it is
@@ -336,7 +450,7 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
         println!("Metal pipelines: all {listed} pipelines already cached");
         return Ok(());
     }
-    todo.sort_by_key(|&(later, _)| later);
+    sort_todo_lpt(&mut todo, |job| job_lpt_weight(job, &compute, &graphics));
     let todo: Vec<Job> = todo.into_iter().map(|(_, job)| job).collect();
 
     let next = AtomicUsize::new(0);
@@ -524,5 +638,92 @@ mod tests {
         assert!(!metal_archive_usable(0, 0, 0, 0, 0, 0));
         // Loaded shards alone without any resolved or listed pipelines still fails.
         assert!(!metal_archive_usable(0, 0, 0, 0, 0, 175));
+    }
+
+    #[test]
+    fn program_index_merge_is_deterministic_across_order() {
+        let id = [7u8; 24];
+        let a = (0, 1, HwStage::Vs);
+        let b = (0, 5, HwStage::Vs);
+        let c = (1, 0, HwStage::Ps);
+
+        let build = |prefer_engine: bool, swap_order: bool| {
+            let mut left = ProgramIndex { prefer_engine, ..ProgramIndex::default() };
+            let mut right = ProgramIndex { prefer_engine, ..ProgramIndex::default() };
+            left.insert(id, b, &[11]);
+            left.insert(id, c, &[22]);
+            right.insert(id, a, &[11]);
+            if swap_order {
+                right.merge(left);
+                right
+            } else {
+                left.merge(right);
+                left
+            }
+        };
+
+        for prefer_engine in [false, true] {
+            let ab = build(prefer_engine, false);
+            let ba = build(prefer_engine, true);
+            assert_eq!(
+                ab.get(id, Some(11), FIRST_GRAPHICS_STAGES),
+                ba.get(id, Some(11), FIRST_GRAPHICS_STAGES)
+            );
+            assert_eq!(ab.get(id, Some(11), FIRST_GRAPHICS_STAGES), Some(a));
+            if prefer_engine {
+                assert_eq!(ab.get(id, Some(22), &[HwStage::Ps]), Some(c));
+                assert_eq!(ba.get(id, Some(22), &[HwStage::Ps]), Some(c));
+            }
+        }
+    }
+
+    #[test]
+    fn select_jobs_compute_only_omits_graphics() {
+        let all = select_jobs(2, 3, false);
+        assert_eq!(
+            all,
+            vec![
+                Job::Compute(0),
+                Job::Compute(1),
+                Job::Graphics(0),
+                Job::Graphics(1),
+                Job::Graphics(2),
+            ]
+        );
+        let compute_only = select_jobs(2, 3, true);
+        assert_eq!(compute_only, vec![Job::Compute(0), Job::Compute(1)]);
+    }
+
+    #[test]
+    fn lpt_ordering_runs_heaviest_jobs_first_within_each_priority_bucket() {
+        let mut todo = vec![
+            (true, Job::Compute(0)),   // weight 100
+            (true, Job::Graphics(0)),  // weight 500
+            (false, Job::Compute(1)),  // weight 200
+            (false, Job::Graphics(1)), // weight 200 (graphics tie-breaker wins)
+            (false, Job::Compute(2)),  // weight 800
+            (true, Job::Compute(3)),   // weight 500 (loses tie-breaker to Graphics(0))
+        ];
+        sort_todo_lpt(&mut todo, |job| match job {
+            Job::Compute(0) => (100, false),
+            Job::Graphics(0) => (500, true),
+            Job::Compute(1) => (200, false),
+            Job::Graphics(1) => (200, true),
+            Job::Compute(2) => (800, false),
+            Job::Compute(3) => (500, false),
+            _ => (0, false),
+        });
+        let ordered: Vec<Job> = todo.into_iter().map(|(_, j)| j).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                Job::Compute(2),
+                Job::Graphics(1),
+                Job::Compute(1),
+                Job::Graphics(0),
+                Job::Compute(3),
+                Job::Compute(0),
+            ]
+        );
     }
 }
