@@ -739,6 +739,29 @@ fn evict_remade() {
 /// memory is past the governor's target the fixed thresholds below do not
 /// hold the pass back: the longest unused go until what was let go covers
 /// the excess, whatever the sum of the unused.
+/// Set when `evict_unused` hit its per-pass cap while more evictable work
+/// remained, signaling `memory::reap` to resume on the next frame.
+static EVICT_AGAIN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn evict_again() -> bool {
+    EVICT_AGAIN.load(Ordering::Relaxed)
+}
+
+fn evict_max_per_pass_override() -> Option<usize> {
+    static MAX: OnceLock<Option<usize>> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        let raw = std::env::var("WINMAC_EVICT_MAX_PER_PASS").ok();
+        let v = raw
+            .as_deref()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0);
+        if let Some(n) = v {
+            tracing::info!(max_textures = n, "WINMAC_EVICT_MAX_PER_PASS active");
+        }
+        v
+    })
+}
+
 pub(crate) fn evict_unused(frame: u64) {
     tidy_prepared(frame);
     evict_dead_targets(frame);
@@ -796,11 +819,13 @@ pub(crate) fn evict_unused(frame: u64) {
         crate::list::metal::trim_rect_arenas(frame);
         crate::texback::trim_metal_free(frame);
     }
-    const MAX_EVICT_PER_PASS: usize = 256;
+    const DEFAULT_MAX_EVICT_PER_PASS: usize = 256;
+    let max_evict_per_pass = evict_max_per_pass_override().unwrap_or(DEFAULT_MAX_EVICT_PER_PASS);
     let fixed = unused_b > UNUSED_HIGH || live_b + unused_b > TOTAL_HIGH;
     if fixed || over > 0 {
         drain_depth_twin_pool();
     }
+    let mut hit_cap = false;
     if (fixed || over > 0) && !cands.is_empty() {
         cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
         let mut rem_unused = unused_b;
@@ -809,7 +834,11 @@ pub(crate) fn evict_unused(frame: u64) {
         let mut evicted = Vec::new();
         for (_, k, mem, sz) in cands {
             let fixed_done = !fixed || (rem_unused <= UNUSED_LOW && live_b + rem_unused <= TOTAL_HIGH);
-            if (fixed_done && gone_b >= over) || evicted.len() >= MAX_EVICT_PER_PASS {
+            if fixed_done && gone_b >= over {
+                break;
+            }
+            if evicted.len() >= max_evict_per_pass {
+                hit_cap = true;
                 break;
             }
             let mut s = shard(mem).0.write().unwrap_or_else(|e| e.into_inner());
@@ -835,6 +864,7 @@ pub(crate) fn evict_unused(frame: u64) {
         }
         drop(evicted);
     }
+    EVICT_AGAIN.store(hit_cap && evict_max_per_pass_override().is_some(), Ordering::Relaxed);
 }
 /// Diagnostics (`WINMAC_METAL_MIP_CENSUS=1` with `WINMAC_METAL_MEMLOG`, after the line above): what the
 /// sampled textures heap slots view would take if each were made from the

@@ -522,26 +522,34 @@ static void commit_took(u64 began, const char *where)
     drained_adds = drained_removes = 0; drained_bytes = 0;
 }
 #include "residency-defer.h"
+#include "lazy-residency.h"
 // Called with residency_lock held: applies the pending changes to the set.
 static void drain_pending_residency(void)
 {
-    if (!res_queue_on()) return;
-    NSMutableSet *adds; NSMutableArray *removes;
-    os_unfair_lock_lock(&pend_lock);
-    adds = pend_add; removes = pend_remove;
-    pend_add = nil; pend_remove = nil;
-    os_unfair_lock_unlock(&pend_lock);
-    residency_batch_remove(residency, removes);
-    residency_batch_add(residency, adds);
-    if (adds.count || removes.count) residency_dirty = 1;
-    if (commit_lines_on()) {
-        drained_adds += adds.count; drained_removes += removes.count;
-        for (id<MTLAllocation> a in adds) drained_bytes += a.allocatedSize;
+    NSMutableSet *adds = nil;
+    NSMutableArray *removes = nil;
+    if (res_queue_on()) {
+        os_unfair_lock_lock(&pend_lock);
+        adds = pend_add; removes = pend_remove;
+        pend_add = nil; pend_remove = nil;
+        os_unfair_lock_unlock(&pend_lock);
+        residency_batch_remove(residency, removes);
+        if (adds.count || removes.count) residency_dirty = 1;
     }
+    lazy_res_drain_locked();
+    if (adds.count) {
+        residency_batch_add(residency, adds);
+        if (commit_lines_on()) {
+            drained_adds += adds.count;
+            for (id<MTLAllocation> a in adds) drained_bytes += a.allocatedSize;
+        }
+    }
+    if (removes.count && commit_lines_on()) drained_removes += removes.count;
 }
 // Takes `allocation` out of the residency set (or out of the pending adds).
 static void unresident(id<MTLAllocation> allocation)
 {
+    if (lazy_res_unresident(allocation)) return;
     if (res_queue_on()) {
         os_unfair_lock_lock(&pend_lock);
         if ([pend_add containsObject:allocation]) {
@@ -604,6 +612,7 @@ static void res_kick(void)
 }
 static void make_resident(id<MTLAllocation> allocation)
 {
+    lazy_res_cancel(allocation);
     u64 t0 = ct_on() ? now_ns() : 0;
     if (res_queue_on()) {
         os_unfair_lock_lock(&pend_lock);
@@ -2346,6 +2355,7 @@ static NTSTATUS present(void *p)
     atomic_store_explicit(&hud_pipes_done, a->pipes_done, memory_order_relaxed);
     @autoreleasepool {
         if (!layer) return 0;
+        res_note_present();
         static dispatch_once_t prewarm_once;
         dispatch_once(&prewarm_once, ^{ discord_rpc_start(); mfx_prewarm(); });
         u64 start = now_ns();
