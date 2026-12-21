@@ -447,7 +447,7 @@ fn redrawn(
         if refused_before(&kept) {
             return Ok(None);
         }
-        if kept.drawn.len() >= MOST_DRAWN {
+        if kept.drawn.len() >= MOST_DRAWN * super::LOOKS.len() {
             drop(kept);
             warn_once(Warning::TooManyMovies);
             return Ok(None);
@@ -489,7 +489,7 @@ fn redrawn(
         Err(Refusal::NothingDrawn) => Warning::NothingDrawn,
     };
     let mut kept = kept();
-    if kept.refused.len() < MOST_DRAWN && !refused_before(&kept) {
+    if kept.refused.len() < MOST_DRAWN * super::LOOKS.len() && !refused_before(&kept) {
         kept.refused.push((style, original.into()));
     }
     drop(kept);
