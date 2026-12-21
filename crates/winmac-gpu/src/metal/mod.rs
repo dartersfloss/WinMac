@@ -1292,6 +1292,20 @@ impl Metal {
                     "metal clean verify: frames with the fast checks, zero pages compared, upload plans skipped"
                 );
             }
+            if texture::mip_hygiene_on() {
+                let [dead_untried, dead_todo, resets, rebind_q, rebind_saved, copy_unw, copy_prom] =
+                    texture::take_hygiene_stats();
+                tracing::info!(
+                    dead_untried,
+                    dead_todo,
+                    resets,
+                    rebind_q,
+                    rebind_saved,
+                    copy_unw,
+                    copy_prom,
+                    "metal tex mip hygiene: dead skips, unbind resets, rebind queued/saved, copy unwatched/promoted"
+                );
+            }
             p.fast_verify_frames = 0;
             // Sweeps of the placed view cache's shards a frame, and their CPU time a frame
             // (`WINMAC_METAL_PLACED_CACHE`; the time with `WINMAC_METAL_STATS`; nothing without sweeps).
