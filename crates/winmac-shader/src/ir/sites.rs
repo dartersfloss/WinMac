@@ -213,6 +213,38 @@ fn is_test(name: &str) -> bool {
     matches!(name, "image_bvh_intersect_ray" | "image_bvh64_intersect_ray")
 }
 
+/// Whether `inst` is a substituted host ray-query carrier: a node test whose
+/// descriptor was cleared to [`crate::gfx10::NULL`].
+fn is_query(inst: &super::Inst) -> bool {
+    is_test(inst.name())
+        && matches!(
+            &inst.fields,
+            Fields::Image { rsrc: Operand::Scalar { code, .. }, .. } if *code == crate::gfx10::NULL
+        )
+}
+
+/// The VGPRs a query carrier genuinely reads as operands: the 7 ray words
+/// (extent, origin, direction) from `addr`, plus [`SCRATCH`] for `feed`'s
+/// stepping/committing carriers. The pre-substitution node pointer and inverse
+/// direction left in `addr` are not query operands, so reads of those
+/// registers that the carrier also writes are pass-throughs.
+fn query_ray_vgprs(inst: &super::Inst) -> Vec<u8> {
+    let mut regs = Vec::new();
+    if let Fields::Image { addr, .. } = &inst.fields {
+        for a in addr {
+            if let Operand::Vector { reg, dwords } = *a {
+                regs.extend((0..dwords).map(|k| reg + k));
+            }
+        }
+    }
+    let first = 1 + usize::from(inst.name() == "image_bvh64_intersect_ray");
+    let mut named: Vec<u8> = regs.into_iter().skip(first).take(7).collect();
+    if let Reg::V(scratch) = SCRATCH {
+        named.push(scratch);
+    }
+    named
+}
+
 /// Each block's immediate dominator (block 0 its own); `usize::MAX` for a
 /// block nothing reaches. Cooper, Harvey and Kennedy's iteration over a
 /// reverse post-order.
@@ -319,8 +351,7 @@ pub fn sites(p: &Program) -> Vec<Site> {
         for (i, inst) in block.insts.iter().enumerate() {
             // A node test with no descriptor stands for a walk already
             // taken ([`substitute`]): a query, not a test.
-            let query = matches!(&inst.fields, Fields::Image { rsrc: Operand::Scalar { code, .. }, .. } if *code == crate::gfx10::NULL);
-            if is_test(inst.name()) && !query {
+            if is_test(inst.name()) && !is_query(inst) {
                 tests.push(Test {
                     block: b,
                     inst: i,
@@ -534,7 +565,11 @@ impl Flow {
                 for &(_, v) in &inst.writes {
                     made.insert(v, Made::Inst(b, i));
                 }
-                let named = super::walk::operand_vgprs(inst, p.wave64);
+                let named = if is_query(inst) {
+                    Some(query_ray_vgprs(inst))
+                } else {
+                    super::walk::operand_vgprs(inst, p.wave64)
+                };
                 let mut ops = Vec::new();
                 let mut pass = Vec::new();
                 for &(reg, v) in &inst.reads {
@@ -2551,4 +2586,44 @@ fn node_reads(
         }
     }
     Some(fields.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gfx10::{self, Fields, Operand};
+    use crate::ir::{Block, Exit, Inst};
+
+    #[test]
+    fn query_carrier_treats_pointer_slot_as_passthrough_not_operand() {
+        // Synthetic `image_bvh_intersect_ray` with v4 as node pointer and v5..v11 as ray.
+        let words: [u32; 6] = [0xF198_9F07, 0x0003_3E04, 0x3305_3128, 0x3532_301D, 0x0000_3736, 0xBF81_0000];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let machine = gfx10::decode(&bytes).unwrap().into_iter().next().unwrap();
+        let mut fields = machine.fields(false);
+        if let Fields::Image { addr, rsrc, .. } = &mut fields {
+            *addr = (4u8..15u8).map(|reg| Operand::Vector { reg, dwords: 1 }).collect();
+            *rsrc = Operand::Scalar { code: gfx10::NULL, dwords: 4 };
+        } else {
+            panic!("expected image fields");
+        }
+        let carrier = Inst {
+            machine,
+            fields,
+            reads: vec![(Reg::V(4), Value(1)), (Reg::V(5), Value(3))],
+            writes: vec![(Reg::V(4), Value(2)), (Reg::V(5), Value(4))],
+        };
+        assert!(is_query(&carrier));
+        let p = Program {
+            wave64: false,
+            blocks: vec![Block { offset: 0, preds: Vec::new(), phis: Vec::new(), insts: vec![carrier], exit: Exit::End }],
+            inputs: vec![(Reg::V(4), Value(1)), (Reg::V(5), Value(3))],
+            thread_counts: false,
+        };
+        let flow = Flow::of(&p);
+        assert!(flow.passes[&(0, 0)].contains(&(Value(1), Value(2))));
+        assert!(!flow.operands[&(0, 0)].contains(&Value(1)));
+        assert!(flow.operands[&(0, 0)].contains(&Value(3)));
+        assert!(!flow.passes[&(0, 0)].contains(&(Value(3), Value(4))));
+    }
 }
