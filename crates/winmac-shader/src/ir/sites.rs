@@ -1158,6 +1158,73 @@ struct Traced {
     opaque: Opaque,
 }
 
+/// A candidate's initial filters can occupy several blocks: each excludes
+/// lanes with `s_cbranch_execz` to the same exit. Follow only their unique
+/// fallthrough edges, not the later, arbitrary triangle code.
+fn candidate_test_blocks(p: &Program, body: &BTreeSet<usize>, first: usize) -> Vec<usize> {
+    let mut blocks = vec![first];
+    let mut current = first;
+    loop {
+        let block = &p.blocks[current];
+        let super::Exit::Branch { taken, not_taken } = block.exit else { break };
+        if block.insts.last().is_none_or(|i| i.name() != "s_cbranch_execz")
+            || taken == not_taken
+            || !body.contains(&not_taken)
+            || p.blocks[not_taken].preds != [current]
+            || blocks.contains(&not_taken)
+        {
+            break;
+        }
+        let next = &p.blocks[not_taken];
+        if !matches!(next.exit, super::Exit::Branch { taken: target, .. } if target == taken)
+            || next.insts.last().is_none_or(|i| i.name() != "s_cbranch_execz")
+        {
+            break;
+        }
+        blocks.push(not_taken);
+        current = not_taken;
+    }
+    blocks
+}
+
+#[cfg(test)]
+mod candidate_tests {
+    use super::*;
+
+    fn program(words: &[u32]) -> Program {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        crate::ir::build(&code, false, 32).unwrap()
+    }
+
+    #[test]
+    fn candidate_filters_follow_only_the_common_exec_zero_exit() {
+        let p = program(&[
+            0xBF88_0004, // s_cbranch_execz -> 20
+            0xBF88_0003, // s_cbranch_execz -> 20 (distance test's block)
+            0xBF88_0001, // s_cbranch_execz -> 16 (the candidate's own code)
+            0xBF81_0000, // s_endpgm
+            0xBF81_0000, // s_endpgm
+            0xBF81_0000, // s_endpgm
+        ]);
+        let body = (0..p.blocks.len()).collect();
+        assert_eq!(candidate_test_blocks(&p, &body, 0), vec![0, 1]);
+        assert_eq!(candidate_test_blocks(&p, &BTreeSet::from([0]), 0), vec![0]);
+    }
+
+    #[test]
+    fn candidate_filters_stop_at_a_join() {
+        let p = program(&[
+            0xBF84_0001, // s_cbranch_scc0 -> 8
+            0xBF88_0002, // s_cbranch_execz -> 16
+            0xBF88_0001, // s_cbranch_execz -> 16, also reached from the entry
+            0xBF81_0000, // s_endpgm
+            0xBF81_0000, // s_endpgm
+        ]);
+        let body = (0..p.blocks.len()).collect();
+        assert_eq!(candidate_test_blocks(&p, &body, 1), vec![1]);
+    }
+}
+
 /// `candidates`: for a walk whose own code of a candidate stays
 /// ([`feed`]), which may hold code of the program's own.
 fn traced(p: &Program, flow: &Flow, site: &Site, pre_at: usize, candidates: bool, tested: Option<usize>) -> Result<Traced, &'static str> {
@@ -1395,10 +1462,14 @@ fn traced(p: &Program, flow: &Flow, site: &Site, pre_at: usize, candidates: bool
         _ => false,
     };
     let mut starts: BTreeSet<Option<(Reg, Value)>> = BTreeSet::new();
-    // (`tested`: of a walk whose triangle code stays, only its first
-    // block's compares, the walk's own test of t; those after are the
-    // program's.)
-    for &b in body.iter().filter(|b| tested.is_none_or(|t| t == **b)) {
+    // For a fed walk, the distance test may follow another candidate
+    // filter. Stop at the first block that supplies the near bound; later
+    // comparisons belong to the program's own triangle code.
+    let test_blocks = match tested {
+        Some(first) => candidate_test_blocks(p, body, first),
+        None => body.iter().copied().collect(),
+    };
+    for b in test_blocks {
         for inst in &p.blocks[b].insts {
             let Fields::Valu(valu) = &inst.fields else { continue };
             if !(inst.name().starts_with("v_cmp") && inst.name().ends_with("_f32")) || valu.src.len() < 2 {
@@ -1443,6 +1514,9 @@ fn traced(p: &Program, flow: &Flow, site: &Site, pre_at: usize, candidates: bool
                 },
                 _ => {}
             }
+        }
+        if tested.is_some() && !starts.is_empty() {
+            break;
         }
     }
     let mut starts = starts.into_iter();
