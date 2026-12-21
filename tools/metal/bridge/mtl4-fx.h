@@ -421,7 +421,7 @@ static int fg_pass_capture_mtl4(
     float smv_sy = fg_mv_scale_custom ? fg_mv_sy : 1.0f;
     struct fg_snap_args sa = {
         (uint32_t)w, (uint32_t)h, smv_sx, smv_sy, (uint32_t)(rev ? 1u : 0u),
-        fg_clean() ? 1u : 0u,
+        fg_clean() ? (1u | (mfx_fg_sky_dilate_enabled() ? 0u : 4u)) : 0u,
     };
 
     id<MTL4CommandAllocator> calloc4 = (id<MTL4CommandAllocator>)mtl4_pres_alloc[cap_slot];

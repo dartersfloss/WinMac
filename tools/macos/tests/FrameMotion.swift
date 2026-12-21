@@ -59,6 +59,18 @@ for rev: UInt32 in [0, 1] {
     precondition(out[30] == (mode == 1 ? 3 : 1))
   }
 
+  // Far-plane sky pixel adjacent to foreground: bit 2 (4) skips dilation on
+  // valid sky while still inpainting sentinels; clearing bit 2 restores dilation.
+  var skyDepth = [Float](repeating: rev == 1 ? 0.0 : 1.0, count: 16)
+  skyDepth[10] = rev == 1 ? 0.9 : 0.1
+  skyDepth[14] = 0.5
+  let skySkip = snapshot(skyDepth, mv, rev, 1 | 4)
+  precondition(skySkip[24] == 3, "sentinel on sky must still inpaint")
+  precondition(skySkip[28] == 3, "non-sky neighbor must still dilate foreground")
+  precondition(skySkip[30] == 1, "valid far-sky pixel must not dilate foreground when skip_sky_dilate is set")
+  let skyDilate = snapshot(skyDepth, mv, rev, 1)
+  precondition(skyDilate[30] == 3, "valid far-sky pixel should dilate when skip_sky_dilate is cleared")
+
   // The nearest pixel has invalid motion. The next two depths tie, so the
   // first valid vector in scan order must win for both search orders.
   var patch = [Float](repeating: -10000, count: 32)
@@ -78,8 +90,9 @@ for rev: UInt32 in [0, 1] {
 }
 
 // Decode the same C string literals as the bridge build.
+let layerHud = try String(contentsOfFile: "tools/metal/bridge/layer-hud.h", encoding: .utf8)
 func embedded(_ from: String, _ to: String) throws -> String {
-  let body = bridge.components(separatedBy: from)[1].components(separatedBy: to)[0]
+  let body = layerHud.components(separatedBy: from)[1].components(separatedBy: to)[0]
   return try body.split(separator: "\n").compactMap { line -> String? in
     guard let first = line.firstIndex(of: "\""), let last = line.lastIndex(of: "\""), first < last
     else { return nil }
@@ -204,7 +217,7 @@ func compareTiles(width w: Int, height h: Int, safe: Bool, benchmark: Bool) thro
     if safe { motion[w - 1] = 0x7e00 }
     planes[1].replace(region: area, mipmapLevel: 0, withBytes: motion, bytesPerRow: w*4)
     for rev: UInt32 in (benchmark ? [1] : [0, 1]) {
-      for mode: UInt32 in (benchmark ? [2, 1] : [0, 1, 2]) {
+      for mode: UInt32 in (benchmark ? [2, 1] : [0, 1, 2, 5]) {
         let args = [UInt32(w), UInt32(h), Float(1).bitPattern, Float(1).bitPattern, rev, mode]
         var reference = [[UInt32]]()
         var times = [[Double](), [Double]()]
