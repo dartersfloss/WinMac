@@ -2119,10 +2119,10 @@ impl AsyncReapQueue {
     }
 
     fn enqueue(&self, frame: u64, last_serial: u64, run_evict_tex: bool, run_evict_typed: bool) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if self.stopping.load(Ordering::Acquire) {
             return;
         }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if frame > st.latest_frame {
             st.latest_frame = frame;
         }
@@ -2174,7 +2174,11 @@ impl AsyncReapQueue {
     }
 
     fn stop(&self) {
-        self.stopping.store(true, Ordering::SeqCst);
+        // Pair the stop transition with take_batch's check and wait. Release the lock before joining.
+        {
+            let _state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.stopping.store(true, Ordering::SeqCst);
+        }
         self.cvar.notify_all();
         let h = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(h) = h {
@@ -3315,6 +3319,40 @@ mod tests {
         assert!(recorded.contains(&(step(2) as u64)), "constituent step 2 recorded");
         assert!(recorded.contains(&9001), "superseded owned span wrap_id recorded");
         assert!(!recorded.contains(&9999), "replacement span wrap_id not recorded");
+    }
+
+    #[test]
+    fn async_reap_stop_synchronizes_with_the_last_empty_check() {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::time::Duration;
+
+        let q = AsyncReapQueue::new();
+        std::thread::scope(|scope| {
+            // Stand in for take_batch between seeing an empty queue and entering wait.
+            let state = q.state.lock().unwrap();
+            assert!(state.presents.is_empty() && !q.stopping.load(Ordering::Acquire));
+            let (ready, started) = mpsc::channel();
+            let (done, stopped) = mpsc::channel();
+            let queue = &q;
+            scope.spawn(move || {
+                ready.send(()).unwrap();
+                queue.stop();
+                done.send(()).unwrap();
+            });
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+            let early = stopped.recv_timeout(Duration::from_millis(100));
+            if early == Err(RecvTimeoutError::Timeout) {
+                let (state, result) = q.cvar.wait_timeout_while(state, Duration::from_secs(5), |_| {
+                    !q.stopping.load(Ordering::Acquire)
+                }).unwrap();
+                drop(state);
+                assert!(!result.timed_out(), "missed the stop notification");
+                stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            assert_eq!(early, Err(RecvTimeoutError::Timeout), "stop passed the empty check before wait");
+        });
+        q.enqueue(1, 2, false, false);
+        assert!(q.state.lock().unwrap().presents.is_empty());
     }
 
     #[test]
