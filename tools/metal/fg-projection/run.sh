@@ -9,7 +9,7 @@ case "${1:-}" in
 esac
 tmp=$(mktemp -d)
 trap 'rm -f "$tmp/probe"; rmdir "$tmp"' EXIT
-for shape in ADAPTIVE BALANCED TALL TALL_SX QUALITY WQHD WQHD_SX WQHD_BAL WQHD_QUAL UHD_QUAL; do
+for shape in ADAPTIVE BALANCED SX_BALANCED TALL TALL_SX_1080 TALL_SX QUALITY WQHD WQHD_SX WQHD_BAL WQHD_QUAL WQHD_SX_QUAL UHD_QUAL; do
     /usr/bin/clang -O3 -Wall -Wextra -Werror -fobjc-arc -D"$shape" -mmacosx-version-min=26.0 \
         -framework Metal -framework MetalFX -framework Foundation probe.m -o "$tmp/probe"
     MTL_DEBUG_LAYER=1 "$tmp/probe" 0

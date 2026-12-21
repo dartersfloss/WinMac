@@ -16,11 +16,11 @@ static BOOL fg_project_size(NSUInteger w, NSUInteger h, NSUInteger outW, NSUInte
     // 10-bit motionRank leaves 22 bits for the source pixel index (up to 4,194,304 px).
     if (!w || !h || w > (1u << 22) / h) return NO;
     if (outW == 1920 && outH == 1080)
-        return (w == 1120 && h == 624) || (w == 1280 && h == 720) || (fg_project_adaptive && w == 960 && h == 544);
-    if (outW == 1728 && outH == 1080) return w == 1008 && h == 624; // 16:10, Balanced
+        return (w == 1120 && h == 624) || (w == 1120 && h == 630) || (w == 1280 && h == 720) || (fg_project_adaptive && w == 960 && h == 544);
+    if (outW == 1728 && outH == 1080) return (w == 1008 && h == 624) || (w == 1008 && h == 630); // 16:10, Balanced (Series S / Series X)
     if (outW == 2304 && outH == 1440) return w == 1344 && h == 840; // 16:10 on the Series X profile, Balanced
     if (outW == 2560 && outH == 1440)
-        return (w == 1280 && h == 720) || (w == 1472 && h == 828) || (w == 1600 && h == 900) || (w == 1706 && h == 960);
+        return (w == 1280 && h == 720) || (w == 1472 && h == 828) || (w == 1600 && h == 900) || (w == 1706 && h == 960) || (w == 1728 && h == 972);
     return outW == 3840 && outH == 2160 && w == 2560 && h == 1440;
 }
 
