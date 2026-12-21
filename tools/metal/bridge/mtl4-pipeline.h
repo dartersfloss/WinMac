@@ -692,7 +692,7 @@ static int cmp_shard_idx_asc(const void *a, const void *b)
 static int mtl4_gpu_family(id<MTLDevice> gpu)
 {
     if (!gpu) return 0;
-    for (int family = 1010; family >= 1001; --family) {
+    for (int family = 1011; family >= 1001; --family) {
         if ([gpu supportsFamily:(MTLGPUFamily)family]) return family;
     }
     return 0;
