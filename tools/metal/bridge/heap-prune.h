@@ -70,4 +70,9 @@ static void prune_empty_tex_heaps(void)
     os_unfair_lock_lock(&buf_heap_lock);
     prune_heap_pool_locked(buf_heaps, keep[2]);
     os_unfair_lock_unlock(&buf_heap_lock);
+    if (as_heaps) {
+        os_unfair_lock_lock(&as_heap_lock);
+        prune_heap_pool_locked(as_heaps, over_budget() ? 0 : 1);
+        os_unfair_lock_unlock(&as_heap_lock);
+    }
 }
