@@ -154,6 +154,21 @@ static void mtl4_fx_init(void)
     }
 }
 
+static int mtl4_prewarm_want_fx4(void)
+{
+    return mtl4_cmd_active() && mtl4_fx_enabled() && mtl4_fx_compiler != nil;
+}
+
+static id mtl4_make_prewarm_temporal(id<MTLDevice> dev, MTLFXTemporalScalerDescriptor *desc)
+{
+    if (@available(macOS 26.0, *)) {
+        if (!dev || !desc || !mtl4_fx_compiler) return nil;
+        if (![MTLFXTemporalScalerDescriptor supportsMetal4FX:dev]) return nil;
+        return [desc newTemporalScalerWithDevice:dev compiler:(id<MTL4Compiler>)mtl4_fx_compiler];
+    }
+    return nil;
+}
+
 static id mtl4_get_temporal_scaler(
     struct mfx_temporal_key want, NSMutableArray **cb_retain, int *just_created) API_AVAILABLE(macos(26.0))
 {
@@ -168,8 +183,11 @@ static id mtl4_get_temporal_scaler(
         [*cb_retain addObject:mfx4_temporal];
         mfx4_temporal = nil;
     }
-    MTLFXTemporalScalerDescriptor *md = mfx_descriptor(want);
-    id<MTL4FXTemporalScaler> s4 = [md newTemporalScalerWithDevice:device compiler:(id<MTL4Compiler>)mtl4_fx_compiler];
+    id<MTL4FXTemporalScaler> s4 = (id<MTL4FXTemporalScaler>)mfx_take_prewarmed4(want);
+    if (!s4) {
+        MTLFXTemporalScalerDescriptor *md = mfx_descriptor(want);
+        s4 = [md newTemporalScalerWithDevice:device compiler:(id<MTL4Compiler>)mtl4_fx_compiler];
+    }
     if (s4) {
         mfx4_temporal = s4;
         mfx4_temporal_k = want;
