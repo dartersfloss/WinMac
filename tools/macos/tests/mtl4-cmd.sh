@@ -324,6 +324,12 @@ typedef uint64_t u64;
 static id<MTLDevice> device;
 static id<MTLSharedEvent> event;
 static id<MTLResidencySet> residency;
+static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
+static int residency_dirty = 0;
+static void drain_pending_residency(void) {}
+static void pace_residency(id<MTLResidencySet> r) { (void)r; }
+static int keep_ms(void) { return 0; }
+static void keep_resident(void) {}
 static u64 last_serial = 100;
 static _Atomic u64 *completion_word = NULL;
 static u64 now_ns(void) { return 1000000000ull; }

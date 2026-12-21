@@ -3390,6 +3390,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 
         [cb4 endCommandBuffer];
         u64 serial = ++last_serial;
+        atomic_store_explicit(&mtl4_last_serial_pub, serial, memory_order_release);
         if (scratch_used_slot >= 0) m4_scratch_serial[scratch_used_slot] = serial;
         if (rt_used_slot >= 0) m4_rt_serial[rt_used_slot] = serial;
 

@@ -22,7 +22,8 @@ static _Atomic int mtl4_post_fault_bar = 0;
 
 static __strong id mtl4_queue;
 static id<MTLSharedEvent> mtl4_xev;
-static u64 mtl4_xval = 0;
+static _Atomic u64 mtl4_xval = 0;
+static _Atomic u64 mtl4_last_serial_pub = 0;
 static int mtl4_last_on_m3 = 0;
 static int mtl4_need_queue_bar = 0;
 
@@ -211,11 +212,13 @@ static long mtl4_iogpu_err_code(NSError *err, int depth)
 
 static void mtl4_wake_all_waiters(void)
 {
-    if (event && last_serial > event.signaledValue) event.signaledValue = last_serial;
-    if (mtl4_xev && mtl4_xval > mtl4_xev.signaledValue) mtl4_xev.signaledValue = mtl4_xval;
-    if (completion_word && last_serial > 0) {
+    u64 serial = atomic_load_explicit(&mtl4_last_serial_pub, memory_order_acquire);
+    u64 xval = atomic_load_explicit(&mtl4_xval, memory_order_acquire);
+    if (event && serial > event.signaledValue) event.signaledValue = serial;
+    if (mtl4_xev && xval > mtl4_xev.signaledValue) mtl4_xev.signaledValue = xval;
+    if (completion_word && serial > 0) {
         u64 seen = atomic_load(completion_word);
-        while (seen < last_serial && !atomic_compare_exchange_weak(completion_word, &seen, last_serial)) {}
+        while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
     }
 }
 
@@ -310,12 +313,12 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
 
     if (halt_now) {
         if (mtl4_queue_recovery_on()) {
-            if (is_disp && mtl4_disp_replaces < MTL4_MAX_QUEUE_REPLACES) {
+            if (is_disp && atomic_load_explicit(&mtl4_disp_replaces, memory_order_acquire) < MTL4_MAX_QUEUE_REPLACES) {
                 mtl4_arm_recover(&mtl4_disp_recover_pending, arm_gen, fatal ? 2u : 1u);
                 atomic_store(&mtl4_post_fault_bar, 1);
                 return 0;
             }
-            if (!is_disp && mtl4_queue_replaces < MTL4_MAX_QUEUE_REPLACES) {
+            if (!is_disp && atomic_load_explicit(&mtl4_queue_replaces, memory_order_acquire) < MTL4_MAX_QUEUE_REPLACES) {
                 mtl4_arm_recover(&mtl4_recover_pending, arm_gen, fatal ? 2u : 1u);
                 atomic_store(&mtl4_post_fault_bar, 1);
                 return 0;
