@@ -369,6 +369,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         id<MTL4CommandBuffer> cb4 = (id<MTL4CommandBuffer>)mtl4_cb[slot];
         [alloc reset];
         [cb4 beginCommandBufferWithAllocator:alloc];
+        int cb_open = 1, mid_committed = 0;
         if (residency && detach_on()) [cb4 useResidencySet:residency];
 
         // Size per-slot TLAB buffer (256 KiB baseline + stream bytes, min 1 MiB).
@@ -617,6 +618,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     if (residency_dirty) { pace_residency(residency); if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; } \
     os_unfair_lock_unlock(&residency_lock); \
     [cb4 endCommandBuffer]; \
+    cb_open = 0; \
     int _mid_slot = slot; \
     dispatch_semaphore_t _mid_sem = mtl4_sem[_mid_slot]; \
     NSMutableArray *_mid_ret = cb_retain; cb_retain = nil; \
@@ -653,6 +655,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     atomic_fetch_add(&cb_inflight, 1); \
     atomic_store(&cb_last_commit_ns, now_ns()); \
     [q4 commit:&cb4 count:1 options:_mopts]; \
+    mid_committed = 1; \
     mtl4_last_on_m3 = 0; \
     if (wait_cpu) { \
         u64 _wv = ++mtl4_xval; \
@@ -665,6 +668,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     cb4 = (id<MTL4CommandBuffer>)mtl4_cb[slot]; \
     [alloc reset]; \
     [cb4 beginCommandBufferWithAllocator:alloc]; \
+    cb_open = 1; \
     if (residency && detach_on()) [cb4 useResidencySet:residency]; \
     if (!mtl4_tlab_buf[slot] || mtl4_tlab_cap[slot] < want_tlab) { \
         if (mtl4_tlab_buf[slot]) unresident(mtl4_tlab_buf[slot]); \
@@ -3326,10 +3330,16 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         free(rect_offs);
 
         if (!ok) {
-            [cb4 endCommandBuffer];
+            if (cb_open) [cb4 endCommandBuffer];
+            if (mid_committed) {
+                u64 err_serial = ++last_serial;
+                if (scratch_used_slot >= 0) m4_scratch_serial[scratch_used_slot] = err_serial;
+                if (rt_used_slot >= 0) m4_rt_serial[rt_used_slot] = err_serial;
+                if (event) [q4 signalEvent:event value:err_serial];
+            }
             if (gt4_heap) mtl4_gt_release(gt4_heap);
             if (unres_list) { for (id<MTLAllocation> al in unres_list) unresident(al); }
-            dispatch_semaphore_signal(mtl4_sem[slot]);
+            if (cb_open) dispatch_semaphore_signal(mtl4_sem[slot]);
             a->bad = at;
             a->ok = 0;
             pthread_mutex_unlock(&submit_lock);
