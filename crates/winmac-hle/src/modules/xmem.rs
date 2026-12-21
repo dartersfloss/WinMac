@@ -240,6 +240,14 @@ pub extern "system" fn XMemVirtualAlloc(
             .insert(at as usize, (at as usize).saturating_add(size));
         winmac_gpu::metal_physical_reserved(at as usize, size);
     }
+    if !at.is_null()
+        && !placeholder
+        && !direct_metal
+        && kind & MEM_RESERVE != 0
+        && kind & MEM_RESERVE_PLACEHOLDER == 0
+    {
+        own::reserved(at as usize, size);
+    }
     if !at.is_null() && !placeholder && kind & MEM_COMMIT != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 {
         winmac_gpu::title_memory_committed(at as usize, size);
     }
@@ -439,6 +447,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         tracing::warn!(size, "XMemAllocDefault: the host heap is out of memory");
         return block.cast();
     }
+    own::heap_add(layout.size());
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
     unsafe {
@@ -464,11 +473,14 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             }
             winmac_gpu::native_private_released(address as usize);
             winmac_gpu::metal_memory_unmapping(address as usize, 0);
-            VirtualFree(address, 0, MEM_RELEASE);
+            if VirtualFree(address, 0, MEM_RELEASE) != 0 {
+                own::released(address as usize);
+            }
             return;
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        own::heap_sub(size);
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -681,12 +693,15 @@ impl Physical {
     }
 
     /// Forgets page `number`; once numbers are given again, it is free.
-    fn free(&mut self, number: usize) {
+    fn free(&mut self, number: usize) -> bool {
         if let Some(slice) = self.pages.remove(&number) {
             self.unmapped_until.remove(&slice.key(0));
             if let Some(free) = &mut self.free {
                 free_number(free, number);
             }
+            true
+        } else {
+            false
         }
     }
 }
@@ -981,6 +996,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
                 page += 1;
             }
         }
+        own::physical_add(size);
         return 1;
     }
     // A pagefile-backed section of `size` bytes, its pages committed when
@@ -1050,6 +1066,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(number) };
     }
+    own::physical_add(size);
     1
 }
 
@@ -1092,11 +1109,17 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     if pages.is_null() {
         return 0;
     }
-    let mut physical = physical();
-    for i in 0..n {
-        // SAFETY: the title passes `n` page numbers.
-        physical.free(unsafe { *pages.add(i) });
+    let mut freed_pages = 0usize;
+    {
+        let mut physical = physical();
+        for i in 0..n {
+            // SAFETY: the title passes `n` page numbers.
+            if physical.free(unsafe { *pages.add(i) }) {
+                freed_pages += 1;
+            }
+        }
     }
+    own::physical_sub(freed_pages.saturating_mul(PAGE));
     1
 }
 
@@ -2087,6 +2110,200 @@ pub struct WorkingSet {
 
 /// The title's budget and our process's commit as what it uses. No tools
 /// memory: a retail console.
+/// What the title itself holds, for [`XMemGetWorkingSetStatistics`] when
+/// `WINMAC_XMEM_WS_TITLE_ONLY=1` is set: `PagefileUsage` also counts our
+/// own caches (DirectStorage memory cache, shader translation cache, etc.),
+/// which otherwise shrink the headroom the title sees and trigger early
+/// eviction storms.
+mod own {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQueryEx,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    pub(super) fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("WINMAC_XMEM_WS_TITLE_ONLY")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"));
+            if on {
+                tracing::info!("WINMAC_XMEM_WS_TITLE_ONLY=1: reporting title-only working set");
+            }
+            on
+        })
+    }
+
+    #[inline]
+    fn tracking() -> bool {
+        cfg!(test) || enabled()
+    }
+
+    static RESERVATIONS: Mutex<BTreeMap<usize, (usize, u64)>> = Mutex::new(BTreeMap::new());
+    static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
+    static HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
+    static PHYSICAL_BYTES: AtomicUsize = AtomicUsize::new(0);
+    static CACHED: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
+    const CACHE_TTL: Duration = Duration::from_secs(1);
+
+    pub(super) fn reserved(base: usize, size: usize) {
+        if !tracking() || base == 0 || size == 0 {
+            return;
+        }
+        let aligned = size.next_multiple_of(4096);
+        let epoch = NEXT_GEN.fetch_add(1, Ordering::Relaxed);
+        let mut map = RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(base, (aligned, epoch));
+    }
+
+    pub(super) fn released(base: usize) {
+        if !tracking() || base == 0 {
+            return;
+        }
+        let mut map = RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&base);
+    }
+
+    pub(super) fn heap_add(bytes: usize) {
+        if !tracking() || bytes == 0 {
+            return;
+        }
+        HEAP_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(super) fn heap_sub(bytes: usize) {
+        if !tracking() || bytes == 0 {
+            return;
+        }
+        let _ = HEAP_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(bytes))
+        });
+    }
+
+    pub(super) fn physical_add(bytes: usize) {
+        if !tracking() || bytes == 0 {
+            return;
+        }
+        PHYSICAL_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(super) fn physical_sub(bytes: usize) {
+        if !tracking() || bytes == 0 {
+            return;
+        }
+        let _ = PHYSICAL_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(bytes))
+        });
+    }
+
+    /// Walks `[base, base + size)` with `query`, summing committed `MEM_PRIVATE` bytes.
+    pub(super) fn committed_private_with(
+        base: usize,
+        size: usize,
+        mut query: impl FnMut(usize) -> Option<(u32, u32, usize)>,
+    ) -> usize {
+        let end = base.saturating_add(size);
+        let mut at = base;
+        let mut total = 0usize;
+        while at < end {
+            let Some((state, kind, region)) = query(at) else { break };
+            if region == 0 {
+                break;
+            }
+            let step = region.min(end - at);
+            if state == MEM_COMMIT && kind == MEM_PRIVATE {
+                total = total.saturating_add(step);
+            }
+            at = at.saturating_add(step);
+        }
+        total
+    }
+
+    fn committed_private_all() -> usize {
+        let snapshot: Vec<(usize, usize)> = {
+            let map = RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+            map.iter().map(|(&b, &(s, _))| (b, s)).collect()
+        };
+        let mut total = 0usize;
+        // SAFETY: querying our own process address space.
+        let process = unsafe { GetCurrentProcess() };
+        for (base, size) in snapshot {
+            total = total.saturating_add(committed_private_with(base, size, |at| {
+                // SAFETY: plain POD struct zero-initialized before syscall.
+                let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                // SAFETY: valid struct pointer and size.
+                let got = unsafe {
+                    VirtualQueryEx(
+                        process,
+                        at as *const _,
+                        &mut info,
+                        size_of::<MEMORY_BASIC_INFORMATION>(),
+                    )
+                };
+                if got == 0 {
+                    return None;
+                }
+                let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+                let remaining = region_end.saturating_sub(at);
+                Some((info.State, info.Type, remaining))
+            }));
+        }
+        total
+    }
+
+    pub(super) fn title_used() -> usize {
+        let private = {
+            let guard = CACHED.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, bytes)) = *guard
+                && at.elapsed() < CACHE_TTL
+            {
+                bytes
+            } else {
+                drop(guard);
+                let bytes = committed_private_all();
+                let mut guard = CACHED.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some((Instant::now(), bytes));
+                bytes
+            }
+        };
+        private
+            .saturating_add(HEAP_BYTES.load(Ordering::Relaxed))
+            .saturating_add(PHYSICAL_BYTES.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(super) fn title_used_fresh() -> usize {
+        let bytes = committed_private_all();
+        *CACHED.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), bytes));
+        bytes
+            .saturating_add(HEAP_BYTES.load(Ordering::Relaxed))
+            .saturating_add(PHYSICAL_BYTES.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(super) fn counters() -> (usize, usize, usize) {
+        let res = RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).len();
+        (
+            res,
+            HEAP_BYTES.load(Ordering::Relaxed),
+            PHYSICAL_BYTES.load(Ordering::Relaxed),
+        )
+    }
+}
+
+fn working_set_used(title_only: bool, pagefile_usage: usize) -> usize {
+    if title_only {
+        own::title_used()
+    } else {
+        pagefile_usage
+    }
+}
+
 // shortcut: all fields are filled whatever the flags ask for, and use is
 // not split by bandwidth class (GPU-optimal use reads 0); track
 // allocations per class if a title budgets from that field.
@@ -2094,16 +2311,22 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     if out.is_null() {
         return 0;
     }
-    let mut counters = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
+    let title_only = own::enabled();
+    let pagefile_usage = if title_only {
+        0
+    } else {
+        let mut counters = PROCESS_MEMORY_COUNTERS {
+            cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: our own process and a sized structure.
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+        counters.PagefileUsage
     };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = winmac_gpu::console::current().title_memory();
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_used: working_set_used(title_only, pagefile_usage),
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
@@ -2158,7 +2381,11 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         winmac_gpu::metal_memory_unmapping(address as usize, len);
     }
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let ok = unsafe { VirtualFree(address, size, kind) };
+    if ok != 0 && kind & MEM_RELEASE != 0 && size == 0 {
+        own::released(address as usize);
+    }
+    ok
 }
 
 /// [`title_virtual_free`] for the title's imports of `VirtualFree`.
@@ -2197,6 +2424,88 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn committed_private_walk_counts_only_committed_private_subregions() {
+        use windows_sys::Win32::System::Memory::MEM_PRIVATE;
+        const MEM_MAPPED: u32 = 0x40000;
+        let base = 0x1000_0000usize;
+        let size = 4 * PAGE;
+        let regions = [
+            (base, PAGE, MEM_COMMIT, MEM_PRIVATE),
+            (base + PAGE, PAGE, MEM_RESERVE, MEM_PRIVATE),
+            (base + 2 * PAGE, PAGE, MEM_COMMIT, MEM_MAPPED),
+            (base + 3 * PAGE, 2 * PAGE, MEM_COMMIT, MEM_PRIVATE),
+        ];
+        let got = own::committed_private_with(base, size, |at| {
+            regions
+                .iter()
+                .find(|&&(r_base, r_len, _, _)| at >= r_base && at < r_base + r_len)
+                .map(|&(r_base, r_len, state, kind)| (state, kind, (r_base + r_len) - at))
+        });
+        assert_eq!(got, 2 * PAGE);
+    }
+
+    #[test]
+    fn only_the_switch_tells_the_title_its_own_memory() {
+        let fake_host = usize::MAX / 2;
+        assert_eq!(working_set_used(false, fake_host), fake_host);
+        assert_eq!(working_set_used(true, fake_host), own::title_used());
+    }
+
+    #[test]
+    fn heap_blocks_and_physical_pages_are_counted_back_down() {
+        let (res0, heap0, phys0) = own::counters();
+
+        let blk = XMemAllocDefault(4096, 0);
+        assert!(!blk.is_null());
+        let (_, heap1, _) = own::counters();
+        assert!(heap1 >= heap0 + 4096, "heap_add did not track block: {heap0} -> {heap1}");
+
+        let low = XMemAllocDefault(PAGE, ALLOC_32BIT);
+        assert!(!low.is_null());
+        let (res1, _, _) = own::counters();
+        assert!(res1 >= res0 + 1, "ALLOC_32BIT reservation not tracked: {res0} -> {res1}");
+
+        let mut count = 2usize;
+        let mut pages = [0usize; 2];
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+        let (_, _, phys1) = own::counters();
+        assert!(
+            phys1 >= phys0 + 2 * PAGE,
+            "physical_add did not track pages: {phys0} -> {phys1}"
+        );
+
+        assert_eq!(XMemFreePhysicalPages(count, pages.as_ptr()), 1);
+        XMemFreeDefault(low, ALLOC_32BIT);
+        XMemFreeDefault(blk, 0);
+
+        let (res2, heap2, phys2) = own::counters();
+        assert_eq!(res2, res0, "reservation counter leaked");
+        assert_eq!(heap2, heap0, "heap counter leaked");
+        assert_eq!(phys2, phys0, "physical counter leaked");
+    }
+
+    #[test]
+    fn the_title_s_reservations_are_its_own_until_released() {
+        let before = own::title_used_fresh();
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE, 0, PAGE_READWRITE);
+        assert!(!at.is_null());
+        let reserved_only = own::title_used_fresh();
+        assert_eq!(reserved_only, before, "uncommitted reservation should not count");
+
+        let committed = XMemVirtualAlloc(at, 2 * PAGE, MEM_COMMIT, 0, PAGE_READWRITE);
+        assert_eq!(committed, at);
+        let after_commit = own::title_used_fresh();
+        assert!(
+            after_commit >= before + 2 * PAGE,
+            "committed pages not counted: before={before} after={after_commit}"
+        );
+
+        assert_ne!(title_virtual_free(at, 0, MEM_RELEASE), 0);
+        let after_free = own::title_used_fresh();
+        assert_eq!(after_free, before, "released reservation still counted");
+    }
+
     /// An allocation is split into sections of at most `most` pages (the alias pool's with
     /// `WINMAC_METAL_ALIAS_LAZY`), halved where one cannot be made, and all or nothing.
     #[test]
