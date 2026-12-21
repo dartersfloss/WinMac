@@ -221,6 +221,10 @@ enum MdDef {
 
 #[derive(Default)]
 pub(crate) struct Module {
+    /// True when the shader performs no texture UAV stores/atomics, so explicit-LOD
+    /// `textureLoad` / `sampleLevel` / `sampleGrad` calls are invariant across
+    /// stores and barriers (`Effect::Pure`).
+    pub read_only_textures: bool,
     types: Vec<TypeDef>,
     type_ids: Map<TypeDef, u32>,
     consts: Vec<(Ty, Const)>,
