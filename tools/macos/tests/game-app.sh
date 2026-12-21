@@ -31,14 +31,16 @@ is_game() {
 # Rosetta Wine: target/<name>.app.
 prefix="$fixture/target/wine-cx"
 unix="$prefix/lib/wine/x86_64-unix"
-mkdir -p "$prefix/bin" "$prefix/share/wine" "$unix" "$prefix/lib/wine/x86_64-windows" "$prefix/lib/external"
+mkdir -p "$prefix/bin" "$prefix/share/wine" "$unix" "$prefix/lib/wine/x86_64-windows" "$prefix/lib/wine/i386-windows" \
+    "$prefix/lib/external"
 touch "$prefix/bin/wine"
 for f in wine wine-preloader ntdll.so ws2_32.so; do echo "$f" > "$unix/$f"; done
 app="$fixture/target/Test & Game.app"
 test "$(make 'Test & Game')" = "$app/Contents/MacOS/wine"
 for f in wine wine-preloader ntdll.so ws2_32.so; do same "$app/Contents/MacOS/$f" "$unix/$f"; done
-test "$(readlink "$app/Contents/MacOS/x86_64-unix")" = "$unix"
-test "$(readlink "$app/Contents/MacOS/x86_64-windows")" = "$prefix/lib/wine/x86_64-windows"
+for f in x86_64-unix x86_64-windows i386-windows; do
+    test "$(readlink "$app/Contents/MacOS/$f")" = "$prefix/lib/wine/$f"
+done
 for f in bin share wine external; do test -L "$app/$f"; done
 is_game "$app"
 test "$(key "$app" CFBundleIdentifier)" = local.winmac.game
@@ -107,9 +109,11 @@ echo 'not an image' > "$game/logo.png"
 make 'Test & Game' > /dev/null 2> "$fixture/err"
 grep -q 'could not use .*logo.png as the icon' "$fixture/err"
 
-# A loader whose signature covers its own Info.plist is refused, not changed.
+# A loader whose signature covers its own Info.plist is not changed: refused, or started as it is if it names a game.
 cp "$fixture/loader.plist" "$signed/Contents/Info.plist"
 if make 'Test & Game' 2> /dev/null; then echo "accepted a loader with an Info.plist" >&2; exit 1; fi
 cmp "$fixture/loader.plist" "$signed/Contents/Info.plist"
+plutil -insert LSApplicationCategoryType -string public.app-category.action-games "$signed/Contents/Info.plist"
+test "$(make 'Test & Game')" = "$prefix/bin/wine"
 
 printf '%s\n' 'Game app: Rosetta and ARM64 apps made and refreshed'

@@ -8,15 +8,17 @@
 # ntdll.so beside its own path (loader/main.c), and ntdll takes every other path from the folder ntdll.so is in
 # (dlls/ntdll/unix/loader.c, init_paths). So Contents/MacOS holds hard links to everything in lib/wine/x86_64-unix
 # (hard links, not symbolic ones: ntdll resolves its own path, and new processes run the loader beside ntdll),
-# Contents/MacOS/x86_64-windows and x86_64-unix point at the real folders, and the bundle's top level links to bin/,
-# share/ and the contents of lib/, where the relative paths from Contents/MacOS land (../../bin, ../../share/wine,
-# the libraries' @loader_path/../..).
+# Contents/MacOS also links to every folder of lib/wine (x86_64-windows, x86_64-unix, i386-windows where Wine has it),
+# and the bundle's top level links to bin/, share/ and the contents of lib/, where the relative paths from
+# Contents/MacOS land (../../bin, ../../share/wine, the libraries' @loader_path/../..).
 #
 # Native ARM64 Wine: its loader is already an app (lib/wine/aarch64-unix/wine.app), signed with a provisioning profile
-# that macOS checks, so it cannot be signed again or renamed. That signature covers no Info.plist, and the one compiled
-# into the loader does not say it is a game. target/game-app-arm64 is a stand-in for Wine's folder: hard links to the
-# loader folder, links to the rest, and a copy of wine.app with an Info.plist added. It keeps the bundle identifier the
-# loader is signed with. The installed Wine is not changed, and a copy whose signature is not valid is not used.
+# that macOS checks, so it cannot be signed again or renamed. CrossOver Preview's has no Info.plist file, its signature
+# covers none, and the one compiled into it does not say it is a game. target/game-app-arm64 is then a stand-in for
+# Wine's folder: hard links to the loader folder, links to the rest, and a copy of wine.app with an Info.plist added. It
+# keeps the bundle identifier the loader is signed with. The installed Wine is not changed, and a copy whose signature
+# is not valid is not used. A loader with an Info.plist file (the one fetch-arm64-loader.sh gets, or one signed by
+# build-wine-arm64.sh) cannot be given another: it is started as it is if it names a games category, else refused.
 #
 # The icon is the game's own: the logo its MicrosoftGame.Config names, read from the player's folder at each start, or
 # the image WINMAC_APP_ICON names. It is set as Finder's Get Info window sets one, beside the bundle's Contents, which
@@ -111,7 +113,10 @@ if [ -d "$prefix/lib/wine/aarch64-unix/wine.app" ]; then
     unix="$prefix/lib/wine/aarch64-unix"
     signed="$unix/wine.app"
     if [ -e "$signed/Contents/Info.plist" ]; then
-        echo "game-app.sh: $signed has an Info.plist its signature covers, so the game cannot be marked as one" >&2
+        case "$(plutil -extract LSApplicationCategoryType raw "$signed/Contents/Info.plist" 2>/dev/null)" in
+            public.app-category.*games) printf '%s\n' "$wine"; exit 0 ;;
+        esac
+        echo "game-app.sh: the signature of $signed covers an Info.plist that does not say it is a game" >&2
         exit 1
     fi
     id=$(codesign -dv "$signed" 2>&1 | sed -n 's/^Identifier=//p')
@@ -141,8 +146,7 @@ app="$root/target/$name.app"
 macos="$app/Contents/MacOS"
 mkdir -p "$macos" "$app/Contents/Resources"
 mirror_files "$unix" "$macos"
-link "$prefix/lib/wine/x86_64-windows" "$macos/x86_64-windows"
-link "$unix" "$macos/x86_64-unix"
+link_entries "$prefix/lib/wine" "$macos" ''
 link_entries "$prefix/lib" "$app" ''
 link "$prefix/bin" "$app/bin"
 link "$prefix/share" "$app/share"
