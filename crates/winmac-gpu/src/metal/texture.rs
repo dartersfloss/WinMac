@@ -112,6 +112,13 @@ pub(crate) struct MetalTexture {
     /// In [`VIEWED`], and how many live descriptor-heap slots currently name it.
     listed: AtomicBool,
     live_slots: AtomicUsize,
+    /// Frame when `live_slots` was first observed at `0` during sweep (`0` =
+    /// live or not waiting for detach grace under `WINMAC_TEX_DETACH_GRACE_FRAMES`).
+    dead_since: AtomicU64,
+    /// Set when a live write-watch tracker is detached while `live_slots == 0`
+    /// so CPU writes during the unwatched window are re-verified (and finer
+    /// mips invalidated) when the texture is bound again.
+    detached_unverified: AtomicBool,
     /// Last frame this texture was looked up or bound (`evict_unused` LRU).
     last_used: AtomicU64,
     /// Estimated GPU memory footprint in bytes (for cache budgeting).
@@ -1250,6 +1257,48 @@ pub(crate) fn note_view_made(t: &MetalTexture, level: Option<u32>) {
 /// one whose memory was written or went unwatched since its upload
 /// ([`queue_upload`]). Whether the slot waits for an upload (always false
 /// without the switch).
+/// Opt-in `WINMAC_TEX_REVERIFY_DETACHED=1` (off by default): mark a texture
+/// unverified whenever its write-watch tracker is detached while `live_slots == 0`
+/// so re-binding re-hashes all pages and invalidates clamped finer mips. Pair with
+/// `WINMAC_TEX_DETACH_GRACE_FRAMES` (e.g. `30`) to avoid churn on 1-frame rebuilds.
+fn reverify_detached_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_TEX_REVERIFY_DETACHED");
+        if on {
+            tracing::info!("WINMAC_TEX_REVERIFY_DETACHED=1: re-verifying textures and invalidating fine mips across tracker detach");
+        }
+        on
+    })
+}
+
+/// Opt-in grace window (`WINMAC_TEX_DETACH_GRACE_FRAMES`, default `0`): keep a
+/// `live_slots == 0` texture and its write-watch tracker attached for N frames
+/// before detaching during `upload_viewed` sweep so transient 1-frame descriptor
+/// rebuilds do not churn trackers.
+fn detach_grace_frames() -> u64 {
+    static VAL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("WINMAC_TEX_DETACH_GRACE_FRAMES")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .min(600)
+    })
+}
+
+fn should_detach_dead(dead_since: &AtomicU64, frame: u64, grace: u64) -> bool {
+    if grace == 0 {
+        dead_since.store(0, Ordering::Relaxed);
+        return true;
+    }
+    let stamp = frame.max(1);
+    match dead_since.compare_exchange(0, stamp, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => false,
+        Err(since) => frame.saturating_sub(since) >= grace,
+    }
+}
+
 pub(crate) fn add_slot(t: &Arc<MetalTexture>) -> bool {
     if t.target || t.card {
         return false;
@@ -1258,6 +1307,9 @@ pub(crate) fn add_slot(t: &Arc<MetalTexture>) -> bool {
     if t.last_used.load(Ordering::Relaxed) != f {
         t.last_used.store(f, Ordering::Relaxed);
     }
+    if detach_grace_frames() != 0 {
+        t.dead_since.store(0, Ordering::Relaxed);
+    }
     t.live_slots.fetch_add(1, Ordering::Relaxed);
     if !t.listed.swap(true, Ordering::Relaxed) {
         VIEWED.write().unwrap_or_else(|e| e.into_inner()).push(ViewedEntry::new(t.clone()));
@@ -1265,7 +1317,10 @@ pub(crate) fn add_slot(t: &Arc<MetalTexture>) -> bool {
     if crate::descriptor::metal::late_entries() {
         return queue_upload(t);
     }
-    if !t.tried.load(Ordering::Relaxed) && !t.gpu_written.load(Ordering::Relaxed) {
+    if (!t.tried.load(Ordering::Relaxed) || t.detached_unverified.load(Ordering::Acquire))
+        && !t.gpu_written.load(Ordering::Relaxed)
+    {
+        t.checked.store(u64::MAX, Ordering::Relaxed);
         UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
         HAS_UNTRIED.store(true, Ordering::Release);
     }
@@ -1284,15 +1339,16 @@ pub(crate) fn queue_upload(t: &Arc<MetalTexture>) -> bool {
     }
     let tried = t.tried.load(Ordering::Relaxed);
     let stale = tried
-        && match t.tracked_state.load(Ordering::Acquire) {
-            0 => true,
-            1 => {
-                let bit = t.tracked_bit.load(Ordering::Relaxed);
-                bit == u32::MAX || !crate::watch::clean_bit(Some(bit))
-            }
-            FINAL => t.final_stale(),
-            _ => false,
-        };
+        && (t.detached_unverified.load(Ordering::Acquire)
+            || match t.tracked_state.load(Ordering::Acquire) {
+                0 => true,
+                1 => {
+                    let bit = t.tracked_bit.load(Ordering::Relaxed);
+                    bit == u32::MAX || !crate::watch::clean_bit(Some(bit))
+                }
+                FINAL => t.final_stale(),
+                _ => false,
+            });
     if stale {
         t.checked.store(u64::MAX, Ordering::Relaxed);
     }
@@ -1457,12 +1513,20 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         let mut out = queued;
         let mut detach = Vec::new();
         let mut untracked_indices = Vec::new();
+        let grace = detach_grace_frames();
         let mut i = 0usize;
         while i < viewed.len() {
-            let dead = viewed[i].tex.live_slots.load(Ordering::Relaxed) == 0
-                || viewed[i].tex.gpu_written.load(Ordering::Relaxed);
-            if dead {
+            let gpu_w = viewed[i].tex.gpu_written.load(Ordering::Relaxed);
+            let live0 = viewed[i].tex.live_slots.load(Ordering::Relaxed) == 0;
+            if gpu_w || live0 {
+                if !gpu_w && grace != 0 && !should_detach_dead(&viewed[i].tex.dead_since, frame, grace) {
+                    i += 1;
+                    continue;
+                }
                 let t = viewed.swap_remove(i).tex;
+                if grace != 0 {
+                    t.dead_since.store(0, Ordering::Relaxed);
+                }
                 t.listed.store(false, Ordering::Release);
                 // Re-check in case `add_slot` raced before `listed` cleared.
                 if t.live_slots.load(Ordering::Acquire) > 0 && !t.gpu_written.load(Ordering::Relaxed) {
@@ -1474,9 +1538,14 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
                 }
                 continue;
             }
+            if grace != 0 {
+                viewed[i].tex.dead_since.store(0, Ordering::Relaxed);
+            }
             let e = &viewed[i];
             let t = &e.tex;
-            let tried = t.tried.load(Ordering::Relaxed) && !t.needs_mip_upload.load(Ordering::Acquire);
+            let tried = t.tried.load(Ordering::Relaxed)
+                && !t.needs_mip_upload.load(Ordering::Acquire)
+                && !t.detached_unverified.load(Ordering::Acquire);
             match t.tracked_state.load(Ordering::Relaxed) {
                 0 => {
                     e.bit.store(u32::MAX, Ordering::Relaxed);
@@ -1535,7 +1604,9 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             if t.live_slots.load(Ordering::Relaxed) == 0 || t.gpu_written.load(Ordering::Relaxed) {
                 continue;
             }
-            let tried = t.tried.load(Ordering::Relaxed) && !t.needs_mip_upload.load(Ordering::Acquire);
+            let tried = t.tried.load(Ordering::Relaxed)
+                && !t.needs_mip_upload.load(Ordering::Acquire)
+                && !t.detached_unverified.load(Ordering::Acquire);
             match t.tracked_state.load(Ordering::Relaxed) {
                 0 => out.push(t.clone()),
                 1 => {
@@ -1682,6 +1753,7 @@ fn take_dirty_together(todo: Vec<Arc<MetalTexture>>, frame: u64, work: &mut Vec<
         len: usize,
         tried: bool,
         mip_needed: bool,
+        detached: bool,
     }
     let mut pending: Vec<PendingTracked> = Vec::with_capacity(todo.len());
     // The textures to look at, with what was read of each before its tracker is made.
@@ -1739,6 +1811,7 @@ fn take_dirty_together(todo: Vec<Arc<MetalTexture>>, frame: u64, work: &mut Vec<
         track_together(&eligible);
     }
     for (t, memory, len, tried, mip_needed) in eligible {
+        let detached = t.detached_unverified.load(Ordering::Acquire);
         if t.ensure_tracked() {
             if t.uploading.swap(true, Ordering::Acquire) {
                 if mip_needed {
@@ -1746,10 +1819,10 @@ fn take_dirty_together(todo: Vec<Arc<MetalTexture>>, frame: u64, work: &mut Vec<
                 }
                 continue;
             }
-            pending.push(PendingTracked { tex: t, memory, len, tried, mip_needed });
+            pending.push(PendingTracked { tex: t, memory, len, tried, mip_needed, detached });
         } else {
             let sum = sampled_sum(memory, len);
-            if tried && !mip_needed && t.sum.load(Ordering::Relaxed) == sum {
+            if tried && !mip_needed && !detached && t.sum.load(Ordering::Relaxed) == sum {
                 continue;
             }
             if t.uploading.swap(true, Ordering::Acquire) {
@@ -1768,7 +1841,7 @@ fn take_dirty_together(todo: Vec<Arc<MetalTexture>>, frame: u64, work: &mut Vec<
     for (idx, item) in pending.iter().enumerate() {
         let g = item.tex.tracked.lock().unwrap_or_else(|e| e.into_inner());
         let keep = match g.as_ref() {
-            Some(tr) => !(item.tried && !item.mip_needed && tr.clean()),
+            Some(tr) => !(item.tried && !item.mip_needed && !item.detached && tr.clean()),
             None => false,
         };
         if keep {
@@ -1793,9 +1866,12 @@ fn take_dirty_together(todo: Vec<Arc<MetalTexture>>, frame: u64, work: &mut Vec<
     };
     let active_indices: Vec<usize> = active.into_iter().map(|(idx, _)| idx).collect();
     let mut slots: Vec<Option<PendingTracked>> = pending.into_iter().map(Some).collect();
-    for (idx, (copy, zero)) in active_indices.into_iter().zip(taken) {
+    for (idx, (mut copy, zero)) in active_indices.into_iter().zip(taken) {
         let Some(item) = slots[idx].take() else { continue };
-        if item.tried && !item.mip_needed && copy.is_empty() && zero.is_empty() {
+        if item.detached {
+            copy = vec![(item.memory, item.memory + item.len)];
+        }
+        if item.tried && !item.mip_needed && !item.detached && copy.is_empty() && zero.is_empty() {
             item.tex.uploading.store(false, Ordering::Release);
             continue;
         }
@@ -2353,6 +2429,8 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, want: Option<u32>, car
         uploading: AtomicBool::new(false),
         listed: AtomicBool::new(false),
         live_slots: AtomicUsize::new(0),
+        dead_since: AtomicU64::new(0),
+        detached_unverified: AtomicBool::new(false),
         last_used: AtomicU64::new(crate::frame::current()),
         est_bytes,
         views: RwLock::new(HashMap::new()),
@@ -3648,6 +3726,8 @@ impl MetalTexture {
                         uploading: AtomicBool::new(false),
                         listed: AtomicBool::new(false),
                         live_slots: AtomicUsize::new(0),
+                        dead_since: AtomicU64::new(0),
+                        detached_unverified: AtomicBool::new(false),
                         last_used: AtomicU64::new(0),
                         est_bytes: 0,
                         views: RwLock::new(HashMap::new()),
@@ -3875,6 +3955,9 @@ impl MetalTexture {
         let taken = g.take();
         if taken.is_some() {
             TRACKERS_TAKEN.fetch_add(1, Ordering::Release);
+            if reverify_detached_on() && !self.target && !self.gpu_written.load(Ordering::Relaxed) {
+                self.detached_unverified.store(true, Ordering::Release);
+            }
         }
         taken
     }
@@ -3970,21 +4053,25 @@ impl MetalTexture {
         {
             self.detach_tracked();
         }
+        let detached = self.detached_unverified.load(Ordering::Acquire);
         let is_tracked = self.ensure_tracked();
         let (copy, zero, sum) = if is_tracked {
             let g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
             let Some(t) = g.as_ref() else { return None };
-            if tried && !mip_needed && t.clean() {
+            if tried && !mip_needed && !detached && t.clean() {
                 return None;
             }
-            let (copy, zero) = t.take_split(memory, memory + len);
-            if tried && !mip_needed && copy.is_empty() && zero.is_empty() {
+            let (mut copy, zero) = t.take_split(memory, memory + len);
+            if detached {
+                copy = vec![(memory, memory + len)];
+            }
+            if tried && !mip_needed && !detached && copy.is_empty() && zero.is_empty() {
                 return None;
             }
             (copy, zero, 0)
         } else {
             let sum = sampled_sum(memory, len);
-            if tried && !mip_needed && self.sum.load(Ordering::Relaxed) == sum {
+            if tried && !mip_needed && !detached && self.sum.load(Ordering::Relaxed) == sum {
                 return None;
             }
             (Vec::new(), Vec::new(), sum)
@@ -4088,6 +4175,7 @@ impl MetalTexture {
                         }
                     }
                 }
+                self.detached_unverified.store(false, Ordering::Release);
                 self.tried.store(true, Ordering::Relaxed);
                 self.uploading.store(false, Ordering::Release);
                 TILED.with(|buf| {
@@ -4098,17 +4186,19 @@ impl MetalTexture {
                 });
                 return;
             }
+            let detached = self.detached_unverified.load(Ordering::Acquire);
             // If `take_split` consumed dirty writes into finer mips (`mip < min_mip`)
-            // while they were clamped out, invalidate their hashes so revealing those
-            // mips later never misses the streamed data.
-            if tried && min_mip > 0 && (!copy.is_empty() || !zero.is_empty()) {
+            // while they were clamped out, or the tracker was detached while unwatched,
+            // invalidate their hashes so revealing those mips later never misses the
+            // streamed data.
+            if tried && min_mip > 0 && (detached || !copy.is_empty() || !zero.is_empty()) {
                 for sub in 0..sub_count {
                     if (sub as u32 % mips) >= min_mip {
                         continue;
                     }
                     let (a, b) = span(sub);
                     let (a0, b0) = (memory + a, memory + b);
-                    if copy.iter().chain(zero).any(|&(f, e)| f < b0 && a0 < e) {
+                    if detached || copy.iter().chain(zero).any(|&(f, e)| f < b0 && a0 < e) {
                         st.hashes[sub] = 0;
                         let p0 = a0 / page;
                         let p1 = b0.div_ceil(page);
@@ -4123,6 +4213,9 @@ impl MetalTexture {
                         }
                     }
                 }
+            }
+            if detached {
+                self.detached_unverified.store(false, Ordering::Release);
             }
             // On re-uploads, hash each touched 64 KiB page slice belonging to this
             // texture first so false-dirty, shared-page and unchanged re-faults
@@ -4273,6 +4366,7 @@ impl MetalTexture {
         } else {
             if sum == 1 && !crate::texture::committed(memory as *const u8, len) {
                 self.sum.store(1, Ordering::Relaxed);
+                self.detached_unverified.store(false, Ordering::Release);
                 self.tried.store(true, Ordering::Relaxed);
                 self.uploading.store(false, Ordering::Release);
                 TILED.with(|buf| {
@@ -4297,6 +4391,7 @@ impl MetalTexture {
                     st.page_hashes[pi] = h;
                 }
             }
+            self.detached_unverified.store(false, Ordering::Release);
             self.tried.store(true, Ordering::Relaxed);
             self.sum.store(sum, Ordering::Relaxed);
             self.uploading.store(false, Ordering::Release);
@@ -4479,6 +4574,7 @@ impl MetalTexture {
                 *slot = tiled_vec;
             }
         });
+        self.detached_unverified.store(false, Ordering::Release);
         self.tried.store(true, Ordering::Relaxed);
         self.sum.store(sum, Ordering::Relaxed);
         self.uploading.store(false, Ordering::Release);
@@ -5069,6 +5165,8 @@ mod tests {
             tracked_state: AtomicU8::new(2),
             tracked_bit: AtomicU32::new(u32::MAX),
             tracked_len: std::sync::atomic::AtomicUsize::new(0),
+            dead_since: AtomicU64::new(0),
+            detached_unverified: AtomicBool::new(false),
             final_gen: AtomicU64::new(0),
             tried: AtomicBool::new(true),
             min_viewed_mip: AtomicU8::new(0),
@@ -5134,5 +5232,31 @@ mod tests {
         }
         drain_depth_twin_pool();
         assert!(DEPTH_TWIN_POOL.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    }
+
+    #[test]
+    fn detach_grace_window_retains_until_expired_and_resets_when_zero() {
+        let dead_since = AtomicU64::new(0);
+        // grace == 0 detaches immediately.
+        assert!(should_detach_dead(&dead_since, 10, 0));
+        assert_eq!(dead_since.load(Ordering::Relaxed), 0);
+
+        // grace == 4 stamps frame 10 and retains through frame 13, detaching at 14.
+        assert!(!should_detach_dead(&dead_since, 10, 4));
+        assert_eq!(dead_since.load(Ordering::Relaxed), 10);
+        assert!(!should_detach_dead(&dead_since, 13, 4));
+        assert!(should_detach_dead(&dead_since, 14, 4));
+
+        // Resetting `dead_since` on re-bind restarts the grace window.
+        dead_since.store(0, Ordering::Relaxed);
+        assert!(!should_detach_dead(&dead_since, 20, 4));
+        assert_eq!(dead_since.load(Ordering::Relaxed), 20);
+    }
+
+    #[test]
+    fn reverify_detached_defaults_off() {
+        if std::env::var_os("WINMAC_TEX_REVERIFY_DETACHED").is_none() {
+            assert!(!reverify_detached_on());
+        }
     }
 }
