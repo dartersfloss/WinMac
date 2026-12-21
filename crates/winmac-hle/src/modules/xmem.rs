@@ -1927,13 +1927,33 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
     let views: Vec<(usize, usize, Slice)> =
         hit.into_iter().filter_map(|at| physical.views.remove(&at).map(|(size, slice)| (at, size, slice))).collect();
     let batch = winmac_gpu::metal_unmap_batch();
-    let batch_wait_serial = if batch {
+    let (batch_wait_serial, batch_drained) = if batch {
         let metal_ranges: Vec<(usize, usize)> =
             views.iter().filter(|(_, _, slice)| slice.section.metal.is_some()).map(|&(at, size, _)| (at, size)).collect();
-        winmac_gpu::metal_memory_unmapping_physical_batch(&metal_ranges)
+        let (serial, drained) = winmac_gpu::metal_memory_unmapping_physical_batch(&metal_ranges);
+        let covered_metal: usize = metal_ranges
+            .iter()
+            .map(|&(at, size)| (at + size).min(end).saturating_sub(at.max(base)))
+            .sum();
+        let extra_drained = if covered_metal < len {
+            winmac_gpu::metal_memory_drain_cpu_writes(base, len)
+        } else {
+            true
+        };
+        (serial, drained && extra_drained)
     } else {
-        None
+        (None, true)
     };
+    if !batch_drained {
+        static WARNED: AtomicUsize = AtomicUsize::new(0);
+        if WARNED.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::warn!(
+                base,
+                len,
+                "xmem: CPU completion write drain timed out during batch unmap; stale writes cancelled"
+            );
+        }
+    }
     let together = winmac_gpu::remaps_together();
     let mut direct_remapped: Vec<(usize, usize)> = Vec::new();
     for (at, size, slice) in views {
@@ -1942,8 +1962,18 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
         {
             let lo = at.max(base);
             let hi = (at + size).min(end);
-            let wait_serial =
-                if batch { batch_wait_serial } else { winmac_gpu::metal_memory_unmapping_physical(at, size) };
+            let wait_serial = if batch {
+                batch_wait_serial
+            } else {
+                let (serial, drained) = winmac_gpu::metal_memory_unmapping_physical(at, size);
+                if !drained {
+                    static WARNED: AtomicUsize = AtomicUsize::new(0);
+                    if WARNED.fetch_add(1, Ordering::Relaxed) < 8 {
+                        tracing::warn!(at, size, "xmem: CPU completion write drain timed out during unmap; stale writes cancelled");
+                    }
+                }
+                serial
+            };
             winmac_gpu::physical_unmapped(at);
             let (counting, mut twice) = (winmac_gpu::physical_counts(), [0; 2]);
             for page in (lo..hi).step_by(PAGE) {
@@ -2025,9 +2055,20 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
             continue;
         }
         let wait_serial = if slice.section.metal.is_some() {
-            if batch { batch_wait_serial } else { winmac_gpu::metal_memory_unmapping_physical(at, size) }
+            if batch {
+                batch_wait_serial
+            } else {
+                let (serial, drained) = winmac_gpu::metal_memory_unmapping_physical(at, size);
+                if !drained {
+                    static WARNED: AtomicUsize = AtomicUsize::new(0);
+                    if WARNED.fetch_add(1, Ordering::Relaxed) < 8 {
+                        tracing::warn!(at, size, "xmem: CPU completion write drain timed out during unmap; stale writes cancelled");
+                    }
+                }
+                serial
+            }
         } else {
-            winmac_gpu::metal_memory_unmapping(at, size);
+            let _ = winmac_gpu::metal_memory_unmapping(at, size);
             None
         };
         winmac_gpu::physical_unmapped(at);
