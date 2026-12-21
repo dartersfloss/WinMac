@@ -1720,11 +1720,12 @@ fn mask_register(p: &Program, flow: &Flow, body: &BTreeSet<usize>) -> Option<Reg
     let mut found = BTreeSet::new();
     for &b in body {
         for and in &p.blocks[b].insts {
-            if and.name() != "v_and_b32" {
-                continue;
-            }
-            let Fields::Valu(valu) = &and.fields else { continue };
-            for o in &valu.src {
+            let src: &[Operand] = match (&and.fields, and.name()) {
+                (Fields::Valu(valu), "v_and_b32") => &valu.src,
+                (Fields::Sop { src, .. }, "s_and_b32") => src,
+                _ => continue,
+            };
+            for o in src {
                 let Operand::Scalar { code, .. } = o else { continue };
                 let Some(&Made::Inst(sb, si)) = and.read(Reg::S(*code)).and_then(|v| flow.made.get(&v)) else { continue };
                 let shift = &p.blocks[sb].insts[si];
@@ -2477,4 +2478,41 @@ fn node_reads(
         }
     }
     Some(fields.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gfx10;
+    use crate::ir::{Block, Exit, Inst};
+
+    #[test]
+    fn mask_register_reads_scalar_s_and_pattern() {
+        // Synthetic `s_lshl_b32 s3, s70, 24; s_and_b32 s3, s48, s3`.
+        let lshl_bytes: Vec<u8> = [0x8F03_9846_u32, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let and_bytes: Vec<u8> = [0x8703_0330_u32, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let lshl_m = gfx10::decode(&lshl_bytes).unwrap().into_iter().next().unwrap();
+        let and_m = gfx10::decode(&and_bytes).unwrap().into_iter().next().unwrap();
+        let lshl = Inst {
+            machine: lshl_m.clone(),
+            fields: lshl_m.fields(false),
+            reads: vec![(Reg::S(70), Value(1))],
+            writes: vec![(Reg::S(3), Value(2))],
+        };
+        let and = Inst {
+            machine: and_m.clone(),
+            fields: and_m.fields(false),
+            reads: vec![(Reg::S(48), Value(3)), (Reg::S(3), Value(2))],
+            writes: vec![(Reg::S(3), Value(4))],
+        };
+        let body: BTreeSet<usize> = [0].into_iter().collect();
+        let p = Program {
+            wave64: false,
+            blocks: vec![Block { offset: 0, preds: Vec::new(), phis: Vec::new(), insts: vec![lshl, and], exit: Exit::End }],
+            inputs: vec![(Reg::S(70), Value(1)), (Reg::S(48), Value(3))],
+            thread_counts: false,
+        };
+        let flow = Flow::of(&p);
+        assert_eq!(mask_register(&p, &flow, &body), Some(Reg::S(70)));
+    }
 }
