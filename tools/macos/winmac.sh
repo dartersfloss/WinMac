@@ -454,11 +454,15 @@ if [ "${1:-}" = run ] && [ "${2:-}" = --execute ] && [ "${WINMAC_GPU:-}" = metal
     esac
 fi
 ensure_windows_build
-# WINMAC_APP=1 runs the title as its own macOS app, target/<WINMAC_APP_NAME>.app
-# (default "WinMac Game"; tools/macos/game-app.sh): its own Dock icon and name,
-# and an app that permission lists and automation tools can name.
-if [ "${WINMAC_APP:-0}" = 1 ]; then
-    WINE=$(sh tools/macos/game-app.sh "$WINE" "${WINMAC_APP_NAME:-WinMac Game}")
+# WINMAC_APP=1 runs the title as its own macOS app (tools/macos/game-app.sh), named by WINMAC_APP_NAME: macOS turns
+# Game Mode on for it in full screen, and permission lists and automation tools can name it.
+if [ "${WINMAC_APP:-0}" = 1 ] && [ "${1:-}" = run ]; then
+    _game=$(printf '%s' "$raw_exe" | sed 's/^[Zz]://' | tr '\\' '/')
+    if _app_wine=$(sh "$ROOT/tools/macos/game-app.sh" "$WINE" "${WINMAC_APP_NAME:-WinMac Game}" "${_game%/*}"); then
+        WINE="$_app_wine"
+    else
+        echo "winmac.sh: could not make the game's own app (WINMAC_APP=1); it runs from plain Wine, without Game Mode" >&2
+    fi
 fi
 set --  "$WINE" "$target_dir/$TARGET/release/winmac.exe" "$@"
 if [ "${WINMAC_METAL:-0}" = 1 ]; then
