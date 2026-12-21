@@ -409,7 +409,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         int blit_untracked = 0;
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
         int compute_wrote_since_enc = 0, ind_c_saw_barrier = 0;
-        int render_bar_pending = 0, pass_waited_all_render = 0;
+        int pass_waited_all_render = 0;
         u64 r_draws = 0;
         int rt_ind_count = 0, blas_cb_count = 0;
         u64 acc_dst[256], acc_src[256];
@@ -500,6 +500,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         ce4 = nil; \
         mtl4_rfence_armed = 0; \
         mtl4_last_was_render = 0; \
+        mtl4_render_bar_pending = 0; \
         if (gt4_heap && gt_cur) { \
             [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n + 1)]; \
             gt_n++; gt_cur = NULL; \
@@ -531,7 +532,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             mtl4_need_queue_bar = 0; \
         } \
         ce4_stages_dirty = 0; ce4_bar_disp = 0; ce4_bar_blit = 0; ce4_bar_accel = 0; \
-        ce4_vis_disp = 0; ce4_vis_blit = 0; ce4_vis_accel = 0; render_bar_pending = 0; M4_BLIT_RESET(); \
+        ce4_vis_disp = 0; ce4_vis_blit = 0; ce4_vis_accel = 0; mtl4_render_bar_pending = 0; M4_BLIT_RESET(); \
     } \
 } while (0)
 #define M4_PREP_DISPATCH() do { \
@@ -808,7 +809,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     } else if (profile_cpu) {
                         atomic_fetch_add(&bar_skipped, 1);
                     }
-                    if ((bflags & 8ULL) && (bflags & 128ULL)) render_bar_pending = 1;
+                    if ((bflags & 8ULL) && (bflags & 128ULL)) mtl4_render_bar_pending = 1;
                 } else if (r4) {
                     if (((bflags & 8ULL) && (bflags & 128ULL)) && render_dirty && r_draws > 0) {
                         // Metal 4 TBDR forbids intra-pass fragment barriers; split the render pass.
@@ -820,7 +821,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         }
                         if (peek >= a->words || (w[peek] & 0xffff) == K_END_PASS || (w[peek] & 0xffff) == K_PASS) {
                             M4_END_R4();
-                            render_bar_pending = 1;
+                            mtl4_render_bar_pending = 1;
                         } else if (cur_begin) {
                             const u64 *saved_begin = cur_begin;
                             u64 saved_pw = pass_w, saved_ph = pass_h;
@@ -893,7 +894,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         pass_waited_all_render = 1;
                     }
                 } else {
-                    if ((bflags & 8ULL) && (bflags & 128ULL)) render_bar_pending = 1;
+                    if ((bflags & 8ULL) && (bflags & 128ULL)) mtl4_render_bar_pending = 1;
                 }
                 break;
             }
@@ -1602,7 +1603,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (!r4) { ok = 0; break; }
                 M4_RESET_R();
                 [r4 waitForFence:mtl4_fence beforeEncoderStages:M4_ALL_RENDER];
-                if (tbdr_pipe && mtl4_last_was_render && mtl4_rfence_armed && !render_bar_pending) {
+                if (tbdr_pipe && mtl4_last_was_render && mtl4_rfence_armed && !mtl4_render_bar_pending) {
                     // TBDR fragment-only wait on prior render pass; vertex/mesh/object still wait on mtl4_fence.
                     [r4 waitForFence:mtl4_rfence beforeEncoderStages:MTLStageFragment];
                     pass_waited_all_render = 0;
@@ -1610,7 +1611,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     if (mtl4_rfence_armed) [r4 waitForFence:mtl4_rfence beforeEncoderStages:M4_ALL_RENDER];
                     pass_waited_all_render = 1;
                 }
-                render_bar_pending = 0;
+                mtl4_render_bar_pending = 0;
                 if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) {
                     [r4 barrierAfterQueueStages:MTLStageAll beforeStages:M4_ALL_RENDER
                               visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
@@ -1901,6 +1902,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 [renc endEncoding];
                 mtl4_rfence_armed = 0;
                 mtl4_last_was_render = 0;
+                mtl4_render_bar_pending = 0;
                 break;
             }
             case K_CLEAR_RECT: {
@@ -1945,6 +1947,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     [renc endEncoding];
                     mtl4_rfence_armed = 0;
                     mtl4_last_was_render = 0;
+                    mtl4_render_bar_pending = 0;
                 }
                 break;
             }
@@ -2868,6 +2871,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 mtl4_need_queue_bar = 1;
                                 mtl4_rfence_armed = 0;
                                 mtl4_last_was_render = 0;
+                                mtl4_render_bar_pending = 0;
                                 id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
                                 if (fp) {
                                     struct mfx_finish_args fa = { out_w, out_h, use_sharp, 0.0f };
@@ -3196,6 +3200,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 mtl4_need_queue_bar = 1;
                                 mtl4_rfence_armed = 0;
                                 mtl4_last_was_render = 0;
+                                mtl4_render_bar_pending = 0;
                                 id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
                                 if (fp) {
                                     struct mfx_finish_args fa = { out_w, out_h, use_sharp, 0.0f };
