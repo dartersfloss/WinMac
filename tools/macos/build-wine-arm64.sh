@@ -271,9 +271,6 @@ if [[ -n $SIGNED_LOADER_APP ]]; then
 elif [[ -d $WINE_APP ]]; then
     chmod u+w "$WINE_APP/Contents/Info.plist"
     /usr/bin/plutil -replace CFBundleIdentifier -string "$WINE_BUNDLE_ID" "$WINE_APP/Contents/Info.plist"
-    # Declare macOS Game Mode eligibility on locally signed wine.app builds.
-    /usr/bin/plutil -replace LSApplicationCategoryType -string "public.app-category.games" "$WINE_APP/Contents/Info.plist"
-    /usr/bin/plutil -replace LSSupportsGameMode -bool true "$WINE_APP/Contents/Info.plist"
     cp "$WINE_PROVISIONING_PROFILE" "$WINE_APP/Contents/embedded.provisionprofile"
     codesign --force --sign "$WINE_SIGNING_IDENTITY" \
         --entitlements "$SRC/loader/wine_arm64_entitlements.plist" \

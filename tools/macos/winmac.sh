@@ -461,9 +461,4 @@ if [ "${WINMAC_METAL:-0}" = 1 ]; then
     rm -f "$WINMAC_METAL_BOX" "${WINMAC_METAL_BOX%.txt}.claimed"
     set -- /usr/bin/env DYLD_INSERT_LIBRARIES="$target_dir/x86_64-apple-darwin/release/libwinmac_metal_host.dylib" "$@"
 fi
-# Warn only when a system-wide override keeps macOS from enabling Game Mode automatically.
-if [ "$WINE_IS_ARM64" = 1 ] && game_mode=$(xcrun gamepolicyctl game-mode status 2>/dev/null) \
-    && ! printf '%s\n' "$game_mode" | grep -qi 'policy is currently automatic'; then
-    echo "Game Mode is not automatic on this Mac; to let macOS decide: xcrun gamepolicyctl game-mode set auto" >&2
-fi
 exec "$@"
