@@ -321,8 +321,8 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
     fi
 fi
 
-# Save the raw POSIX exe path (for native ARM64 prewarm) before Wine Z:\ rewriting.
-raw_exe="${3:-}"
+# The executable's macOS path, for native ARM64 prewarm and the game's own app (WINMAC_APP=1), before Wine Z:\ rewriting.
+raw_exe=$(printf '%s' "${3:-}" | sed 's/^[Zz]://' | tr '\\' '/')
 # A macOS path is turned into the Wine one (Z: is the Mac's /): the title profile
 # (WINMAC_TITLE_PROFILE), and any argument that names an existing file or folder.
 case "${WINMAC_TITLE_PROFILE:-}" in /*) WINMAC_TITLE_PROFILE="Z:$(printf '%s' "$WINMAC_TITLE_PROFILE" | tr '/' '\\')"; export WINMAC_TITLE_PROFILE ;; esac
@@ -405,8 +405,7 @@ if [ "${1:-}" = run ] && [ "${2:-}" = --execute ] && [ "${WINMAC_GPU:-}" = metal
             case "$jobs" in ''|*[!0-9]*|0*) echo "Expected positive WINMAC_PREWARM_JOBS" >&2; exit 2 ;; esac
             pack=$(printf '%s' "$3" | tr '\\' '/')
             pack="${pack%/*}/shaders.rpf"
-            native_pack=$(printf '%s' "$raw_exe" | sed 's/^[Zz]://' | tr '\\' '/')
-            native_pack="${native_pack%/*}/shaders.rpf"
+            native_pack="${raw_exe%/*}/shaders.rpf"
             if [ "$mode" = recent ] || [ "$mode" = pipelines ] || [ "$mode" = full ]; then
                 if [ -n "${WINMAC_METAL_NO_CACHE+x}" ] || [ "${WINMAC_METAL_CACHE:-}" = 0 ]; then
                     echo "Metal pipeline preparation requires Metal caching" >&2
@@ -454,6 +453,15 @@ if [ "${1:-}" = run ] && [ "${2:-}" = --execute ] && [ "${WINMAC_GPU:-}" = metal
     esac
 fi
 ensure_windows_build
+# WINMAC_APP=1 runs the title as its own macOS app (tools/macos/game-app.sh), named by WINMAC_APP_NAME: macOS turns
+# Game Mode on for it in full screen, and permission lists and automation tools can name it.
+if [ "${WINMAC_APP:-0}" = 1 ] && [ "${1:-}" = run ]; then
+    if _app_wine=$(sh "$ROOT/tools/macos/game-app.sh" "$WINE" "${WINMAC_APP_NAME:-WinMac Game}" "${raw_exe%/*}"); then
+        WINE="$_app_wine"
+    else
+        echo "winmac.sh: could not make the game's own app (WINMAC_APP=1); it runs from plain Wine, without Game Mode" >&2
+    fi
+fi
 set --  "$WINE" "$target_dir/$TARGET/release/winmac.exe" "$@"
 if [ "${WINMAC_METAL:-0}" = 1 ]; then
     cargo build --quiet --release -p winmac-metal-host --target x86_64-apple-darwin
