@@ -1675,20 +1675,24 @@ static id<MTLRenderPipelineState> mtl4_build_render_pipeline_dedup(
         (a)->colors, (a)->samples, (a)->alpha_to_coverage != 0, \
         (e0), (e1), (e2), (inp_ptr), (inp_bytes))
 
-static void mtl4_unspecialize_colors(MTL4RenderPipelineColorAttachmentDescriptorArray *ca, const u64 colors[8]) API_AVAILABLE(macos(26.0))
+static void mtl4_unspecialize_colors(
+    MTL4RenderPipelineColorAttachmentDescriptorArray *ca,
+    const u64 colors[8], int unspec_blend) API_AVAILABLE(macos(26.0))
 {
     for (int i = 0; i < 8; i++) {
         if (!colors[i]) continue;
         MTL4RenderPipelineColorAttachmentDescriptor *c = ca[i];
         c.pixelFormat = MTLPixelFormatUnspecialized;
-        c.blendingState = MTL4BlendStateUnspecialized;
-        c.sourceRGBBlendFactor = MTLBlendFactorUnspecialized;
-        c.destinationRGBBlendFactor = MTLBlendFactorUnspecialized;
-        c.rgbBlendOperation = MTLBlendOperationUnspecialized;
-        c.sourceAlphaBlendFactor = MTLBlendFactorUnspecialized;
-        c.destinationAlphaBlendFactor = MTLBlendFactorUnspecialized;
-        c.alphaBlendOperation = MTLBlendOperationUnspecialized;
-        c.writeMask = MTLColorWriteMaskUnspecialized;
+        if (unspec_blend) {
+            c.blendingState = MTL4BlendStateUnspecialized;
+            c.sourceRGBBlendFactor = MTLBlendFactorUnspecialized;
+            c.destinationRGBBlendFactor = MTLBlendFactorUnspecialized;
+            c.rgbBlendOperation = MTLBlendOperationUnspecialized;
+            c.sourceAlphaBlendFactor = MTLBlendFactorUnspecialized;
+            c.destinationAlphaBlendFactor = MTLBlendFactorUnspecialized;
+            c.alphaBlendOperation = MTLBlendOperationUnspecialized;
+            c.writeMask = MTLColorWriteMaskUnspecialized;
+        }
     }
 }
 
@@ -1697,6 +1701,11 @@ static id<MTLRenderPipelineState> mtl4_build_render_pipeline_flex(
     NSData *base_key, const u64 colors[8], int dual, NSError **out_err) API_AVAILABLE(macos(26.0))
 {
     if (!mtl4_flex_pso_on() || dual || !base_key) {
+        return mtl4_build_render_pipeline(archive_kind, label, d4, out_err);
+    }
+    int is_render = [d4 isKindOfClass:[MTL4RenderPipelineDescriptor class]];
+    int is_mesh = !is_render && [d4 isKindOfClass:[MTL4MeshRenderPipelineDescriptor class]];
+    if (!is_render && !is_mesh) {
         return mtl4_build_render_pipeline(archive_kind, label, d4, out_err);
     }
     int has_color = 0;
@@ -1712,6 +1721,30 @@ static id<MTLRenderPipelineState> mtl4_build_render_pipeline_flex(
             return hit;
         }
     }
+    // On Apple family 9 (macOS 27.2.1), unspecializing blend/writeMask on
+    // MTL4MeshRenderPipelineDescriptor triggers IOGPU error 11 (invalid command)
+    // on MRT draws with writeMask=0. Keep blend/writeMask concrete for mesh/object
+    // pipelines (only unspecialize pixelFormat) and key the base on blend state.
+    int unspec_blend = is_render;
+    if (!unspec_blend) {
+        NSMutableData *mk = [NSMutableData dataWithData:base_key];
+        MTL4RenderPipelineColorAttachmentDescriptorArray *ca =
+            ((MTL4MeshRenderPipelineDescriptor *)d4).colorAttachments;
+        u64 bstate[8 * 8] = {0};
+        for (int i = 0; i < 8; i++) {
+            if (!colors[i]) continue;
+            bstate[i * 8 + 0] = (u64)ca[i].blendingState;
+            bstate[i * 8 + 1] = (u64)ca[i].sourceRGBBlendFactor;
+            bstate[i * 8 + 2] = (u64)ca[i].destinationRGBBlendFactor;
+            bstate[i * 8 + 3] = (u64)ca[i].rgbBlendOperation;
+            bstate[i * 8 + 4] = (u64)ca[i].sourceAlphaBlendFactor;
+            bstate[i * 8 + 5] = (u64)ca[i].destinationAlphaBlendFactor;
+            bstate[i * 8 + 6] = (u64)ca[i].alphaBlendOperation;
+            bstate[i * 8 + 7] = (u64)ca[i].writeMask;
+        }
+        [mk appendBytes:bstate length:sizeof(bstate)];
+        base_key = mk;
+    }
     id<MTLRenderPipelineState> basePso = nil;
     os_unfair_lock_lock(&mtl4_flex_lock);
     if (mtl4_flex_bases) basePso = mtl4_flex_bases[base_key];
@@ -1720,13 +1753,10 @@ static id<MTLRenderPipelineState> mtl4_build_render_pipeline_flex(
         atomic_fetch_add_explicit(&mtl4_flex_base_hits, 1, memory_order_relaxed);
     } else {
         MTL4PipelineDescriptor *baseD = [d4 copy];
-        if ([baseD isKindOfClass:[MTL4RenderPipelineDescriptor class]]) {
-            mtl4_unspecialize_colors(((MTL4RenderPipelineDescriptor *)baseD).colorAttachments, colors);
-        } else if ([baseD isKindOfClass:[MTL4MeshRenderPipelineDescriptor class]]) {
-            mtl4_unspecialize_colors(((MTL4MeshRenderPipelineDescriptor *)baseD).colorAttachments, colors);
-        } else {
-            return mtl4_build_render_pipeline(archive_kind, label, d4, out_err);
-        }
+        MTL4RenderPipelineColorAttachmentDescriptorArray *bca = is_render
+            ? ((MTL4RenderPipelineDescriptor *)baseD).colorAttachments
+            : ((MTL4MeshRenderPipelineDescriptor *)baseD).colorAttachments;
+        mtl4_unspecialize_colors(bca, colors, unspec_blend);
         NSError *base_err = nil;
         basePso = mtl4_build_render_pipeline(archive_kind, label, baseD, &base_err);
         if (basePso) {
