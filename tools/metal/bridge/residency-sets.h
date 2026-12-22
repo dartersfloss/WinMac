@@ -57,12 +57,12 @@ static void res_bucket_drain_locked(struct res_bucket *b)
     os_unfair_lock_lock(&b->pend_lock);
     adds = b->pend_add;
     removes = b->pend_remove;
+    if (adds.count || removes.count) atomic_store_explicit(&b->dirty, 1, memory_order_release);
     b->pend_add = nil;
     b->pend_remove = nil;
     os_unfair_lock_unlock(&b->pend_lock);
     residency_batch_remove(b->set, removes);
     residency_batch_add(b->set, adds);
-    if (adds.count || removes.count) atomic_store_explicit(&b->dirty, 1, memory_order_release);
     if (commit_lines_on()) {
         drained_adds += adds.count;
         drained_removes += removes.count;
