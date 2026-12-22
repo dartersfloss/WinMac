@@ -598,28 +598,17 @@ fn live_compile_qos_on() -> bool {
 /// One-way latch predicate for entering live compile throttling: once initial
 /// loading has settled (`frame >= LIVE_QOS_FRAME` and `waiting <= 2`), stays
 /// latched through subsequent streaming bursts.
-fn should_enter_live_throttle(
-    live_budget: bool,
-    already_live: bool,
-    frame: u64,
-    waiting: u64,
-) -> bool {
-    live_budget && (already_live || (frame >= LIVE_QOS_FRAME && waiting <= 2))
+fn should_enter_live_throttle(already_live: bool, frame: u64, waiting: u64) -> bool {
+    already_live || (frame >= LIVE_QOS_FRAME && waiting <= 2)
 }
 
 static LIVE_THROTTLE: AtomicBool = AtomicBool::new(false);
 
 fn live_throttle_active(frame: u64, waiting: u64) -> bool {
-    // Skip slot capping and worker demotion when WINMAC_LIVE_BUDGET=0 so
-    // synchronous live waits cannot queue behind throttled workers.
-    let live_budget = live_budget_on();
-    if !live_budget {
-        return false;
-    }
     if LIVE_THROTTLE.load(Ordering::Relaxed) {
         return true;
     }
-    if should_enter_live_throttle(live_budget, false, frame, waiting) {
+    if should_enter_live_throttle(false, frame, waiting) {
         if !LIVE_THROTTLE.swap(true, Ordering::Relaxed) {
             tracing::info!(
                 frame,
@@ -772,9 +761,10 @@ fn work(kind: usize) {
                 && live_throttle_active(crate::frame::current(), WAITING.load(Ordering::Relaxed))
             {
                 if live_compile_qos_on() && !qos_lowered {
-                    let (ok, qos_rc, rt_kr) =
-                        crate::metal::bridge::set_current_thread_qos(QOS_CLASS_UTILITY);
-                    tracing::debug!(ok, qos_rc, rt_kr, "lowered pipeline worker priority");
+                    let ok = crate::metal::bridge::set_current_thread_qos(QOS_CLASS_UTILITY);
+                    if !ok {
+                        tracing::debug!("failed to lower pipeline worker to QOS_CLASS_UTILITY");
+                    }
                     qos_lowered = true;
                 }
                 live_sem().map(LiveSem::acquire)
@@ -941,16 +931,13 @@ mod tests {
 
     #[test]
     fn live_throttle_latches_once_after_load_and_stays_latched_on_bursts() {
-        assert!(!should_enter_live_throttle(true, false, 0, 0));
-        assert!(!should_enter_live_throttle(true, false, LIVE_QOS_FRAME - 1, 0));
-        assert!(!should_enter_live_throttle(true, false, LIVE_QOS_FRAME, 3));
-        assert!(should_enter_live_throttle(true, false, LIVE_QOS_FRAME, 2));
-        assert!(should_enter_live_throttle(true, false, LIVE_QOS_FRAME + 50, 0));
+        assert!(!should_enter_live_throttle(false, 0, 0));
+        assert!(!should_enter_live_throttle(false, LIVE_QOS_FRAME - 1, 0));
+        assert!(!should_enter_live_throttle(false, LIVE_QOS_FRAME, 3));
+        assert!(should_enter_live_throttle(false, LIVE_QOS_FRAME, 2));
+        assert!(should_enter_live_throttle(false, LIVE_QOS_FRAME + 50, 0));
         // Once latched, streaming bursts with a large queue do not unlatch it.
-        assert!(should_enter_live_throttle(true, true, LIVE_QOS_FRAME + 100, 500));
-        // Disabled whenever WINMAC_LIVE_BUDGET=0 to avoid throttling synchronous waits.
-        assert!(!should_enter_live_throttle(false, false, LIVE_QOS_FRAME, 0));
-        assert!(!should_enter_live_throttle(false, true, LIVE_QOS_FRAME + 100, 0));
+        assert!(should_enter_live_throttle(true, LIVE_QOS_FRAME + 100, 500));
     }
 
     #[test]
