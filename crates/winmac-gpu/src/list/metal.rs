@@ -1097,9 +1097,17 @@ impl Recording {
         let (shader, visibility) = &p.stages[stage];
         let Some(translated) = shader.translated() else { return false };
         let t = &translated.host;
-        // `WINMAC_METAL_RT=only`: a program that walks the console's structures, with no replacement taken (a
-        // replacement that traces declares its structure slots), has nothing to walk: dropped and counted.
-        if compute && crate::mac_switches::metal_rt_only() && walks_cached(&shader.hash) && !t.root_srvs.iter().any(|s| crate::shader_replace::structure_view(t, *s).is_some()) {
+        // `WINMAC_METAL_RT=only`: a program that walks the console's structures, with no replacement or
+        // translated host ray query (table-bound structure slot or bindless heap query), has nothing to
+        // walk: dropped and counted.
+        let has_table_structure = t.root_srvs.iter().any(|s| crate::shader_replace::structure_view(t, *s).is_some());
+        if drop_unreplaced_walk(
+            compute,
+            crate::mac_switches::metal_rt_only(),
+            walks_cached(&shader.hash),
+            has_table_structure,
+            p.heap_ray_queries,
+        ) {
             crate::metal::rt::walk_dropped(&shader.hash);
             return false;
         }
@@ -2565,6 +2573,19 @@ fn view_bytes_of(hash: &str) -> Option<(u8, u64)> {
         })
         .as_ref()?;
     (asked == hash && BINDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 128 == 127).then_some((*slot, *offset))
+}
+
+/// `WINMAC_METAL_RT=only`: drop a compute dispatch that walks the console's structures
+/// when it took neither a table-bound structure view nor a bindless heap ray query.
+#[inline]
+fn drop_unreplaced_walk(
+    compute: bool,
+    rt_only: bool,
+    walks: bool,
+    has_table_structure: bool,
+    heap_ray_queries: bool,
+) -> bool {
+    compute && rt_only && walks && !heap_ray_queries && !has_table_structure
 }
 
 /// [`crate::shader_replace::walks`], kept by hash.
@@ -4988,6 +5009,17 @@ mod tests {
     use super::*;
     use super::super::CopyLocation;
     use crate::resource::{PlacedFootprint, buffer_bytes, test_buffer, test_texture, texture_memory};
+
+    #[test]
+    fn rt_only_keeps_heap_ray_query_walks_and_drops_unreplaced_walks() {
+        assert!(drop_unreplaced_walk(true, true, true, false, false));
+        assert!(!drop_unreplaced_walk(true, true, true, false, true));
+        assert!(!drop_unreplaced_walk(true, true, true, true, false));
+        assert!(!drop_unreplaced_walk(true, true, true, true, true));
+        assert!(!drop_unreplaced_walk(false, true, true, false, false));
+        assert!(!drop_unreplaced_walk(true, false, true, false, false));
+        assert!(!drop_unreplaced_walk(true, true, false, false, false));
+    }
 
     #[test]
     fn stage_constants_keep_offsets_and_clear_reused_words() {
