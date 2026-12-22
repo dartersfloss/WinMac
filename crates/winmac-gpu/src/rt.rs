@@ -414,7 +414,7 @@ pub(crate) fn job(dest: u64, inputs: u64) -> Result<Job, Refusal> {
 
 /// The jobs of `count` descriptions `step` bytes apart at `descs`: a destination at +0, the
 /// inputs at +8. A refused one is counted and ends the structure at its destination.
-fn jobs(count: u32, descs: *const u8, step: u64) -> Vec<Job> {
+fn jobs(list: usize, count: u32, descs: *const u8, step: u64) -> Vec<Job> {
     let mut jobs = Vec::new();
     for i in 0..u64::from(count.min(4096)) {
         let d = descs as u64 + i * step;
@@ -431,6 +431,9 @@ fn jobs(count: u32, descs: *const u8, step: u64) -> Vec<Job> {
             }
             Err(r) => {
                 r.count();
+                if crate::mac_switches::metal_rt_coalesce_calls() {
+                    crate::list::metal::flush_rt(list as crate::object::This);
+                }
                 crate::metal::rt::ended(dest);
             }
         }
@@ -444,7 +447,7 @@ fn jobs(count: u32, descs: *const u8, step: u64) -> Vec<Job> {
 /// the order of the call, on the list the title names.
 pub(crate) fn built(list: usize, n: u32, descs: *const u8) {
     count_call(C_CALL_BUILDS);
-    let mut jobs = jobs(n, descs, 80);
+    let mut jobs = jobs(list, n, descs, 80);
     // `WINMAC_METAL_RT=only`: the DLL does not answer the title's asks for a compacted size; the layer does,
     // for every description of the call, built or not: (the structure's name, where the answer goes).
     let asks: Vec<(u64, u64)> = if crate::mac_switches::metal_rt_only() {
@@ -475,7 +478,7 @@ pub(crate) fn built(list: usize, n: u32, descs: *const u8) {
 /// source).
 pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8) {
     count_call(C_CALL_REHYDRATES);
-    let mut jobs = jobs(count, descs, 48);
+    let mut jobs = jobs(list, count, descs, 48);
     for job in &mut jobs {
         job.flags &= !0x20;
     }

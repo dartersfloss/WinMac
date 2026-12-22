@@ -1017,6 +1017,18 @@ pub(crate) fn metal_rt_skip_static_tlas() -> bool {
     )
 }
 
+/// mac, `WINMAC_METAL_RT_COALESCE_CALLS=1` (off unless set; needs [`metal_rt`]): coalesces
+/// consecutive ray-structure build or rehydrate calls on a command list into one batch
+/// before the next GPU command, sync, wait, copy, or close.
+pub(crate) fn metal_rt_coalesce_calls() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    metal_rt_and(
+        &ON,
+        "WINMAC_METAL_RT_COALESCE_CALLS",
+        "consecutive ray-structure build or rehydrate calls on a command list are coalesced into one batch",
+    )
+}
+
 /// mac, `WINMAC_METAL_RT_VIEW=1` (off unless set; needs [`metal_rt`]): a map traced
 /// straight down through the scene's Metal top level (the one with the most instances that
 /// name a built bottom level) is drawn in a corner of the picture

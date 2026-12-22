@@ -755,9 +755,48 @@ pub(crate) fn released(at: usize, len: usize) {
     FREED[4].fetch_add(ended, Ordering::Relaxed);
 }
 
+/// Consecutive build or rehydrate calls coalesced on one command list under
+/// `WINMAC_METAL_RT_COALESCE_CALLS=1`.
+#[derive(Default)]
+pub(crate) struct PendingRtBatch {
+    jobs: Vec<Job>,
+    asks: Vec<(u64, u64)>,
+    rehydrate: bool,
+    calls: u64,
+}
+
+impl PendingRtBatch {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.jobs.is_empty() && self.asks.is_empty()
+    }
+
+    pub(crate) fn mode_differs(&self, rehydrate: bool) -> bool {
+        !self.is_empty() && self.rehydrate != rehydrate
+    }
+
+    pub(crate) fn push(&mut self, jobs: Vec<Job>, rehydrate: bool, asks: Vec<(u64, u64)>) {
+        if self.is_empty() {
+            self.rehydrate = rehydrate;
+        }
+        self.jobs.extend(jobs);
+        self.asks.extend(asks);
+        self.calls += 1;
+    }
+
+    pub(crate) fn take(&mut self) -> Self {
+        std::mem::take(self)
+    }
+}
+
+/// `[calls_merged, flushes]` recorded under `WINMAC_METAL_RT_COALESCE_CALLS=1`.
+static COALESCED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// The title copied the structure named `source` to `dest`: both name one Metal structure
 /// from here on, until either is built at again.
 pub(crate) fn copied(list: usize, dest: u64, source: u64, compact: bool) {
+    if crate::mac_switches::metal_rt_coalesce_calls() {
+        crate::list::metal::flush_rt(list as crate::object::This);
+    }
     // Stage 3 (`WINMAC_METAL_RT_COPY`): a bottom level's copy is a structure of its own.
     if copy_on()
         && let Some(m) = super::metal()
@@ -1393,8 +1432,23 @@ fn place(
 /// stands in the list. `rehydrate`: the jobs are a rehydrate call's.
 /// `asks` (`WINMAC_METAL_RT=only`): the title's asks for a compacted size, (the structure's name,
 /// The title address of the qword to answer).
+pub(crate) fn flush_batch(m: &Metal, stream: &mut Stream, batch: PendingRtBatch) -> (Vec<Kept>, Vec<u64>) {
+    COALESCED[0].fetch_add(batch.calls, Ordering::Relaxed);
+    COALESCED[1].fetch_add(1, Ordering::Relaxed);
+    let mut kept = record_jobs(m, stream, batch.jobs, batch.rehydrate);
+    let mut written = Vec::new();
+    kept.extend(answer(stream, &batch.asks, &mut written));
+    (kept, written)
+}
+
 pub(crate) fn record(list: usize, jobs: Vec<Job>, rehydrate: bool, asks: Vec<(u64, u64)>) {
     if jobs.is_empty() && asks.is_empty() {
+        return;
+    }
+    if crate::mac_switches::metal_rt_coalesce_calls() {
+        if !crate::list::metal::enqueue_rt(list as crate::object::This, jobs, rehydrate, asks) {
+            count(C_NO_LIST, 1);
+        }
         return;
     }
     let Some(m) = super::metal() else { return };
@@ -2461,6 +2515,13 @@ pub(crate) fn tick() {
     if crate::mac_switches::metal_rt_skip_static_tlas() {
         tracing::info!("metal rt: static top-level skips (WINMAC_METAL_RT_SKIP_STATIC_TLAS): {}", TLAS_SKIPS.load(Ordering::Relaxed));
     }
+    if crate::mac_switches::metal_rt_coalesce_calls() {
+        tracing::info!(
+            "metal rt: coalesced calls (WINMAC_METAL_RT_COALESCE_CALLS): {} calls merged into {} flushes",
+            COALESCED[0].load(Ordering::Relaxed),
+            COALESCED[1].load(Ordering::Relaxed)
+        );
+    }
     let pre: [u64; 3] = std::array::from_fn(|i| crate::rt::PREBUILT[i].load(Ordering::Relaxed));
     if crate::mac_switches::metal_rt_only() {
         let a: [u64; 3] = std::array::from_fn(|i| ASKS[i].load(Ordering::Relaxed));
@@ -2877,5 +2938,34 @@ mod tests {
         assert_eq!(runs.by_offset.len(), 1);
         assert_eq!(runs.by_size.len(), 1);
         assert_eq!(runs.by_offset.get(&0), Some(&total));
+    }
+
+    fn dummy_job(dest: u64) -> Job {
+        Job { dest, top: false, flags: 0, count: 0, geometries: Vec::new(), instances: Vec::new() }
+    }
+
+    #[test]
+    fn pending_rt_batch_merges_detects_mode_switch_and_takes() {
+        let mut batch = PendingRtBatch::default();
+        assert!(batch.is_empty());
+        assert!(!batch.mode_differs(false));
+        assert!(!batch.mode_differs(true));
+
+        batch.push(vec![dummy_job(0x1000)], false, vec![(0x1000, 0x2000)]);
+        assert!(!batch.is_empty());
+        assert!(!batch.mode_differs(false));
+        assert!(batch.mode_differs(true));
+
+        batch.push(vec![dummy_job(0x3000), dummy_job(0x4000)], false, Vec::new());
+        assert_eq!(batch.jobs.len(), 3);
+        assert_eq!(batch.asks.len(), 1);
+        assert_eq!(batch.calls, 2);
+        assert!(!batch.rehydrate);
+
+        let taken = batch.take();
+        assert!(batch.is_empty());
+        assert_eq!(batch.calls, 0);
+        assert_eq!(taken.jobs.len(), 3);
+        assert_eq!(taken.calls, 2);
     }
 }
