@@ -1004,6 +1004,19 @@ pub(crate) fn metal_rt_ordered() -> bool {
     metal_rt_and(&ON, "WINMAC_METAL_RT_ORDERED", "a top level's contributions and instance array are written on the list beside its build")
 }
 
+/// mac, `WINMAC_METAL_RT_SKIP_STATIC_TLAS=1` (off unless set; needs [`metal_rt`]): skips
+/// rebuilding a top-level acceleration structure when its usage, instance descriptions,
+/// resolved bottom-level handles/epochs, and positions-pool offsets are identical to the
+/// structure already standing at its destination. Ignored when `WINMAC_METAL_RT_VIEW=1`.
+pub(crate) fn metal_rt_skip_static_tlas() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    metal_rt_and(
+        &ON,
+        "WINMAC_METAL_RT_SKIP_STATIC_TLAS",
+        "a top-level build whose instances and referenced bottom levels are unchanged reuses its standing structure",
+    )
+}
+
 /// mac, `WINMAC_METAL_RT_VIEW=1` (off unless set; needs [`metal_rt`]): a map traced
 /// straight down through the scene's Metal top level (the one with the most instances that
 /// name a built bottom level) is drawn in a corner of the picture
