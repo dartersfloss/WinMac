@@ -1,5 +1,5 @@
-//! DirectStorage RFC 1950 zlib inflation using `zlib-rs` + SIMD Adler-32 by
-//! default (`WINMAC_DSTORAGE_ZLIB=0` or `miniz` falls back to `miniz_oxide`).
+//! DirectStorage RFC 1950 zlib inflation backed by vendored `libdeflate` by default,
+//! with `zlib-rs` + SIMD Adler-32 and `miniz_oxide` fallbacks via `WINMAC_DSTORAGE_ZLIB`.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::cell::RefCell;
@@ -8,35 +8,73 @@ use std::sync::OnceLock;
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
 const INVALID_DATA: i32 = 0x8007_000D_u32 as i32;
 
-/// Whether DirectStorage zlib inflation uses `zlib-rs` with SIMD Adler-32.
-/// On by default; set `WINMAC_DSTORAGE_ZLIB=0` or `miniz` to fall back to `miniz_oxide`.
-pub(crate) fn use_zlib_rs_inflate() -> bool {
-    static ZLIB_RS: OnceLock<bool> = OnceLock::new();
-    *ZLIB_RS.get_or_init(|| {
-        let off = std::env::var("WINMAC_DSTORAGE_ZLIB").is_ok_and(|v| {
-            let v = v.trim();
-            v == "0"
-                || v.eq_ignore_ascii_case("false")
-                || v.eq_ignore_ascii_case("off")
-                || v.eq_ignore_ascii_case("miniz")
-                || v.eq_ignore_ascii_case("miniz_oxide")
-        });
-        if off {
-            tracing::info!(
-                "WINMAC_DSTORAGE_ZLIB=miniz: DirectStorage zlib inflation uses miniz_oxide fallback"
-            );
-        }
-        !off
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    Libdeflate,
+    ZlibRs,
+    Miniz,
+}
+
+fn backend() -> Backend {
+    static BACKEND: OnceLock<Backend> = OnceLock::new();
+    *BACKEND.get_or_init(|| {
+        let chosen = match std::env::var("WINMAC_DSTORAGE_ZLIB") {
+            Ok(v) => {
+                let v = v.trim();
+                if v.is_empty()
+                    || v.eq_ignore_ascii_case("libdeflate")
+                    || v.eq_ignore_ascii_case("deflate")
+                {
+                    Backend::Libdeflate
+                } else if v == "1"
+                    || v.eq_ignore_ascii_case("zlib-rs")
+                    || v.eq_ignore_ascii_case("zlib_rs")
+                {
+                    Backend::ZlibRs
+                } else if v == "0"
+                    || v.eq_ignore_ascii_case("miniz")
+                    || v.eq_ignore_ascii_case("miniz_oxide")
+                {
+                    Backend::Miniz
+                } else {
+                    tracing::warn!(
+                        value = v,
+                        "WINMAC_DSTORAGE_ZLIB: unknown value; using libdeflate"
+                    );
+                    Backend::Libdeflate
+                }
+            }
+            Err(_) => Backend::Libdeflate,
+        };
+        tracing::info!(?chosen, "dstorage: zlib inflate backend");
+        chosen
     })
 }
 
 /// Inflates an RFC 1950 zlib stream into `out`, returning the bytes written.
 pub(crate) fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, i32> {
-    if use_zlib_rs_inflate() {
-        inflate_zlib_rs(source, out)
-    } else {
-        inflate_miniz(source, out)
+    match backend() {
+        Backend::Libdeflate => inflate_libdeflate(source, out),
+        Backend::ZlibRs => inflate_zlib_rs(source, out),
+        Backend::Miniz => inflate_miniz(source, out),
     }
+}
+
+fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, i32> {
+    thread_local! {
+        static DECOMPRESSOR: RefCell<Option<winmac_deflate::Decompressor>> =
+            RefCell::new(winmac_deflate::Decompressor::new());
+    }
+    DECOMPRESSOR.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(dec) = guard.as_mut() else {
+            return inflate_zlib_rs(source, out);
+        };
+        dec.zlib(source, out).map_err(|err| {
+            tracing::debug!(?err, "dstorage: libdeflate zlib stream");
+            INVALID_DATA
+        })
+    })
 }
 
 fn inflate_miniz(source: &[u8], out: &mut [u8]) -> Result<usize, i32> {
@@ -374,7 +412,45 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "benchmarks miniz_oxide vs zlib-rs inflate throughput"]
+    fn inflate_libdeflate_matches_miniz_and_rejects_corrupt_streams() {
+        for len in [0usize, 1, 17, 1024, 65_536] {
+            let plain: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+            let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+            let mut out_ld = vec![0u8; len + 16];
+            let mut out_mz = vec![0u8; len + 16];
+            let n_ld = inflate_libdeflate(&packed, &mut out_ld).expect("libdeflate inflate");
+            let n_mz = inflate_miniz(&packed, &mut out_mz).expect("miniz inflate");
+            assert_eq!(n_ld, n_mz);
+            assert_eq!(&out_ld[..n_ld], &plain[..]);
+
+            let mut with_tail = packed.clone();
+            with_tail.extend_from_slice(&[0xaa, 0xbb, 0xcc]);
+            assert_eq!(inflate_libdeflate(&with_tail, &mut out_ld), Ok(len));
+        }
+
+        let plain = b"directstorage libdeflate verification payload".repeat(32);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let mut out = vec![0u8; plain.len()];
+
+        let mut bad_hdr = packed.clone();
+        bad_hdr[1] ^= 0x01;
+        assert_eq!(inflate_libdeflate(&bad_hdr, &mut out), Err(INVALID_DATA));
+
+        assert_eq!(
+            inflate_libdeflate(&packed[..packed.len() - 1], &mut out),
+            Err(INVALID_DATA)
+        );
+
+        let mut bad_adler = packed.clone();
+        *bad_adler.last_mut().unwrap() ^= 0x80;
+        assert_eq!(inflate_libdeflate(&bad_adler, &mut out), Err(INVALID_DATA));
+
+        let mut short = vec![0u8; plain.len() - 1];
+        assert_eq!(inflate_libdeflate(&packed, &mut short), Err(INVALID_DATA));
+    }
+
+    #[test]
+    #[ignore = "benchmarks miniz_oxide vs zlib-rs vs libdeflate inflate throughput"]
     fn benchmark_zlib_inflate_ab() {
         let bcpack_tables: &[u8] = include_bytes!("../../../winmac-formats/src/bcpack-tables.bin");
         let dstorage_src: &[u8] = include_bytes!("dstorage.rs");
@@ -430,6 +506,7 @@ mod tests {
             let mut out_miniz = vec![0u8; plain.len()];
             let mut out_rs = vec![0u8; plain.len()];
             let mut out_stock = vec![0u8; plain.len()];
+            let mut out_ld = vec![0u8; plain.len()];
             for _ in 0..4 {
                 assert_eq!(inflate_miniz(&packed, &mut out_miniz), Ok(plain.len()));
                 assert_eq!(inflate_zlib_rs(&packed, &mut out_rs), Ok(plain.len()));
@@ -439,10 +516,12 @@ mod tests {
                     Ok(zlib_rs::Status::StreamEnd)
                 );
                 assert_eq!(stock_inflater.total_out() as usize, plain.len());
+                assert_eq!(inflate_libdeflate(&packed, &mut out_ld), Ok(plain.len()));
             }
             assert_eq!(out_miniz, plain);
             assert_eq!(out_rs, plain);
             assert_eq!(out_stock, plain);
+            assert_eq!(out_ld, plain);
 
             let t0 = std::time::Instant::now();
             for _ in 0..iters {
@@ -466,23 +545,33 @@ mod tests {
             }
             let stock_dt = t2.elapsed();
 
+            let t3 = std::time::Instant::now();
+            for _ in 0..iters {
+                assert_eq!(inflate_libdeflate(&packed, &mut out_ld), Ok(plain.len()));
+            }
+            let ld_dt = t3.elapsed();
+
             let total_mib = (plain.len() as f64 * iters as f64) / (1024.0 * 1024.0);
             let miniz_ms = miniz_dt.as_secs_f64() * 1e3;
             let rs_ms = rs_dt.as_secs_f64() * 1e3;
             let stock_ms = stock_dt.as_secs_f64() * 1e3;
+            let ld_ms = ld_dt.as_secs_f64() * 1e3;
             let miniz_mibs = total_mib / miniz_dt.as_secs_f64();
             let rs_mibs = total_mib / rs_dt.as_secs_f64();
             let stock_mibs = total_mib / stock_dt.as_secs_f64();
+            let ld_mibs = total_mib / ld_dt.as_secs_f64();
             let ratio = plain.len() as f64 / packed.len() as f64;
             eprintln!(
                 "zlib-ab {name:16}: raw={:3}KiB z={:3}KiB ({ratio:.2}x) n={iters} | \
                  miniz={miniz_ms:6.2}ms ({miniz_mibs:6.1} MiB/s) | \
                  zlib-rs={rs_ms:6.2}ms ({rs_mibs:6.1} MiB/s, {:.2}x) | \
-                 stock={stock_ms:6.2}ms ({stock_mibs:6.1} MiB/s, {:.2}x)",
+                 stock={stock_ms:6.2}ms ({stock_mibs:6.1} MiB/s, {:.2}x) | \
+                 libdeflate={ld_ms:6.2}ms ({ld_mibs:6.1} MiB/s, {:.2}x)",
                 plain.len() / 1024,
                 packed.len() / 1024,
                 miniz_ms / rs_ms,
                 miniz_ms / stock_ms,
+                miniz_ms / ld_ms,
             );
         };
 

@@ -39,10 +39,16 @@ const EXCEPTIONS: &[(&str, &str)] = &[(
 )];
 
 /// Directories exempted from the static checks, with a reason.
-const EXEMPT_DIRS: &[(&str, &str)] = &[(
-    "shaders/replace/",
-    "replacement shader sources and binding declarations keyed by program hash",
-)];
+const EXEMPT_DIRS: &[(&str, &str)] = &[
+    (
+        "shaders/replace/",
+        "replacement shader sources and binding declarations keyed by program hash",
+    ),
+    (
+        "third-party/libdeflate-1.27/",
+        "vendored libdeflate 1.27 C decompression sources (MIT)",
+    ),
+];
 
 /// Whether a path is exempt from the static checks.
 pub fn is_exempt(path: &str) -> bool {

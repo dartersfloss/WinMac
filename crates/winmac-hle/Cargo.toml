@@ -14,6 +14,7 @@ winmac-game.workspace = true
 winmac-loader.workspace = true
 winmac-pe.workspace = true
 winmac-formats.workspace = true
+winmac-deflate.workspace = true
 miniz_oxide.workspace = true
 zlib-rs.workspace = true
 blake3.workspace = true
