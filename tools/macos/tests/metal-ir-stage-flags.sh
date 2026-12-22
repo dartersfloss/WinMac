@@ -19,8 +19,10 @@ for fn in configure_mode ir_cache_key; do
 done
 grep -q 'ir_stage_flags(ir_compat_flags(), mode, ir_compute_nobounds())' "$bridge" ||
     { echo "metal-ir-stage-flags: msc_pool_convert() missing ir_stage_flags()" >&2; exit 1; }
-grep -q 'convert_as_ex(a->dxil, a->len, COMPUTE_PLAIN,' "$bridge" ||
-    { echo "metal-ir-stage-flags: compute convert_as_ex() does not pass COMPUTE_PLAIN" >&2; exit 1; }
+grep -q '(!warm_ir || warm_ir_compute) ? COMPUTE_PLAIN : PLAIN' "$bridge" ||
+    { echo "metal-ir-stage-flags: make_pipeline() does not select COMPUTE_PLAIN for compute only" >&2; exit 1; }
+grep -q 'if (mode == PLAIN || mode == COMPUTE_PLAIN)' "$bridge" ||
+    { echo "metal-ir-stage-flags: convert_as_ex() does not handle COMPUTE_PLAIN as plain" >&2; exit 1; }
 
 {
     printf '#include <assert.h>\n#include <dispatch/dispatch.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n'
