@@ -432,6 +432,8 @@ pub(crate) struct Recording {
     texback_targets: Vec<crate::texback::MetalTarget>,
     /// Deferred full-target RTV/DSV clears merged into the next matching render pass.
     pending_clears: Vec<PendingClear>,
+    /// Deferred ray-structure build/rehydrate calls (`WINMAC_METAL_RT_COALESCE_CALLS=1`).
+    pending_rt: crate::metal::rt::PendingRtBatch,
     /// Render state already emitted in the open pass (reset when a pass opens/ends).
     pass_rpipe: Option<(Handle, Handle)>,
     /// The Metal formats of the open pass's colour attachments (0: none).
@@ -484,6 +486,7 @@ impl Default for Recording {
             pending_twin_uses: Vec::new(),
             texback_targets: Vec::new(),
             pending_clears: Vec::new(),
+            pending_rt: crate::metal::rt::PendingRtBatch::default(),
             pass_rpipe: None,
             pass_formats: [0; 8],
             pass_raster: None,
@@ -588,8 +591,9 @@ fn with_state<R>(this: This, f: impl FnOnce(&mut Recording) -> R) -> R {
 }
 
 /// Runs `f` with list `this`'s recording for command methods that may resolve
-/// title memory, pinning wraps directly into the current segment's `Pins`.
-fn with(this: This, f: impl FnOnce(&mut Recording)) {
+/// title memory, pinning wraps directly into the current segment's `Pins`,
+/// without flushing any coalesced ray-structure batch.
+fn with_raw(this: This, f: impl FnOnce(&mut Recording)) {
     // SAFETY: called from the list's own methods on the exclusive recording
     // thread while the list is open.
     let list = unsafe { &*this.cast::<List>() };
@@ -611,6 +615,15 @@ fn with(this: This, f: impl FnOnce(&mut Recording)) {
             r.current.pins = pins;
         });
     }
+}
+
+/// Runs `f` with list `this`'s recording for command methods that may resolve
+/// title memory, flushing any coalesced ray-structure batch first.
+fn with(this: This, f: impl FnOnce(&mut Recording)) {
+    with_raw(this, |r| {
+        r.flush_pending_rt();
+        f(r);
+    });
 }
 
 /// The list's segments to submit: those it closed, in order.
@@ -844,7 +857,45 @@ impl Recording {
         }
     }
 
+    /// Flushes any coalesced ray-structure batch while `collecting_into` is active.
+    fn flush_pending_rt(&mut self) {
+        if self.pending_rt.is_empty() {
+            return;
+        }
+        let batch = self.pending_rt.take();
+        if let Some(m) = crate::metal::metal() {
+            self.end_pass();
+            self.current.stream.barrier();
+            let (kept, written) = crate::metal::rt::flush_batch(m, &mut self.current.stream, batch);
+            self.current.stream.barrier();
+            self.current.structures.extend(kept);
+            for at in written {
+                self.current.gpu_writes.push((at as usize, 4));
+            }
+        }
+    }
+
+    /// Flushes any coalesced ray-structure batch from `with_state` contexts.
+    fn flush_pending_rt_collecting(&mut self) {
+        if self.pending_rt.is_empty() {
+            return;
+        }
+        let epoch = crate::metal::memory::move_epoch();
+        if self.current.move_epoch == 0 {
+            self.current.move_epoch = epoch;
+            self.cache_epoch = epoch;
+        } else if self.cache_epoch != epoch {
+            self.wrap_cache = [None; 8];
+            self.root_cache = [None; 16];
+            self.cache_epoch = epoch;
+        }
+        let mut pins = std::mem::take(&mut self.current.pins);
+        crate::metal::memory::collecting_into(&mut pins, || self.flush_pending_rt());
+        self.current.pins = pins;
+    }
+
     fn close_with(&mut self, uploads: Vec<Arc<super::Upload>>) {
+        self.flush_pending_rt_collecting();
         self.flush_pending_clears("close_with");
         self.end_pass();
         if !self.texback_targets.is_empty() {
@@ -2471,6 +2522,29 @@ pub(crate) fn title_written(list: This, va: u64, len: usize) {
 /// title's call stands in it (after the commands recorded so far, outside any render pass),
 /// and returns what the commands name, kept until the segment has run. Title memory `f`
 /// places through `memory::translate` is pinned by the segment. False without a list.
+/// Queues ray-structure build/rehydrate work on `list` so consecutive calls
+/// of the same kind coalesce into a single batch (`WINMAC_METAL_RT_COALESCE_CALLS=1`).
+pub(crate) fn enqueue_rt(list: This, jobs: Vec<crate::rt::Job>, rehydrate: bool, asks: Vec<(u64, u64)>) -> bool {
+    if list.is_null() {
+        return false;
+    }
+    with_raw(list, |r| {
+        if r.pending_rt.mode_differs(rehydrate) {
+            r.flush_pending_rt();
+        }
+        r.pending_rt.push(jobs, rehydrate, asks);
+    });
+    true
+}
+
+/// Flushes any coalesced ray-structure batch pending on `list`.
+pub(crate) fn flush_rt(list: This) {
+    if list.is_null() {
+        return;
+    }
+    with_state(list, |r| r.flush_pending_rt_collecting());
+}
+
 pub(crate) fn structures(list: This, f: impl FnOnce(&mut Stream) -> Vec<crate::metal::rt::Kept>) -> bool {
     if list.is_null() {
         return false;
@@ -4703,7 +4777,7 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
 fn wait(this: This, wait: ValueWait) {
     let uploads = list_uploads(this);
     with_state(this, |r| {
-        if !r.current.stream.is_empty() || !r.current.after.is_empty() || !r.pending_clears.is_empty() {
+        if !r.current.stream.is_empty() || !r.current.after.is_empty() || !r.pending_clears.is_empty() || !r.pending_rt.is_empty() {
             r.close_with(uploads);
         }
         r.current.waits.push(wait);
@@ -4717,6 +4791,7 @@ extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _
         tracing::info!(n, "metal: console pipeline sync recorded");
     }
     with_state(this, |r| {
+        r.flush_pending_rt_collecting();
         r.flush_pending_clears("sync");
         r.end_pass();
         r.current.stream.barrier();
