@@ -526,9 +526,9 @@ impl Metal {
     /// Stage-2 Metal IR pre-warming: converts a DXIL container carrying its
     /// per-stage root signature into the Metal `.ir` disk cache without
     /// creating a pipeline state object.
-    pub(crate) fn warm_shader_ir(&self, dxil: &[u8]) -> Result<(), String> {
+    pub(crate) fn warm_shader_ir(&self, dxil: &[u8], compute: bool) -> Result<(), String> {
         let mut a = PipelineArgs {
-            kind: bridge::WARM_IR_ONLY,
+            kind: bridge::WARM_IR_ONLY | if compute { bridge::WARM_IR_COMPUTE } else { 0 },
             dxil: dxil.as_ptr() as u64,
             len: dxil.len() as u64,
             ok: 0,

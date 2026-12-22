@@ -744,7 +744,7 @@ impl MetalPipeline {
         let l = layout(&[(&translated.host, vis)], vis == Visibility::All, true);
         let container = with_root_signature(&translated.host.dxil, &l.root.for_stage(vis).serialize())
             .map_err(|e| format!("root signature: {e}"))?;
-        m.warm_shader_ir(&container)
+        m.warm_shader_ir(&container, vis == Visibility::All)
     }
 
     fn build(

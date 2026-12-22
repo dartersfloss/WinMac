@@ -3050,6 +3050,7 @@ static void convert_leave(void) { if (convert_serial()) pthread_mutex_unlock(&co
 // at a time, ahead of the programs its first frames draw with.
 #define ONLY_CACHED (1ull << 32)
 #define WARM_IR_ONLY (1ull << 33)
+#define WARM_IR_COMPUTE (1ull << 35)
 static _Thread_local int only_cached, not_cached;
 
 static int load_converter(char *err, size_t errlen)
@@ -3476,7 +3477,7 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
 
     if (json) *json = reflected;
     NSError *error = nil;
-    if (mode == PLAIN) {
+    if (mode == PLAIN || mode == COMPUTE_PLAIN) {
         id<MTLFunction> function = [library newFunctionWithName:entry];
         if (!function) snprintf(err, errlen, "no function: %s", error.localizedDescription.UTF8String ?: "");
         if (out_fn && function) {
@@ -3580,8 +3581,9 @@ static NTSTATUS make_pipeline(void *p)
     struct pipeline_args *a = p;
     only_cached = (a->kind & ONLY_CACHED) != 0;
     int warm_ir = (a->kind & WARM_IR_ONLY) != 0;
+    int warm_ir_compute = (a->kind & WARM_IR_COMPUTE) != 0;
     not_cached = 0;
-    a->kind &= ~(ONLY_CACHED | WARM_IR_ONLY);
+    a->kind &= ~(ONLY_CACHED | WARM_IR_ONLY | WARM_IR_COMPUTE);
     if (a->kind != 0) {
         SAY(a->err, "pipeline kind %llu: use the graphics entry", a->kind);
         return 0;
@@ -3590,7 +3592,9 @@ static NTSTATUS make_pipeline(void *p)
         u64 t = now_ns();
         NSString *json = nil;
         struct converted_fn cfn = {0};
-        id<MTLFunction> function = convert_as_ex(a->dxil, a->len, COMPUTE_PLAIN, NULL, 0, a->err, sizeof(a->err), &json, &cfn);
+        id<MTLFunction> function = convert_as_ex(
+            a->dxil, a->len, (!warm_ir || warm_ir_compute) ? COMPUTE_PLAIN : PLAIN,
+            NULL, 0, a->err, sizeof(a->err), &json, &cfn);
         a->convert_us = (now_ns() - t) / 1000;
         if (!function) {
             a->ok = not_cached ? 2 : 0;
