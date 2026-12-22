@@ -859,6 +859,7 @@ static BOOL present_mtl4_body_impl(
                             fg_need_reset = 1;
                         }
                     } else {
+                        atomic_store_explicit(&fg_prev_ready, 1, memory_order_release);
                         fg_need_reset = 1;
                         fg_prev_time_ns = now_ns();
                     }
@@ -1256,7 +1257,7 @@ static BOOL present_mtl4_body_impl(
         [ienc setArgumentTable:at_f atStages:MTLRenderStageFragment];
         id<MTLRenderPipelineState> guard_pso = split ? fg_guard_split_pipeline : fg_guard_pipeline;
         id<MTLRenderPipelineState> edge_pso = split ? fg_edge_split_pipeline : fg_edge_pipeline;
-        if (guard_pso && !disp_reset_fg && !disp_settled && (!split || src)) {
+        if (guard_pso && disp_prev_c && !disp_reset_fg && !disp_settled && (!split || src)) {
             BOOL edge = edge_pso && disp_risky && !disp_projected && disp_depth_tex && disp_motion_tex;
             id<MTLRenderPipelineState> moved = split ? fg_moved_split_pipeline : fg_moved_pipeline;
             if (!disp_depth_tex || !disp_motion_tex) moved = nil;
