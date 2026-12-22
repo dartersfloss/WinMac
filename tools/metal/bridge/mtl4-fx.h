@@ -30,13 +30,13 @@ static __strong id mtl4_fx_compiler;
 static __strong id mtl4_disp_queue;
 static id<MTLFence> mtl4_disp_fence;
 static int mtl4_disp_fence_armed = 0;
-static u64 mtl4_disp_done_val = 0;
 
 static __strong id mtl4_fg_queue;
 static id<MTLFence> mtl4_fg_fence;
 static _Atomic uint32_t mtl4_fg_gen = 1;
 static _Atomic uint64_t mtl4_fg_recover_pending = 0;
 static unsigned mtl4_fg_replaces = 0;
+static int mtl4_fg_init_tried = 0;
 
 static __strong id mtl4_pres_alloc[MTL4_PRES_RING];
 static __strong id mtl4_pres_cb[MTL4_PRES_RING];
@@ -147,7 +147,8 @@ static void mtl4_fx_init(void)
 
         id<MTL4CommandQueue> dq4 = [device newMTL4CommandQueue];
         id<MTLFence> df4 = [device newFence];
-        if (!dq4 || !df4) {
+        id<MTLSharedEvent> dev_disp_ev = [device newSharedEvent];
+        if (!dq4 || !df4 || !dev_disp_ev) {
             fprintf(stderr, "winmac_metal: mtl4 display queue creation failed\n");
             return;
         }
@@ -156,22 +157,41 @@ static void mtl4_fx_init(void)
         mtl4_fx_compiler = comp;
         mtl4_disp_queue = dq4;
         mtl4_disp_fence = df4;
+        mtl4_disp_ev = dev_disp_ev;
+        atomic_store_explicit(&mtl4_disp_val, 0, memory_order_release);
         mtl4_disp_fence_armed = 0;
         mtl4_disp_done_val = 0;
-        if (mtl4_fg_async_q_on()) {
-            id<MTL4CommandQueue> fgq = [device newMTL4CommandQueue];
-            id<MTLFence> fgf = [device newFence];
-            if (fgq && fgf) {
-                if (residency && !detach_on()) [fgq addResidencySet:residency];
-                mtl4_fg_queue = fgq;
-                mtl4_fg_fence = fgf;
-                mtl4_fg_done_val = 0;
-            } else {
-                fprintf(stderr, "winmac_metal: mtl4 async FG queue creation failed; keeping FG on main queue\n");
-            }
-        }
+        mtl4_fg_queue = nil;
+        mtl4_fg_fence = nil;
+        mtl4_fg_ev = nil;
+        atomic_store_explicit(&mtl4_fg_val, 0, memory_order_release);
+        mtl4_fg_done_val = 0;
+        mtl4_fg_init_tried = 0;
         mtl4_fx_is_ready = 1;
     }
+}
+
+static id<MTL4CommandQueue> mtl4_ensure_fg_queue_locked(void) API_AVAILABLE(macos(26.0))
+{
+    if (!mtl4_fg_async_q_on()) return nil;
+    if (mtl4_fg_queue) return (id<MTL4CommandQueue>)mtl4_fg_queue;
+    if (mtl4_fg_init_tried) return nil;
+    mtl4_fg_init_tried = 1;
+    id<MTL4CommandQueue> fgq = [device newMTL4CommandQueue];
+    id<MTLFence> fgf = [device newFence];
+    id<MTLSharedEvent> fgev = [device newSharedEvent];
+    if (fgq && fgf && fgev) {
+        if (residency && !detach_on()) [fgq addResidencySet:residency];
+        mtl4_fg_queue = fgq;
+        mtl4_fg_fence = fgf;
+        mtl4_fg_ev = fgev;
+        atomic_store_explicit(&mtl4_fg_val, 0, memory_order_release);
+        mtl4_fg_done_val = 0;
+        fprintf(stderr, "winmac_metal: mtl4 async FG queue active (lazy init)\n");
+        return fgq;
+    }
+    fprintf(stderr, "winmac_metal: mtl4 async FG queue creation failed; keeping FG on main queue\n");
+    return nil;
 }
 
 static void mtl4_note_fg_fault_gen(const char *where, u64 serial, uint32_t fgen, NSError *err) API_AVAILABLE(macos(26.0))
@@ -206,6 +226,10 @@ static void mtl4_check_fg_queue_health_locked(void) API_AVAILABLE(macos(26.0))
         fprintf(stderr,
                 "winmac_metal: mtl4 async FG queue recovery limit (%u) reached; falling back to main queue\n",
                 (unsigned)MTL4_MAX_QUEUE_REPLACES);
+        u64 fv = atomic_load_explicit(&mtl4_fg_val, memory_order_acquire);
+        if (fp >= 2 && mtl4_fg_ev && fv > mtl4_fg_ev.signaledValue) {
+            mtl4_fg_ev.signaledValue = fv;
+        }
         if (mtl4_fg_queue && mtl4_retired_queues) [mtl4_retired_queues addObject:mtl4_fg_queue];
         mtl4_fg_queue = nil;
         mtl4_fg_fence = nil;
@@ -216,6 +240,10 @@ static void mtl4_check_fg_queue_health_locked(void) API_AVAILABLE(macos(26.0))
     id<MTLFence> new_fgf = [device newFence];
     if (!new_fgq || !new_fgf) {
         fprintf(stderr, "winmac_metal: mtl4 failed to recreate async FG queue; falling back to main queue\n");
+        u64 fv = atomic_load_explicit(&mtl4_fg_val, memory_order_acquire);
+        if (fp >= 2 && mtl4_fg_ev && fv > mtl4_fg_ev.signaledValue) {
+            mtl4_fg_ev.signaledValue = fv;
+        }
         if (mtl4_fg_queue && mtl4_retired_queues) [mtl4_retired_queues addObject:mtl4_fg_queue];
         mtl4_fg_queue = nil;
         mtl4_fg_fence = nil;
@@ -223,8 +251,9 @@ static void mtl4_check_fg_queue_health_locked(void) API_AVAILABLE(macos(26.0))
         return;
     }
     if (residency && !detach_on()) [new_fgq addResidencySet:residency];
-    if (fp >= 2 && mtl4_xev && mtl4_xval > mtl4_xev.signaledValue) {
-        mtl4_xev.signaledValue = mtl4_xval;
+    u64 fv = atomic_load_explicit(&mtl4_fg_val, memory_order_acquire);
+    if (fp >= 2 && mtl4_fg_ev && fv > mtl4_fg_ev.signaledValue) {
+        mtl4_fg_ev.signaledValue = fv;
     }
     if (mtl4_fg_queue && mtl4_retired_queues) [mtl4_retired_queues addObject:mtl4_fg_queue];
     mtl4_fg_queue = new_fgq;
@@ -595,9 +624,9 @@ static int fg_pass_capture_mtl4(
         }
         dispatch_semaphore_signal(csem);
     }];
-    if (mtl4_fg_done_val > 0 && mtl4_xev) {
-        if (mtl4_xev.signaledValue < mtl4_fg_done_val) {
-            [q4 waitForEvent:mtl4_xev value:mtl4_fg_done_val];
+    if (mtl4_fg_done_val > 0 && mtl4_fg_ev) {
+        if (mtl4_fg_ev.signaledValue < mtl4_fg_done_val) {
+            [q4 waitForEvent:mtl4_fg_ev value:mtl4_fg_done_val];
         }
         mtl4_fg_done_val = 0;
     }
@@ -897,7 +926,8 @@ static BOOL present_mtl4_body_impl(
                             }
                         }
                         if (slots_ok) {
-                            int fg_async = (mtl4_fg_async_q_on() && mtl4_fg_queue != nil);
+                            id<MTL4CommandQueue> async_fgq = mtl4_ensure_fg_queue_locked();
+                            int fg_async = (async_fgq != nil && mtl4_fg_ev != nil);
                             int snap_slot = -1;
                             if (fg_async && !split) {
                                 snap_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
@@ -906,12 +936,14 @@ static BOOL present_mtl4_body_impl(
                                     snap_slot = -1;
                                 }
                             }
-                            id<MTL4CommandQueue> fgq = fg_async ? (id<MTL4CommandQueue>)mtl4_fg_queue : q4;
+                            id<MTL4CommandQueue> fgq = fg_async ? async_fgq : q4;
                             if (mtl4_disp_done_val > 0) {
-                                if (fg_async && split) {
-                                    [fgq waitForEvent:mtl4_xev value:mtl4_disp_done_val];
-                                } else {
-                                    [q4 waitForEvent:mtl4_xev value:mtl4_disp_done_val];
+                                if (mtl4_disp_ev && mtl4_disp_ev.signaledValue < mtl4_disp_done_val) {
+                                    if (fg_async && split) {
+                                        [fgq waitForEvent:mtl4_disp_ev value:mtl4_disp_done_val];
+                                    } else {
+                                        [q4 waitForEvent:mtl4_disp_ev value:mtl4_disp_done_val];
+                                    }
                                 }
                                 mtl4_disp_done_val = 0;
                             }
@@ -923,7 +955,9 @@ static BOOL present_mtl4_body_impl(
                             if (fg_async) {
                                 if (!split) {
                                     if (mtl4_fg_done_val > 0) {
-                                        [q4 waitForEvent:mtl4_xev value:mtl4_fg_done_val];
+                                        if (mtl4_fg_ev && mtl4_fg_ev.signaledValue < mtl4_fg_done_val) {
+                                            [q4 waitForEvent:mtl4_fg_ev value:mtl4_fg_done_val];
+                                        }
                                         mtl4_fg_done_val = 0;
                                     }
                                     id<MTL4CommandAllocator> snalloc = (id<MTL4CommandAllocator>)mtl4_pres_alloc[snap_slot];
@@ -1139,8 +1173,8 @@ static BOOL present_mtl4_body_impl(
                             }];
                             [fgq commit:&cb_fg4 count:1 options:fgopts];
                             if (fg_async) {
-                                u64 fg_done = ++mtl4_xval;
-                                [fgq signalEvent:mtl4_xev value:fg_done];
+                                u64 fg_done = atomic_fetch_add_explicit(&mtl4_fg_val, 1, memory_order_acq_rel) + 1;
+                                [fgq signalEvent:mtl4_fg_ev value:fg_done];
                                 mtl4_fg_done_val = fg_done;
                                 fg_async_committed = 1;
                             } else {
@@ -1213,12 +1247,14 @@ static BOOL present_mtl4_body_impl(
         int seed_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
         if (mtl4_wait_sem(mtl4_pres_sem[seed_slot], "present_fg_seed")) {
             if (mtl4_disp_done_val > 0) {
-                [q4 waitForEvent:mtl4_xev value:mtl4_disp_done_val];
+                if (mtl4_disp_ev && mtl4_disp_ev.signaledValue < mtl4_disp_done_val) {
+                    [q4 waitForEvent:mtl4_disp_ev value:mtl4_disp_done_val];
+                }
                 mtl4_disp_done_val = 0;
             }
             if (mtl4_fg_done_val > 0) {
-                if (mtl4_xev.signaledValue < mtl4_fg_done_val) {
-                    [q4 waitForEvent:mtl4_xev value:mtl4_fg_done_val];
+                if (mtl4_fg_ev && mtl4_fg_ev.signaledValue < mtl4_fg_done_val) {
+                    [q4 waitForEvent:mtl4_fg_ev value:mtl4_fg_done_val];
                 }
                 mtl4_fg_done_val = 0;
             }
@@ -1275,8 +1311,8 @@ static BOOL present_mtl4_body_impl(
     u64 handoff_val = ++mtl4_xval;
     [q4 signalEvent:mtl4_xev value:handoff_val];
     [dq4 waitForEvent:mtl4_xev value:handoff_val];
-    if (fg_async_committed && mtl4_fg_done_val > 0) {
-        [dq4 waitForEvent:mtl4_xev value:mtl4_fg_done_val];
+    if (fg_async_committed && mtl4_fg_done_val > 0 && mtl4_fg_ev) {
+        [dq4 waitForEvent:mtl4_fg_ev value:mtl4_fg_done_val];
     }
 
     // Stage 3a: interpolated frame drawable blit on dedicated display queue dq4.
@@ -1569,8 +1605,8 @@ static BOOL present_mtl4_body_impl(
     [dq4 waitForDrawable:drawable];
     [dq4 commit:&cb_r4 count:1 options:ropts];
     [dq4 signalDrawable:drawable];
-    u64 disp_done = ++mtl4_xval;
-    [dq4 signalEvent:mtl4_xev value:disp_done];
+    u64 disp_done = atomic_fetch_add_explicit(&mtl4_disp_val, 1, memory_order_acq_rel) + 1;
+    [dq4 signalEvent:mtl4_disp_ev value:disp_done];
     mtl4_disp_done_val = disp_done;
     if (fg_paced_real) [drawable presentAfterMinimumDuration:fg_pace_dt];
     else [drawable present];
