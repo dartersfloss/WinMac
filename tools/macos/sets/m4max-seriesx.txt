@@ -71,3 +71,6 @@ WINMAC_DSTORAGE_MEMCACHE_MB=1024
 WINMAC_DSTORAGE_BATCH=1
 WINMAC_HANDLE_FIX=1
 WINMAC_XINPUT_ASYNC=1
+
+# Hardware RT top-level refits (up to 12 refits between full TLAS builds; coexists with static TLAS skip).
+WINMAC_METAL_RT_TOP_REFIT=12
