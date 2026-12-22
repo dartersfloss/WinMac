@@ -1044,7 +1044,10 @@ impl MetalHeap {
         for i in 0..self.count {
             let at = start + u64::from(i) * step;
             if at >= reg_end {
-                let (end, ok) = crate::host::source_region(at as usize);
+                let (end, ok) = match crate::metal::memory::wrapped_run_end(at as usize) {
+                    Some(end) => (end, true),
+                    None => crate::host::source_region(at as usize),
+                };
                 reg_end = end as u64;
                 reg_ok = ok;
             }
@@ -1081,7 +1084,10 @@ impl MetalHeap {
             }
             let at = start + u64::from(i) * step;
             if at >= reg_end {
-                let (end, ok) = crate::host::source_region(at as usize);
+                let (end, ok) = match crate::metal::memory::wrapped_run_end(at as usize) {
+                    Some(end) => (end, true),
+                    None => crate::host::source_region(at as usize),
+                };
                 reg_end = end as u64;
                 reg_ok = ok;
             }
