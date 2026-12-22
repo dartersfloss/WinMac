@@ -317,16 +317,4 @@ static void residency_attach_m4_queue(id<MTL4CommandQueue> q) API_AVAILABLE(maco
     }
     if (c) [q addResidencySets:list count:c];
 }
-
-static void residency_use_on_m4_cb(id<MTL4CommandBuffer> cb) API_AVAILABLE(macos(26.0))
-{
-    if (!cb || !detach_on()) return;
-    int n = res_bucket_count();
-    id<MTLResidencySet> list[RES_BUCKET_MAX];
-    NSUInteger c = 0;
-    for (int i = 0; i < n; i++) {
-        if (res_buckets[i].set) list[c++] = res_buckets[i].set;
-    }
-    if (c) [cb useResidencySets:list count:c];
-}
 #endif
