@@ -230,7 +230,10 @@ static void mtl4_check_fg_queue_health_locked(void) API_AVAILABLE(macos(26.0))
         if (fp >= 2 && mtl4_fg_ev && fv > mtl4_fg_ev.signaledValue) {
             mtl4_fg_ev.signaledValue = fv;
         }
-        if (mtl4_fg_queue && mtl4_retired_queues) [mtl4_retired_queues addObject:mtl4_fg_queue];
+        if (mtl4_fg_queue) {
+            if (residency && !detach_on()) [(id<MTL4CommandQueue>)mtl4_fg_queue removeResidencySet:residency];
+            if (mtl4_retired_queues) [mtl4_retired_queues addObject:mtl4_fg_queue];
+        }
         mtl4_fg_queue = nil;
         mtl4_fg_fence = nil;
         mtl4_fg_done_val = 0;
@@ -244,7 +247,10 @@ static void mtl4_check_fg_queue_health_locked(void) API_AVAILABLE(macos(26.0))
         if (fp >= 2 && mtl4_fg_ev && fv > mtl4_fg_ev.signaledValue) {
             mtl4_fg_ev.signaledValue = fv;
         }
-        if (mtl4_fg_queue && mtl4_retired_queues) [mtl4_retired_queues addObject:mtl4_fg_queue];
+        if (mtl4_fg_queue) {
+            if (residency && !detach_on()) [(id<MTL4CommandQueue>)mtl4_fg_queue removeResidencySet:residency];
+            if (mtl4_retired_queues) [mtl4_retired_queues addObject:mtl4_fg_queue];
+        }
         mtl4_fg_queue = nil;
         mtl4_fg_fence = nil;
         mtl4_fg_done_val = 0;
@@ -255,7 +261,10 @@ static void mtl4_check_fg_queue_health_locked(void) API_AVAILABLE(macos(26.0))
     if (fp >= 2 && mtl4_fg_ev && fv > mtl4_fg_ev.signaledValue) {
         mtl4_fg_ev.signaledValue = fv;
     }
-    if (mtl4_fg_queue && mtl4_retired_queues) [mtl4_retired_queues addObject:mtl4_fg_queue];
+    if (mtl4_fg_queue) {
+        if (residency && !detach_on()) [(id<MTL4CommandQueue>)mtl4_fg_queue removeResidencySet:residency];
+        if (mtl4_retired_queues) [mtl4_retired_queues addObject:mtl4_fg_queue];
+    }
     mtl4_fg_queue = new_fgq;
     mtl4_fg_fence = new_fgf;
     mtl4_fg_done_val = 0;
@@ -964,7 +973,6 @@ static BOOL present_mtl4_body_impl(
                                     id<MTL4CommandBuffer> cb_sn4 = (id<MTL4CommandBuffer>)mtl4_pres_cb[snap_slot];
                                     [snalloc reset];
                                     [cb_sn4 beginCommandBufferWithAllocator:snalloc];
-                                    if (residency && detach_on()) [cb_sn4 useResidencySet:residency];
                                     id<MTL4ComputeCommandEncoder> bce = [cb_sn4 computeCommandEncoder];
                                     [bce waitForFence:mtl4_fence beforeEncoderStages:MTLStageBlit];
                                     if (mtl4_rfence_armed) [bce waitForFence:mtl4_rfence beforeEncoderStages:MTLStageBlit];
