@@ -1070,6 +1070,10 @@ pub struct Options {
     /// on floating-point DXIL binary ops (`WINMAC_DXIL_FAST_MATH=1`). Off by default;
     /// the shader cache keys on it. Mac.
     pub dxil_fast_math: bool,
+    /// Opt-in bit-exact Apple GPU (family 7–10) DAZ/FTZ float lowering,
+    /// exponent-interval tracking, and `f32` guarded writes
+    /// (`WINMAC_AGX_FAST_VALU=1`). Off by default; the shader cache keys on it.
+    pub agx_fast_valu: bool,
     pub reflection_limit: Option<u32>,
     /// With [`Options::view_marks`]: no read marks (module notes, "Read
     /// marks"); write marks as before. The host then never learns which
@@ -1747,6 +1751,7 @@ fn emit_form_with(
             fast_minmax: options.fast_minmax,
             fast_legacy_mul: options.fast_legacy_mul,
             dxil_fast_math: options.dxil_fast_math,
+            agx_fast_valu: options.agx_fast_valu,
             reflection_limit: options.reflection_limit,
             no_read_marks: options.no_read_marks,
             no_write_marks: options.no_write_marks,
