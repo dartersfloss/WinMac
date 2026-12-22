@@ -351,6 +351,78 @@ impl Module {
         }
     }
 
+    /// Raw IEEE-754 bits of a constant `f32` (either a `Const::Float` or a
+    /// bitcast of a 32-bit integer constant).
+    pub fn f32_bits(&self, v: V) -> Option<u32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(bits),
+                _ => None,
+            },
+            V::Inst(idx) => match self.insts[idx as usize].op {
+                Op::Cast(Cast::Bitcast, inner)
+                    if matches!(self.types[self.insts[idx as usize].ty.0 as usize], TypeDef::Float) =>
+                {
+                    self.int_value(inner).map(|k| k as u32)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether `v` may be constant-folded by the host compiler (so hardware
+    /// DAZ assumptions must not be relied on for it).
+    pub fn maybe_constant(&self, v: V) -> bool {
+        fn walk(m: &Module, v: V, seen: &mut HashMap<V, bool>) -> bool {
+            let V::Inst(i) = v else { return true };
+            if let Some(&r) = seen.get(&v) {
+                return r;
+            }
+            if seen.len() > 256 {
+                return true;
+            }
+            seen.insert(v, true);
+            let mut all = |vs: &[V]| vs.iter().all(|&x| walk(m, x, seen));
+            let r = match &m.insts[i as usize].op {
+                Op::Bin(_, a, b) | Op::Cmp(_, a, b) => all(&[*a, *b]),
+                Op::Cast(_, a) | Op::Extract(a, _) => all(&[*a]),
+                Op::Select(c, t, f) => all(&[*c, *t, *f]),
+                Op::Call(f, args) => {
+                    let name = &m.funcs[*f as usize].name;
+                    ["unary.", "binary.", "tertiary."]
+                        .iter()
+                        .any(|k| name.starts_with(&format!("dx.op.{k}")))
+                        && all(args)
+                }
+                Op::Phi(_) => true,
+                _ => false,
+            };
+            seen.insert(v, r);
+            r
+        }
+        walk(self, v, &mut HashMap::new())
+    }
+
+    /// Whether `v` is an `Add`, `Sub`, `Mul`, or `dx.op.tertiary` opcode 46
+    /// (`FMad`) of type `ty` whose operands are all runtime (not
+    /// `maybe_constant`).
+    pub fn arith_of_unknowns(&self, v: V, ty: Ty) -> bool {
+        let V::Inst(i) = v else { return false };
+        let inst = &self.insts[i as usize];
+        let args = match &inst.op {
+            Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) => vec![*a, *b],
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name.starts_with("dx.op.tertiary.")
+                    && args.first().and_then(|&op| self.int_value(op)) == Some(46) =>
+            {
+                args[1..].to_vec()
+            }
+            _ => return false,
+        };
+        inst.ty == ty && !args.iter().any(|&a| self.maybe_constant(a))
+    }
+
     #[cfg(test)]
     pub fn has_function(&self, name: &str) -> bool {
         self.func_ids.contains_key(name)

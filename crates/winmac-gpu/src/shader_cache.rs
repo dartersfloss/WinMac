@@ -725,6 +725,14 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    let key = if options.agx_fast_valu {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"agx fast valu");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     let key = if let Some(limit) = options.reflection_limit {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&key);
@@ -847,6 +855,7 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         fast_minmax: crate::mac_switches::fast_minmax(),
         fast_legacy_mul: crate::mac_switches::fast_legacy_mul(),
         dxil_fast_math: crate::mac_switches::dxil_fast_math(),
+        agx_fast_valu: crate::mac_switches::agx_fast_valu(),
         reflection_limit: None,
         // mac (prep115): `WINMAC_READ_MARKS`, `WINMAC_WRITE_MARKS`.
         no_read_marks: crate::marks::read_marks() == crate::marks::ReadMarks::Off,
@@ -1776,6 +1785,29 @@ mod tests {
         let fast = winmac_shader::emit::Options { fast_math: true, ..off };
         assert_ne!(translation_build(fast), translation_build(winmac_shader::emit::Options { fast_flush: true, ..fast }));
         assert_eq!(translation_build(off), translation_build(winmac_shader::emit::Options { fast_flush: false, ..off }));
+    }
+
+    /// Bit-exact Apple GPU DAZ lowering (`Options::agx_fast_valu`) changes
+    /// translations, so the cache keys on it; off, the key is unchanged.
+    #[test]
+    fn the_cache_keys_on_agx_fast_valu() {
+        let off = winmac_shader::emit::Options::default();
+        let on = winmac_shader::emit::Options { agx_fast_valu: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        let fast = winmac_shader::emit::Options {
+            fast_math: true,
+            fast_flush: true,
+            dxil_fast_math: true,
+            ..off
+        };
+        assert_ne!(
+            translation_build(fast),
+            translation_build(winmac_shader::emit::Options { agx_fast_valu: true, ..fast })
+        );
+        assert_eq!(
+            translation_build(off),
+            translation_build(winmac_shader::emit::Options { agx_fast_valu: false, ..off })
+        );
     }
 
     #[test]
