@@ -59,11 +59,11 @@ static void res_bucket_drain_locked(struct res_bucket *b, int bucket)
         os_unfair_lock_lock(&b->pend_lock);
         adds = b->pend_add;
         removes = b->pend_remove;
+        if (adds.count || removes.count) atomic_store_explicit(&b->dirty, 1, memory_order_release);
         b->pend_add = nil;
         b->pend_remove = nil;
         os_unfair_lock_unlock(&b->pend_lock);
         residency_batch_remove(b->set, removes);
-        if (adds.count || removes.count) atomic_store_explicit(&b->dirty, 1, memory_order_release);
     }
     lazy_res_drain_locked(b, bucket);
     if (adds.count) {
