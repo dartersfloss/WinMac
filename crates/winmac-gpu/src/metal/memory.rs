@@ -240,6 +240,34 @@ fn next_wrap_id() -> u64 {
     NEXT_WRAP_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Walks contiguous wraps in `map` starting from the wrap containing `at` and
+/// returns the end address of the contiguous wrapped run (or `None` if `at` is
+/// not currently wrapped). Used by descriptor-heap sync to avoid per-page
+/// `VirtualQuery` syscalls when write-watch guards split a committed region.
+fn wrapped_run_end_in(map: &BTreeMap<usize, Wrap>, at: usize) -> Option<usize> {
+    let (&start, w) = map.range(..=at).next_back()?;
+    let mut end = start.saturating_add(w.len);
+    if at >= end {
+        return None;
+    }
+    while let Some(next) = map.get(&end) {
+        if next.len == 0 {
+            break;
+        }
+        let next_end = end.saturating_add(next.len);
+        if next_end == end {
+            break;
+        }
+        end = next_end;
+    }
+    Some(end)
+}
+
+pub(crate) fn wrapped_run_end(at: usize) -> Option<usize> {
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    wrapped_run_end_in(&map, at)
+}
+
 /// Wraps by their start.
 static WRAPS: RwLock<BTreeMap<usize, Wrap>> = RwLock::new(BTreeMap::new());
 /// Ranges asked for that ran past their wrap, and lookups that found none.
@@ -3764,5 +3792,32 @@ mod tests {
         assert!(q.take_batch().is_none());
         let recorded = seen.lock().unwrap_or_else(|e| e.into_inner());
         assert!(recorded.is_empty() || *recorded == vec![(13, 130)]);
+    }
+
+    #[test]
+    fn wrapped_run_end_walks_contiguous_wraps_and_stops_at_gap() {
+        let mut map = BTreeMap::new();
+        let mk = |len: usize, wrap_id: u64| Wrap {
+            len,
+            handle: 1,
+            base_offset: 0,
+            gpu: 0,
+            id: None,
+            wrap_id,
+            owned: false,
+            touched: AtomicBool::new(false),
+            lazy: AtomicBool::new(false),
+            last_used: AtomicU64::new(0),
+        };
+        map.insert(0x10_0000, mk(0x1_0000, 1));
+        map.insert(0x11_0000, mk(0x2_0000, 2));
+        map.insert(0x13_0000, mk(0x1_0000, 3));
+        // Gap at 0x14_0000..0x15_0000.
+        map.insert(0x15_0000, mk(0x1_0000, 4));
+
+        assert_eq!(wrapped_run_end_in(&map, 0x10_0000), Some(0x14_0000));
+        assert_eq!(wrapped_run_end_in(&map, 0x11_8000), Some(0x14_0000));
+        assert_eq!(wrapped_run_end_in(&map, 0x14_0000), None);
+        assert_eq!(wrapped_run_end_in(&map, 0x15_0000), Some(0x16_0000));
     }
 }
