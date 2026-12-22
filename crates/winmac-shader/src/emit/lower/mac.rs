@@ -300,6 +300,10 @@ pub(crate) struct Mac {
     /// Emit LLVM 3.7 fast-math flags (`UnsafeAlgebra | NoSignedZeros | AllowReciprocal`)
     /// on floating-point DXIL binary ops (`emit::Options::dxil_fast_math`, `WINMAC_DXIL_FAST_MATH=1`).
     pub dxil_fast_math: bool,
+    /// Opt-in bit-exact Apple GPU (family 7–10) DAZ/FTZ float lowering,
+    /// exponent-interval tracking, and `f32` guarded writes
+    /// (`emit::Options::agx_fast_valu`, `WINMAC_AGX_FAST_VALU=1`).
+    pub agx_fast_valu: bool,
     pub reflection_limit: Option<u32>,
     /// With [`Parts::view_marks`](super::Parts): image reads of texture
     /// views taken from the heap set no read marks

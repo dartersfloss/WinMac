@@ -57,6 +57,7 @@ const ORDER: Mac = Mac {
     fast_minmax: false,
     fast_legacy_mul: false,
     dxil_fast_math: false,
+    agx_fast_valu: false,
     reflection_limit: None,
     no_read_marks: false,
     no_write_marks: false,

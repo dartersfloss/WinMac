@@ -332,6 +332,23 @@ pub(crate) fn dxil_fast_math() -> bool {
     })
 }
 
+/// Whether opt-in bit-exact Apple GPU (family 7–10) DAZ/FTZ float lowering,
+/// exponent-interval tracking, and `f32` guarded writes are enabled
+/// (`winmac_shader::emit::Options::agx_fast_valu`, `WINMAC_AGX_FAST_VALU=1`).
+/// Off by default.
+pub(crate) fn agx_fast_valu() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_AGX_FAST_VALU").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "WINMAC_AGX_FAST_VALU=1: bit-exact Apple GPU DAZ float lowering, exponent-interval tracking, and f32 guarded writes"
+            );
+        }
+        on
+    })
+}
+
 /// Whether exact shorter f16 roundings apply
 /// (`winmac_shader::emit::Options::f16_lean`, `lower::f16_lean`): only with
 /// `WINMAC_F16_LEAN=1`. Produces the same bits as the default exact forms.
