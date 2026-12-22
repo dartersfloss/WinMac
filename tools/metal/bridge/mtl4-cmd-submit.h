@@ -391,7 +391,6 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         [alloc reset];
         [cb4 beginCommandBufferWithAllocator:alloc];
         int cb_open = 1, mid_committed = 0;
-        residency_use_on_m4_cb(cb4);
 
         // Size per-slot TLAB buffer (256 KiB baseline + stream bytes, min 1 MiB).
         size_t want_tlab = (size_t)(((tlab_bytes + (256ull << 10) + 262143ull) & ~262143ull));
@@ -693,7 +692,6 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     [alloc reset]; \
     [cb4 beginCommandBufferWithAllocator:alloc]; \
     cb_open = 1; \
-    residency_use_on_m4_cb(cb4); \
     if (!mtl4_tlab_buf[slot] || mtl4_tlab_cap[slot] < want_tlab) { \
         if (mtl4_tlab_buf[slot]) unresident(mtl4_tlab_buf[slot]); \
         id<MTLBuffer> _tb = [device newBufferWithLength:want_tlab \

@@ -10,9 +10,13 @@ static inline void residency_attach_m4_queue(id<MTL4CommandQueue> q) API_AVAILAB
 {
     if (residency && !detach_on()) [q addResidencySet:residency];
 }
-static inline void residency_use_on_m4_cb(id<MTL4CommandBuffer> cb) API_AVAILABLE(macos(26.0))
+static inline void residency_detach_m4_queue(id<MTL4CommandQueue> q) API_AVAILABLE(macos(26.0))
 {
-    if (residency && detach_on()) [cb useResidencySet:residency];
+    if (residency && !detach_on()) [q removeResidencySet:residency];
+}
+static inline void residency_commit_dirty(const char *where)
+{
+    (void)where;
 }
 #endif
 
@@ -244,10 +248,7 @@ static enum mtl4_probe_result mtl4_probe_queue_locked(
         return MTL4_PROBE_LATE;
     }
     // Flush pending residency updates so probe buffers are guaranteed resident on `q`.
-    os_unfair_lock_lock(&residency_lock);
-    drain_pending_residency();
-    if (residency_dirty) { pace_residency(residency); if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
-    os_unfair_lock_unlock(&residency_lock);
+    residency_commit_dirty(NULL);
 
     u64 t0 = now_ns();
     u64 tok = ++mtl4_probe_seq;
@@ -264,7 +265,6 @@ static enum mtl4_probe_result mtl4_probe_queue_locked(
         return MTL4_PROBE_LATE;
     }
     [pcb beginCommandBufferWithAllocator:pa];
-    residency_use_on_m4_cb(pcb);
     id<MTL4ComputeCommandEncoder> pce = [pcb computeCommandEncoder];
     if (!pce) {
         [pcb endCommandBuffer];
@@ -328,7 +328,7 @@ static int mtl4_replace_queue_locked(const char *reason, u64 at_serial, int fata
     }
 
     if (mtl4_queue) {
-        if (residency && !detach_on()) [(id<MTL4CommandQueue>)mtl4_queue removeResidencySet:residency];
+        residency_detach_m4_queue((id<MTL4CommandQueue>)mtl4_queue);
         if (mtl4_retired_queues) [mtl4_retired_queues addObject:mtl4_queue];
     }
     mtl4_queue = new_q;
@@ -447,7 +447,7 @@ static void mtl4_check_disp_queue_health_locked(
         mtl4_xev.signaledValue = mtl4_xval;
     }
     if (*disp_q_slot) {
-        if (residency && !detach_on()) [(id<MTL4CommandQueue>)*disp_q_slot removeResidencySet:residency];
+        residency_detach_m4_queue((id<MTL4CommandQueue>)*disp_q_slot);
         if (mtl4_retired_queues) [mtl4_retired_queues addObject:*disp_q_slot];
     }
     *disp_q_slot = new_dq;
