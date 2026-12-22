@@ -21,7 +21,7 @@ static BOOL fg_project_size(NSUInteger w, NSUInteger h, NSUInteger outW, NSUInte
     if (outW == 2304 && outH == 1440) return w == 1344 && h == 840; // 16:10 on the Series X profile, Balanced
     if (outW == 2560 && outH == 1440)
         return (w == 1280 && h == 720) || (w == 1472 && h == 828) || (w == 1600 && h == 900) || (w == 1706 && h == 960) || (w == 1728 && h == 972);
-    return outW == 3840 && outH == 2160 && w == 2560 && h == 1440;
+    return outW == 3840 && outH == 2160 && ((w == 2240 && h == 1260) || (w == 2560 && h == 1440));
 }
 
 typedef struct {

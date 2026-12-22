@@ -35,6 +35,8 @@ enum { W = 1920, H = 1080, IW = 1280, IH = 720 };
 enum { W = 2560, H = 1440, IW = 1600, IH = 900 };
 #elif defined(WQHD_QUAL)
 enum { W = 2560, H = 1440, IW = 1706, IH = 960 };
+#elif defined(UHD_SX_BAL)
+enum { W = 3840, H = 2160, IW = 2240, IH = 1260 };
 #elif defined(UHD_QUAL)
 enum { W = 3840, H = 2160, IW = 2560, IH = 1440 };
 #else
