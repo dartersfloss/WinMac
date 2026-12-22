@@ -5,13 +5,20 @@
 // `tex_heap_lock` and `buf_heap_lock` are declared earlier in metal-bridge.sh (for say_memory).
 static os_unfair_lock as_heap_lock = OS_UNFAIR_LOCK_INIT;
 static NSMutableArray<id<MTLHeap>> *as_heaps;
-// Smaller texture heaps fragment less: a heap goes back to the system once its
-// last texture dies, so 16 MiB heaps empty out far more often than 64 MiB ones.
-// WINMAC_METAL_TEX_HEAP_MB overrides (default 16).
+// Smaller texture heaps fragment less on <=32 GB Macs (16 MiB default), while
+// high-RAM Macs (>= 36 GiB working set) default to 64 MiB heaps to cut heap
+// creation and residency-set entries during streaming bursts.
+// WINMAC_METAL_TEX_HEAP_MB overrides explicitly (4..64).
 static NSUInteger tex_heap_bytes(void)
 {
     static NSUInteger v;
-    if (!v) { const char *e = getenv("WINMAC_METAL_TEX_HEAP_MB"); int mb = e ? atoi(e) : 16; v = (NSUInteger)(mb < 4 ? 4 : mb > 64 ? 64 : mb) << 20; }
+    if (!v) {
+        const char *e = getenv("WINMAC_METAL_TEX_HEAP_MB");
+        u64 ws = device ? (u64)device.recommendedMaxWorkingSetSize : 0;
+        int def_mb = ws >= (36ull << 30) ? 64 : 16;
+        int mb = (e && e[0]) ? atoi(e) : def_mb;
+        v = (NSUInteger)(mb < 4 ? 4 : mb > 64 ? 64 : mb) << 20;
+    }
     return v;
 }
 static const NSUInteger RT_HEAP_BYTES = 64ull << 20;
