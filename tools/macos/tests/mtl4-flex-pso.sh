@@ -189,7 +189,8 @@ int main(void) {
             dm.requiredThreadsPerMeshThreadgroup = MTLSizeMake(32, 1, 1);
             id<MTLRenderPipelineState> pm = mtl4_build_render_pipeline_flex(ARCHIVE_KIND_MESH, "mesh-mtl4", dm, km, c_mrt, 0, &err);
             assert(pm != nil);
-            assert(atomic_load(&mtl4_flex_spec_ok) == 4);
+            // Mesh/object pipelines bypass flexible specialization and compile concretely.
+            assert(atomic_load(&mtl4_flex_spec_ok) == 3);
             assert(atomic_load(&mtl4_flex_fallbacks) == 0);
 
             [alloc reset];
