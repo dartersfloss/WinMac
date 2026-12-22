@@ -3104,6 +3104,21 @@ static int load_converter(char *err, size_t errlen)
 // samples to the converter); off until measured. WINMAC_METAL_IR_FLAGS (a
 // number, 0x... allowed) replaces the whole set, for diagnostics. The IR cache
 // keys on the flags (ir_cache_key).
+// Thread-safe check for compute-only bounds-check omission (`WINMAC_METAL_BOUNDS=graphics`
+// or `nobounds_compute`): keeps bit 1 on graphics shaders while dropping it on compute.
+static int ir_compute_nobounds(void)
+{
+    static int on;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("WINMAC_METAL_BOUNDS");
+        on = e && (strcmp(e, "graphics") == 0 || strcmp(e, "nobounds_compute") == 0);
+    });
+    return on;
+}
+
+static uint64_t ir_stage_flags(uint64_t base, int mode, int compute_nobounds);
+
 static uint64_t ir_compat_flags(void)
 {
     static int native_samples = -1;
@@ -3120,9 +3135,8 @@ static uint64_t ir_compat_flags(void)
     if (family < 1010) flags |= 32;
     if (!native_lod_bias_on()) flags |= 8;
     if (native_samples) flags |= 32;
-    // mac: no bounds checks on Apple 10; WINMAC_METAL_BOUNDS=1 keeps them. On a
-    // 16 GB M5 with hardware rays, street walk at 960x544: GPU 64.7 to 62 ms a frame, 15.2 to 15.4-15.5 fps, the
-    // tenth percentile 13.0-13.6 to 14.1-14.7; no GPU errors in six runs. Apple 7 to 9 keep them.
+    // mac: no bounds checks on Apple 10; WINMAC_METAL_BOUNDS=1 keeps them,
+    // `graphics` / `nobounds_compute` keeps them on graphics stages only.
     static int bounds = -1;
     if (bounds < 0) { const char *e = getenv("WINMAC_METAL_BOUNDS"); bounds = e ? strcmp(e, "0") != 0 : family < 1010; }
     if (!bounds) flags &= ~(uint64_t)1;
@@ -3140,14 +3154,31 @@ static int ir_yield_enabled(void)
     return on;
 }
 
-// Configure the shader converter with bounds checks, loop yield on Apple 9/10,
-// globally coherent views, FP64 emulation, and family workarounds for the
-// highest GPU family supported by the device (up to Apple 10).
-static void configure(IRCompiler *compiler)
+// How convert() takes a program: by itself, or as one of the converter's
+// geometry emulation: a vertex program feeding a geometry program (its
+// object function) or the geometry program (a mesh function). `COMPUTE_PLAIN`
+// distinguishes compute pipelines for per-stage converter flags while keeping
+// the same IR cache mode byte as `PLAIN`.
+enum { PLAIN = 0, EMULATED_VERTEX = 1, EMULATED_GEOMETRY = 2, COMPUTE_PLAIN = 3 };
+
+// Single source of truth for per-stage converter compatibility flags used by
+// configure_mode(), msc_pool_convert(), and ir_cache_key().
+static uint64_t ir_stage_flags(uint64_t base, int mode, int compute_nobounds)
+{
+    uint64_t flags = base;
+    if (mode == COMPUTE_PLAIN && compute_nobounds) {
+        flags &= ~(uint64_t)1;
+    }
+    return flags;
+}
+
+// Configure the shader converter for `mode` with bounds checks, loop yield on
+// Apple 9/10, globally coherent views, FP64 emulation, and family workarounds.
+static void configure_mode(IRCompiler *compiler, int mode)
 {
     int family = gpu_family;
     int yield = ir_yield_enabled();
-    uint64_t flags = ir_compat_flags();
+    uint64_t flags = ir_stage_flags(ir_compat_flags(), mode, ir_compute_nobounds());
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
@@ -3158,10 +3189,11 @@ static void configure(IRCompiler *compiler)
     if (ir.ShaderDetection) ir.ShaderDetection(compiler, family >= 1008);
 }
 
-// How convert() takes a program: by itself, or as one of the converter's
-// geometry emulation: a vertex program feeding a geometry program (its
-// object function) or the geometry program (a mesh function).
-enum { PLAIN = 0, EMULATED_VERTEX = 1, EMULATED_GEOMETRY = 2 };
+// Retained wrapper for standalone callers (e.g. matmul-convert.sh).
+static void configure(IRCompiler *compiler)
+{
+    configure_mode(compiler, PLAIN);
+}
 
 // The attribute index the converter gave vertex input `name` (its
 // "vertex_inputs" entry's "index"), or -1 if the program reads no such input.
@@ -3197,10 +3229,12 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
     // The converter's flags too: a library converted with other flags is another library.
-    uint64_t flags = ir_compat_flags();
+    // Normalize COMPUTE_PLAIN to PLAIN so cache keys remain identical when compute_nobounds is 0.
+    uint64_t flags = ir_stage_flags(ir_compat_flags(), mode, ir_compute_nobounds());
+    uint32_t key_mode = (mode == COMPUTE_PLAIN) ? (uint32_t)PLAIN : (uint32_t)mode;
     int def_yield = (gpu_family >= 1009);
     if (ir_yield_enabled() != def_yield) flags ^= (1ull << 63);
-    uint32_t hdr[5] = {(uint32_t)mode, (uint32_t)dual, (uint32_t)gpu_family, (uint32_t)flags, (uint32_t)(flags >> 32)};
+    uint32_t hdr[5] = {key_mode, (uint32_t)dual, (uint32_t)gpu_family, (uint32_t)flags, (uint32_t)(flags >> 32)};
     CC_SHA256_Update(&ctx, hdr, sizeof(hdr));
     CC_SHA256_Update(&ctx, (const void *)(uintptr_t)dxil, (CC_LONG)len);
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
@@ -3325,7 +3359,9 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
     if (!library) {
         NSMutableData *bytes = nil;
         int yield_on = ir_yield_enabled();
-        int pool_rc = msc_pool_convert(dxil, len, mode, dual, gpu_family, yield_on, ir_compat_flags(),
+        int conv_mode = (mode == COMPUTE_PLAIN) ? PLAIN : mode;
+        uint64_t stage_flags = ir_stage_flags(ir_compat_flags(), mode, ir_compute_nobounds());
+        int pool_rc = msc_pool_convert(dxil, len, conv_mode, dual, gpu_family, yield_on, stage_flags,
                                        &bytes, &entry, &reflected, err, errlen);
         if (pool_rc == 0) {
             ir_inflight_release(key, owns_inflight);
@@ -3338,7 +3374,7 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
             }
             convert_enter();
             IRCompiler *compiler = ir.CompilerCreate();
-            configure(compiler);
+            configure_mode(compiler, mode);
             if (dual) {
                 if (!ir.DualSource) {
                     snprintf(err, errlen, "this converter has no dual-source blending");
@@ -3349,7 +3385,7 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
                 }
                 ir.DualSource(compiler, 1);
             }
-            if (mode != PLAIN) {
+            if (conv_mode != PLAIN) {
                 if (!ir.EnableEmulation || !ir.HasGeometryShader || !ir.InputTopology) {
                     snprintf(err, errlen, "this converter has no geometry emulation");
                     ir.CompilerDestroy(compiler);
@@ -3554,7 +3590,7 @@ static NTSTATUS make_pipeline(void *p)
         u64 t = now_ns();
         NSString *json = nil;
         struct converted_fn cfn = {0};
-        id<MTLFunction> function = convert_as_ex(a->dxil, a->len, PLAIN, NULL, 0, a->err, sizeof(a->err), &json, &cfn);
+        id<MTLFunction> function = convert_as_ex(a->dxil, a->len, COMPUTE_PLAIN, NULL, 0, a->err, sizeof(a->err), &json, &cfn);
         a->convert_us = (now_ns() - t) / 1000;
         if (!function) {
             a->ok = not_cached ? 2 : 0;
