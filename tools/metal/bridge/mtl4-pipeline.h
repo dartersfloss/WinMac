@@ -1580,6 +1580,18 @@ static id<MTLRenderPipelineState> mtl4_build_render_pipeline_flex(
     if (!mtl4_flex_pso_on() || dual || !base_key) {
         return mtl4_build_render_pipeline(archive_kind, label, d4, out_err);
     }
+    // On Apple family 9 (macOS 27.2.1; families 7/8/10 untested), specializing
+    // MTL4MeshRenderPipelineDescriptor triggers IOGPU error 11 (invalid command
+    // on MRT draws with writeMask=0 when blend/writeMask are unspecialized) and
+    // IOGPU error 3 (when pixelFormat is unspecialized). Route mesh/object
+    // pipelines and fragmentless render pipelines through concrete compilation.
+    if (![d4 isKindOfClass:[MTL4RenderPipelineDescriptor class]]) {
+        return mtl4_build_render_pipeline(archive_kind, label, d4, out_err);
+    }
+    MTL4RenderPipelineDescriptor *r4 = (MTL4RenderPipelineDescriptor *)d4;
+    if (!r4.fragmentFunctionDescriptor) {
+        return mtl4_build_render_pipeline(archive_kind, label, d4, out_err);
+    }
     int has_color = 0;
     for (int i = 0; i < 8; i++) if (colors[i]) { has_color = 1; break; }
     if (!has_color) {
@@ -1600,14 +1612,8 @@ static id<MTLRenderPipelineState> mtl4_build_render_pipeline_flex(
     if (basePso) {
         atomic_fetch_add_explicit(&mtl4_flex_base_hits, 1, memory_order_relaxed);
     } else {
-        MTL4PipelineDescriptor *baseD = [d4 copy];
-        if ([baseD isKindOfClass:[MTL4RenderPipelineDescriptor class]]) {
-            mtl4_unspecialize_colors(((MTL4RenderPipelineDescriptor *)baseD).colorAttachments, colors);
-        } else if ([baseD isKindOfClass:[MTL4MeshRenderPipelineDescriptor class]]) {
-            mtl4_unspecialize_colors(((MTL4MeshRenderPipelineDescriptor *)baseD).colorAttachments, colors);
-        } else {
-            return mtl4_build_render_pipeline(archive_kind, label, d4, out_err);
-        }
+        MTL4RenderPipelineDescriptor *baseD = [r4 copy];
+        mtl4_unspecialize_colors(baseD.colorAttachments, colors);
         NSError *base_err = nil;
         basePso = mtl4_build_render_pipeline(archive_kind, label, baseD, &base_err);
         if (basePso) {

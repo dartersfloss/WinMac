@@ -131,7 +131,103 @@ int main(void) {
             assert(atomic_load(&mtl4_flex_spec_ok) == 3);
             assert(atomic_load(&mtl4_flex_fallbacks) == 0);
 
-            printf("mtl4-flex-pso: PASS (base_hits=%llu spec_ok=%llu fallbacks=%llu, archive reload verified)\n",
+            // Execute real Metal 4 render pass with specialized PSO + mesh MRT wm1=0 check.
+            id<MTL4CommandQueue> q = [device newMTL4CommandQueue];
+            id<MTL4CommandAllocator> alloc = [device newCommandAllocator];
+            id<MTL4CommandBuffer> cb = [device newCommandBuffer];
+            assert(q && alloc && cb);
+            MTLTextureDescriptor *td0 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:32 height:32 mipmapped:NO];
+            td0.usage = MTLTextureUsageRenderTarget;
+            td0.storageMode = MTLStorageModePrivate;
+            id<MTLTexture> rt0 = [device newTextureWithDescriptor:td0];
+            MTLTextureDescriptor *td1 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB width:32 height:32 mipmapped:NO];
+            td1.usage = MTLTextureUsageRenderTarget;
+            td1.storageMode = MTLStorageModePrivate;
+            id<MTLTexture> rt1 = [device newTextureWithDescriptor:td1];
+            MTLResidencySetDescriptor *rsd = [MTLResidencySetDescriptor new];
+            rsd.initialCapacity = 8;
+            id<MTLResidencySet> rs = [device newResidencySetWithDescriptor:rsd error:&err];
+            [rs addAllocation:rt0];
+            [rs addAllocation:rt1];
+            [rs commit];
+            [rs requestResidency];
+            [q addResidencySet:rs];
+
+            NSString *msrc =
+                @"#include <metal_stdlib>\nusing namespace metal;\n"
+                 "struct VOut { float4 pos [[position]]; };\n"
+                 "struct FOut { float4 c0 [[color(0)]]; float4 c1 [[color(1)]]; };\n"
+                 "fragment FOut fmain() { return FOut{float4(1,0,0,1), float4(0,1,0,1)}; }\n"
+                 "using MeshT = mesh<VOut, void, 3, 1, topology::triangle>;\n"
+                 "[[mesh]] void mmain(MeshT out, uint tid [[thread_index_in_threadgroup]]) {\n"
+                 "  if (tid == 0) { out.set_primitive_count(1); out.set_vertex(0, VOut{float4(-1,-1,0.5,1)});\n"
+                 "    out.set_vertex(1, VOut{float4(3,-1,0.5,1)}); out.set_vertex(2, VOut{float4(-1,3,0.5,1)});\n"
+                 "    out.set_index(0,0); out.set_index(1,1); out.set_index(2,2); }\n"
+                 "}\n";
+            id<MTLLibrary> mlib = [device newLibraryWithSource:msrc options:nil error:&err];
+            assert(mlib != nil);
+            struct converted_fn mfn = { .lib = mlib, .entry = @"mmain" };
+            struct converted_fn mffn = { .lib = mlib, .entry = @"fmain" };
+            mtl4_compilers[ARCHIVE_KIND_MESH][0] = comp;
+            mtl4_serializers[ARCHIVE_KIND_MESH][0] = ser;
+            pthread_rwlock_init(&mtl4_slot_rwlock[ARCHIVE_KIND_MESH][0], NULL);
+            u64 c_mrt[8] = { (u64)MTLPixelFormatRGBA8Unorm_sRGB, (u64)MTLPixelFormatRGBA8Unorm, 0 };
+            NSData *km = mtl4_flex_base_key(2, "mesh-1", 6, NULL, 0, "mfrag-1", 7, c_mrt, 1, 0, 32, 1, 1, NULL, 0);
+            MTL4MeshRenderPipelineDescriptor *dm = [MTL4MeshRenderPipelineDescriptor new];
+            dm.meshFunctionDescriptor = mtl4_fn_desc(&mfn);
+            dm.fragmentFunctionDescriptor = mtl4_fn_desc(&mffn);
+            dm.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm_sRGB;
+            dm.colorAttachments[0].blendingState = MTL4BlendStateDisabled;
+            dm.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+            dm.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            dm.colorAttachments[1].blendingState = MTL4BlendStateDisabled;
+            dm.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
+            dm.rasterSampleCount = 1;
+            dm.rasterizationEnabled = YES;
+            dm.maxTotalThreadsPerMeshThreadgroup = 32;
+            dm.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = YES;
+            dm.requiredThreadsPerMeshThreadgroup = MTLSizeMake(32, 1, 1);
+            id<MTLRenderPipelineState> pm = mtl4_build_render_pipeline_flex(ARCHIVE_KIND_MESH, "mesh-mtl4", dm, km, c_mrt, 0, &err);
+            assert(pm != nil);
+            // Mesh/object pipelines bypass flexible specialization and compile concretely.
+            assert(atomic_load(&mtl4_flex_spec_ok) == 3);
+            assert(atomic_load(&mtl4_flex_fallbacks) == 0);
+
+            [alloc reset];
+            [cb beginCommandBufferWithAllocator:alloc];
+            MTL4RenderPassDescriptor *rpd0 = [MTL4RenderPassDescriptor new];
+            rpd0.colorAttachments[0].texture = rt0;
+            rpd0.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rpd0.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTL4RenderCommandEncoder> enc0 = [cb renderCommandEncoderWithDescriptor:rpd0];
+            [enc0 setRenderPipelineState:p3];
+            [enc0 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [enc0 endEncoding];
+            MTL4RenderPassDescriptor *rpd1 = [MTL4RenderPassDescriptor new];
+            rpd1.colorAttachments[0].texture = rt1;
+            rpd1.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rpd1.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rpd1.colorAttachments[1].texture = rt0;
+            rpd1.colorAttachments[1].loadAction = MTLLoadActionLoad;
+            rpd1.colorAttachments[1].storeAction = MTLStoreActionStore;
+            id<MTL4RenderCommandEncoder> enc1 = [cb renderCommandEncoderWithDescriptor:rpd1];
+            [enc1 setRenderPipelineState:pm];
+            [enc1 drawMeshThreadgroups:MTLSizeMake(1, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc1 endEncoding];
+            [cb endCommandBuffer];
+            __block dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block NSError *fb_err = nil;
+            MTL4CommitOptions *opts = [MTL4CommitOptions new];
+            [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+                fb_err = fb.error;
+                dispatch_semaphore_signal(sem);
+            }];
+            id<MTL4CommandBuffer> cbs[1] = { cb };
+            [q commit:cbs count:1 options:opts];
+            assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+            assert(fb_err == nil);
+
+            printf("mtl4-flex-pso: PASS (base_hits=%llu spec_ok=%llu fallbacks=%llu, archive reload + GPU draws verified)\n",
                 (unsigned long long)atomic_load(&mtl4_flex_base_hits),
                 (unsigned long long)atomic_load(&mtl4_flex_spec_ok),
                 (unsigned long long)atomic_load(&mtl4_flex_fallbacks));
