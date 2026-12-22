@@ -203,6 +203,13 @@ fn soffset_counts_toward_the_code_tables_range_check_on_the_gpu() {
     run_on_the_gpu(&native_with(Some(8)), &want);
 }
 
+/// At the end of the 16-byte view, even lane zero reads out of range.
+#[cfg(windows)]
+#[test]
+fn soffset_at_the_end_of_the_code_table_reads_zero_on_the_gpu() {
+    run_on_the_gpu(&native_with(Some(16)), &[0; 32]);
+}
+
 #[cfg(windows)]
 fn run_on_the_gpu(program: &NativeProgram, want: &[u32]) {
     use super::host::{Dispatch, Host, Root, View};
@@ -230,9 +237,6 @@ fn run_on_the_gpu(program: &NativeProgram, want: &[u32]) {
         v.validate(&mut shader.dxil.clone())
             .expect("DXIL validation failed");
     }
-    let want: Vec<u32> = (0..32)
-        .map(|i| [11, 22, 33, 44, 0, 0, 0, 0][i % 8])
-        .collect();
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
