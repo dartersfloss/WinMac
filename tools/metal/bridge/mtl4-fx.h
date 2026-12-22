@@ -926,48 +926,27 @@ static BOOL present_mtl4_body_impl(
                 BOOL cut = project && (fg_snap_reset || fg_snap_dt > 0.180f
                     || (fg_prev_time_ns && now_ns() - fg_prev_time_ns > 180000000ull));
                 if (project) use_int_prev = 0;
-                static int fg_int_prev_ready;
-                static u64 fg_int_prev_w, fg_int_prev_h, fg_int_prev_fmt;
-                int prev_matches;
-                if (use_int_prev) {
-                    if (!fg_int_prev_ready || fg_int_prev_w != (u64)out_w
-                        || fg_int_prev_h != (u64)out_h || fg_int_prev_fmt != (u64)src.pixelFormat || cut) {
-                        fg_need_reset = 1;
-                        fg_int_prev_ready = 1;
-                        fg_int_prev_w = (u64)out_w;
-                        fg_int_prev_h = (u64)out_h;
-                        fg_int_prev_fmt = (u64)src.pixelFormat;
-                    }
-                    prev_matches = 1;
-                } else {
-                    prev_matches = atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
-                        && fg_prev_split == split && !cut
-                        && fg_prev_color != nil
-                        && fg_prev_w == (u64)out_w && fg_prev_h == (u64)out_h
-                        && fg_prev_fmt == (u64)src.pixelFormat
-                        && (fg_prev_usage & (u64)col_u) == (u64)col_u;
-                }
+                int prev_matches = atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
+                    && fg_prev_split == split && !cut
+                    && fg_prev_color != nil
+                    && fg_prev_w == (u64)out_w && fg_prev_h == (u64)out_h
+                    && fg_prev_fmt == (u64)src.pixelFormat
+                    && (fg_prev_usage & (u64)col_u) == (u64)col_u;
                 fg_prev_split = split;
                 if (!prev_matches || !drawable_interp) {
                     fg_project_ready = fg_was_projected = NO;
-                    if (!use_int_prev) {
-                        id<MTLTexture> seed = mfx_ensure_private_tex(
-                            &fg_prev_color, &fg_prev_w, &fg_prev_h, &fg_prev_fmt, &fg_prev_usage,
-                            out_w, out_h, src.pixelFormat, col_u, nil);
-                        if (seed) {
-                            fg_seed_dst = seed;
-                            fg_seeded_this_frame = 1;
-                            atomic_store_explicit(&fg_prev_ready, 1, memory_order_release);
-                            fg_need_reset = 1;
-                            fg_prev_time_ns = now_ns();
-                        } else {
-                            atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
-                            fg_need_reset = 1;
-                        }
-                    } else {
+                    id<MTLTexture> seed = mfx_ensure_private_tex(
+                        &fg_prev_color, &fg_prev_w, &fg_prev_h, &fg_prev_fmt, &fg_prev_usage,
+                        out_w, out_h, src.pixelFormat, col_u, nil);
+                    if (seed) {
+                        fg_seed_dst = seed;
+                        fg_seeded_this_frame = 1;
                         atomic_store_explicit(&fg_prev_ready, 1, memory_order_release);
                         fg_need_reset = 1;
                         fg_prev_time_ns = now_ns();
+                    } else {
+                        atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
+                        fg_need_reset = 1;
                     }
                     drawable_interp = nil;
                 } else {
@@ -987,10 +966,8 @@ static BOOL present_mtl4_body_impl(
                     int skip_interp = hitch_skip && elapsed_s > prev_ema * 2.0 && elapsed_s > 0.080;
                     int bail_hold = hitch_skip && elapsed_s > prev_ema * 1.35 && elapsed_s > 0.050;
                     if (skip_interp) {
-                        if (!use_int_prev) {
-                            fg_seed_dst = fg_prev_color;
-                            fg_seeded_this_frame = 1;
-                        }
+                        fg_seed_dst = fg_prev_color;
+                        fg_seeded_this_frame = 1;
                         fg_need_reset = 1;
                         drawable_interp = nil;
                     } else {
@@ -1139,7 +1116,7 @@ static BOOL present_mtl4_body_impl(
                                 }
                                 last_risk = risky;
                             }
-                            id<MTLTexture> prev_c = use_int_prev ? nil : fg_prev_color;
+                            id<MTLTexture> prev_c = fg_prev_color;
                             id<MTLBuffer> fgubuf = mtl4_pres_ubuf[fg_slot];
                             size_t fguused = 0;
                             if (fg_gth) {
@@ -1155,7 +1132,7 @@ static BOOL present_mtl4_body_impl(
                             if (!projected) {
                                 fg_project_ready = NO;
                                 fg4.colorTexture = cur_c;
-                                fg4.prevColorTexture = prev_c;
+                                fg4.prevColorTexture = use_int_prev ? nil : prev_c;
                                 fg4.depthTexture = fg_depth_r32f;
                                 fg4.motionTexture = fg_motion_snap;
                                 fg4.uiTexture = split ? src : nil;
@@ -1280,14 +1257,12 @@ static BOOL present_mtl4_body_impl(
                             disp_bail_hold = bail_hold;
 
                             present_src = split ? src : cur_c;
-                            if (!use_int_prev) {
-                                id<MTLTexture> tmp_t = fg_prev_color; fg_prev_color = fg_curr_color; fg_curr_color = tmp_t;
-                                u64 tmp_u;
-                                tmp_u = fg_prev_w; fg_prev_w = fg_curr_w; fg_curr_w = tmp_u;
-                                tmp_u = fg_prev_h; fg_prev_h = fg_curr_h; fg_curr_h = tmp_u;
-                                tmp_u = fg_prev_fmt; fg_prev_fmt = fg_curr_fmt; fg_curr_fmt = tmp_u;
-                                tmp_u = fg_prev_usage; fg_prev_usage = fg_curr_usage; fg_curr_usage = tmp_u;
-                            }
+                            id<MTLTexture> tmp_t = fg_prev_color; fg_prev_color = fg_curr_color; fg_curr_color = tmp_t;
+                            u64 tmp_u;
+                            tmp_u = fg_prev_w; fg_prev_w = fg_curr_w; fg_curr_w = tmp_u;
+                            tmp_u = fg_prev_h; fg_prev_h = fg_curr_h; fg_curr_h = tmp_u;
+                            tmp_u = fg_prev_fmt; fg_prev_fmt = fg_curr_fmt; fg_curr_fmt = tmp_u;
+                            tmp_u = fg_prev_usage; fg_prev_usage = fg_curr_usage; fg_curr_usage = tmp_u;
                             fg_paced_real = bail_hold ? 0 : 1;
                             fg_pace_dt = bail_hold ? 0.0 : half_dt;
                         } else {
