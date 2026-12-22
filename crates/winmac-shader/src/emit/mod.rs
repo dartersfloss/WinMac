@@ -595,6 +595,14 @@ pub mod host_slot {
 /// The loop limit without an override: 2^14.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 
+/// Whether the host keeps a top level's instances in places of their own rather than in the title's order, so that it can refit it
+/// (`WINMAC_METAL_RT_TOP_REFIT` above 0): the title's index of an instance, 16 bits, is then in the top bytes of its ID and of
+/// its contribution, which are both 24 bits. Part of the translation: the shader cache keys on it.
+pub fn ray_places() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WINMAC_METAL_RT_TOP_REFIT").is_ok_and(|v| v.trim().parse::<u32>().is_ok_and(|n| n > 0)))
+}
+
 /// The iteration count after which a translated loop is left, per lane and
 /// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
 ///

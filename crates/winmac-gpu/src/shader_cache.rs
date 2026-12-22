@@ -420,6 +420,15 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    // And instances in places of their own (`WINMAC_METAL_RT_TOP_REFIT`); off, nothing.
+    let key = if winmac_shader::emit::ray_places() {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"ray places");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the four-dword loads (`WINMAC_SHADER_OPT=64`); off, nothing.
     let key = if options.wide_loads {
         let mut h = blake3::Hasher::new();

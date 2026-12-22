@@ -975,6 +975,17 @@ pub(crate) fn metal_rt_refit() -> bool {
     metal_rt_and(&ON, "WINMAC_METAL_RT_REFIT", "a bottom level's update where it stands is a Metal refit")
 }
 
+/// mac, `WINMAC_METAL_RT_TOP_REFIT` (0 unless set; needs [`metal_rt`]): the title builds its top levels anew each frame. A
+/// number: while their entries keep their places a top level is refitted where it stands, at most so many times in a row,
+/// then built in full. The rays meet the same triangles either way.
+pub(crate) fn metal_rt_top_refit() -> u32 {
+    static ON: OnceLock<u32> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("WINMAC_METAL_RT_TOP_REFIT").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
+        if metal_rt() { asked } else { 0 }
+    })
+}
+
 /// mac, `WINMAC_METAL_RT_FAST_TRACE` (0 unless set; needs [`metal_rt`]; not measured on any Apple family yet):
 /// which structures are built for faster ray traversal (`MTLAccelerationStructureUsagePreferFastIntersection`)
 /// at the cost of slower builds. `1`: every top level. `2`: also the bottom levels the title asks to trace fast

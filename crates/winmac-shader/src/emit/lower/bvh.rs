@@ -535,6 +535,18 @@ impl Lower<'_> {
         Ok(())
     }
 
+    /// The ID (202, 208) or the contribution (214, 215) of a query's instance: 24 bits, with [`super::super::ray_places`] under
+    /// half of the title's index.
+    fn instance_word(&mut self, block: usize, rq: V, opcode: u32) -> V {
+        let i32t = self.s.t.i32;
+        let word = self.s.op(block, "rayQuery_StateScalar.i32", super::Attr::ReadOnly, i32t, opcode, &[rq]);
+        if !super::super::ray_places() {
+            return word;
+        }
+        let low = self.s.m.i32(0x00FF_FFFF);
+        self.s.m.bin(block, Bin::And, word, low)
+    }
+
     /// The stepping instruction: the query's next candidate, or once its
     /// committed hit where the walk has not seen it, as what the walk's
     /// triangle code reads of a triangle node (`ir::sites::Fed`).
@@ -578,7 +590,7 @@ impl Lower<'_> {
         let front_c = self.s.op(cand, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1t, 191, &[rq]);
         let u_c = self.s.op(cand, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 193, &[rq, x0]);
         let v_c = self.s.op(cand, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 193, &[rq, x1]);
-        let n_c = self.s.op(cand, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 214, &[rq]);
+        let n_c = self.instance_word(cand, rq, 214);
         let g_c = self.s.op(cand, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 203, &[rq]);
         let p_c = self.s.op(cand, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 204, &[rq]);
         self.s.m.terminate(cand, Term::Br(join));
@@ -591,7 +603,7 @@ impl Lower<'_> {
         let front_l = self.s.op(last, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1t, 192, &[rq]);
         let u_l = self.s.op(last, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 194, &[rq, x0]);
         let v_l = self.s.op(last, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 194, &[rq, x1]);
-        let n_l = self.s.op(last, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 215, &[rq]);
+        let n_l = self.instance_word(last, rq, 215);
         let g_l = self.s.op(last, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
         let p_l = self.s.op(last, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 210, &[rq]);
         let nearer = self.s.m.cmp(last, pred::OLT, t_l, extent);
@@ -772,12 +784,20 @@ impl Lower<'_> {
             let state = |l: &mut Self, opcode: u32| l.s.op(l.cur, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, opcode, &[rq]);
             match field {
                 Field::InstanceBase => vec![l.s.m.i32(0)],
-                // CommittedInstanceIndex / CandidateInstanceIndex.
+                // CommittedInstanceIndex / CandidateInstanceIndex; or the title's index out of the top bytes of the two below.
+                Field::InstanceIndex if super::super::ray_places() => {
+                    let (id, contribution) = (state(l, if candidate { 202 } else { 208 }), state(l, if candidate { 214 } else { 215 }));
+                    let (top, high, eight) = (l.s.m.i32(24), l.s.m.i32(0xFF00), l.s.m.i32(16));
+                    let id = l.s.m.bin(c, Bin::LShr, id, eight);
+                    let id = l.s.m.bin(c, Bin::And, id, high);
+                    let contribution = l.s.m.bin(c, Bin::LShr, contribution, top);
+                    vec![l.s.m.bin(c, Bin::Or, id, contribution)]
+                }
                 Field::InstanceIndex => vec![state(l, if candidate { 201 } else { 207 })],
                 // InstanceID.
-                Field::InstanceId => vec![state(l, if candidate { 202 } else { 208 })],
+                Field::InstanceId => vec![l.instance_word(c, rq, if candidate { 202 } else { 208 })],
                 // InstanceContributionToHitGroupIndex.
-                Field::InstanceContribution => vec![state(l, if candidate { 214 } else { 215 })],
+                Field::InstanceContribution => vec![l.instance_word(c, rq, if candidate { 214 } else { 215 })],
                 // GeometryIndex, in the node's place: above its low byte.
                 Field::TriangleGeometry => {
                     let g = state(l, if candidate { 203 } else { 209 });

@@ -5527,7 +5527,7 @@ static const char *const RT_VIEW_SOURCE =
     "    q.next();\n"
     "    float4 colour = float4(0.02f, 0.02f, 0.04f, 1.0f);\n"
     "    if (q.get_committed_intersection_type() == intersection_type::triangle) {\n"
-    "        uint id = q.get_committed_user_instance_id();\n"
+    "        uint id = q.get_committed_user_instance_id() & 0xFFFFFFu;\n"
     "        float z = a.top - q.get_committed_distance();\n"
     "        float h = saturate((z - a.low) / max(a.high - a.low, 1e-3f));\n"
     "        uint x = id * 2654435761u + 0x9e3779b9u;\n"
@@ -8208,7 +8208,10 @@ static NTSTATUS submit(void *p)
                 GT_ACCEL_KIND(GT_ACCEL + 2)
                 if (gt_cur) gt_cur->calls++;
                 if (enc_note) [enc_note appendFormat:@" [top at %llu: %lu bytes, scratch %llu at %llu of %lu, at most %llu instances, records from %llu of %lu]", at, (unsigned long)((id<MTLAccelerationStructure>)OBJ(o[0])).size, o[2], rt_at, (unsigned long)rt_scratch.length, o[7], o[4], (unsigned long)((id<MTLBuffer>)OBJ(o[3])).length];
-                [accel buildAccelerationStructure:OBJ(o[0]) descriptor:rt_top(o[3], o[4], o[5], o[6], o[7], o[1]) scratchBuffer:rt_scratch scratchBufferOffset:rt_at];
+                if (o[1] & 0x100) // RT_REFIT: as many entries as it was built with, read again; the tree keeps its shape
+                    [accel refitAccelerationStructure:OBJ(o[0]) descriptor:rt_top(o[3], o[4], o[5], o[6], o[7], o[1] & 0xff) destination:nil scratchBuffer:rt_scratch scratchBufferOffset:rt_at];
+                else
+                    [accel buildAccelerationStructure:OBJ(o[0]) descriptor:rt_top(o[3], o[4], o[5], o[6], o[7], o[1]) scratchBuffer:rt_scratch scratchBufferOffset:rt_at];
                 END_ACCEL_RUN
                 break;
             }

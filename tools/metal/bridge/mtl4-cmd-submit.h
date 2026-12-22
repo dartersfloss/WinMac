@@ -2244,9 +2244,14 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     acc_has_tlas = 0;
                 }
                 MTL4IndirectInstanceAccelerationStructureDescriptor *tdesc =
-                    rt_top4(o[3], o[4], o[5], o[6], o[7], o[1]);
-                [ce4 buildAccelerationStructure:OBJ(o[0]) descriptor:tdesc
-                                  scratchBuffer:MTL4BufferRangeMake(rt_scratch.gpuAddress + rt_at, rt_need)];
+                    rt_top4(o[3], o[4], o[5], o[6], o[7], o[1] & 0xff);
+                MTL4BufferRange tscratch = MTL4BufferRangeMake(rt_scratch.gpuAddress + rt_at, rt_need);
+                // RT_REFIT, as for a bottom level: as many entries as it was built with, read again; the tree keeps its shape.
+                if (o[1] & 0x100) {
+                    [ce4 refitAccelerationStructure:OBJ(o[0]) descriptor:tdesc destination:nil scratchBuffer:tscratch];
+                } else {
+                    [ce4 buildAccelerationStructure:OBJ(o[0]) descriptor:tdesc scratchBuffer:tscratch];
+                }
                 if (acc_n < 256) {
                     acc_dst[acc_n] = o[0]; acc_src[acc_n] = 0; acc_sb[acc_n] = rt_at; acc_se[acc_n] = rt_at + rt_need; acc_n++;
                 }

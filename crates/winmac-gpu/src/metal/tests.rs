@@ -3212,6 +3212,131 @@ fn a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_
     m.release(counts.handle);
 }
 
+/// `WINMAC_METAL_RT_TOP_REFIT`: a top level built again where it stands is a refit while its entries keep their places, and
+/// then the rays hit what they hit in one built in full for the same entries: after all of them moved a little, after a few went,
+/// came or were given another place, bottom level, ID or mask. Entries that moved too far, or a refit too many in a row, make a full build.
+#[test]
+fn a_top_level_refitted_for_its_new_entries_traces_as_one_built_for_them() {
+    let name = "a_top_level_refitted_for_its_new_entries_traces_as_one_built_for_them";
+    let Some(m) = bridge(name) else { return };
+    // With the arrays in each build's own buffer, and in buffers that stay with the object (`WINMAC_METAL_RT_ORDERED`).
+    for bits in [16, 16 | 32] {
+        refits_against_builds(m, bits);
+    }
+}
+
+fn refits_against_builds(m: &Metal, bits: u64) {
+    use crate::rt::{Described, Geometry, Job};
+    rt::switches_for_test(bits);
+    let memory = Memory::new(1 << 20);
+    memory::wrap(memory.at as usize, memory.len);
+    let base = memory.at as u64;
+    let (square, triangle) = (0x1000usize, 0x2000usize);
+    for (at, corners) in [(square, &[[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]][..]), (triangle, &[[0.0, 0.0, 0.0], [0.7, 0.0, 0.0], [0.0, 0.7, 0.0]][..])] {
+        for (k, c) in corners.iter().flatten().enumerate() {
+            memory.words()[at / 4 + k] = c.to_bits();
+        }
+    }
+    let bottom = |dest: u64, at: usize, vertices: u32| Job {
+        dest,
+        top: false,
+        flags: 0,
+        count: 1,
+        geometries: vec![Geometry {
+            described: Described { flags: 1, index_format: 0, vertex_format: 6, transform: 0, indices: 0, vertices, ib: 0, vb: base + at as u64, stride: 12, swap: false },
+            vertex_len: 12 * u64::from(vertices),
+            index_len: 0,
+            transform: None,
+        }],
+        instances: Vec::new(),
+    };
+    let (squares, triangles, top) = (base + 0xD_0000, base + 0xD_1000, base + 0xD_2000);
+    let entry = |x: f32, y: f32, z: f32, id: u32, names: u64| {
+        let mut d = [0u32; 16];
+        for (k, f) in [0.8f32, 0.0, 0.0, x, 0.0, 0.8, 0.0, y, 0.0, 0.0, 1.0, z].iter().enumerate() {
+            d[k] = f.to_bits();
+        }
+        d[12] = id | 0xFF << 24;
+        d[14] = names as u32;
+        d[15] = (names >> 32) as u32;
+        d
+    };
+    let level = |dest: u64, entries: &[[u32; 16]]| Job { dest, top: true, flags: 8, count: entries.len() as u32, geometries: Vec::new(), instances: entries.to_vec() };
+    let counts = m.new_buffer(1 << 16).expect("a buffer");
+    let (_, _pins) = memory::collecting(|| {
+        let mut s = Stream::default();
+        let mut kept = rt::record_jobs(m, &mut s, vec![bottom(squares, square, 6), bottom(triangles, triangle, 3)], false);
+        // The hits of 256x256 rays straight down over 16 x 16, and the sum of the IDs they hit.
+        let mut trace = |s: &mut Stream, of: u64| -> [u32; 2] {
+            // SAFETY: the buffer's own first two dwords; no GPU work is on it.
+            unsafe { (counts.cpu as *mut u32).write_bytes(0, 2) };
+            s.rt_view(rt::structure(of).expect("a top level").object.handle, Some((counts.handle, 0)), [256, 256], [8.0, 8.0, 8.0, 100.0, -1.0, 2.0]);
+            let serial = m.submit(s).expect("submit");
+            assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0);
+            *s = Stream::default();
+            // SAFETY: as above; the GPU is done.
+            unsafe { [(counts.cpu as *const u32).read_volatile(), (counts.cpu as *const u32).add(1).read_volatile()] }
+        };
+        let mut entries: Vec<_> = (0..200u32).map(|i| entry((i % 16) as f32, (i / 16) as f32, (i % 7) as f32, i + 1, if i % 3 == 0 { triangles } else { squares })).collect();
+        let mut fresh = base + 0xE_0000;
+        let mut step = |what: &str, entries: &[[u32; 16]], refit: bool, s: &mut Stream, kept: &mut Vec<rt::Kept>| {
+            let before = rt::top_refit_counts();
+            kept.extend(rt::record_jobs(m, s, vec![level(top, entries)], false));
+            let after = rt::top_refit_counts();
+            assert_eq!((after[0] - before[0], after[1] + after[2] + after[3] - before[1] - before[2] - before[3]), (u64::from(refit), u64::from(!refit)), "{what}: a refit or a full build");
+            let got = trace(s, top);
+            fresh += 0x1000;
+            kept.extend(rt::record_jobs(m, s, vec![level(fresh, entries)], false));
+            assert_eq!(got, trace(s, fresh), "{what}: hits and IDs, against one built for these entries");
+            let (room, side) = rt::top_room_for_test(top);
+            assert!(room >= entries.len() && side.is_none_or(|s| s >= room), "{what}: {room} places, arrays for {side:?}");
+            assert!(got[0] > 5000, "{what}: {} hits", got[0]);
+            got
+        };
+        // One of all zeros, as the title has some: an object that comes to it later is hit all the same.
+        let real = std::mem::replace(&mut entries[60], { let mut d = [0u32; 16]; (d[12], d[14], d[15]) = (61 | 0xFF << 24, squares as u32, (squares >> 32) as u32); d });
+        let first = step("the first build", &entries, false, &mut s, &mut kept);
+        entries[60] = real;
+        for (i, e) in entries.iter_mut().enumerate() {
+            e[3] = (f32::from_bits(e[3]) + 0.1 * (i % 5) as f32).to_bits();
+        }
+        let moved = step("all moved a little", &entries, true, &mut s, &mut kept);
+        assert_ne!(first, moved);
+        entries.truncate(199);
+        step("one went", &entries, true, &mut s, &mut kept);
+        // The camera moves: everything by the same; and the title's order is another.
+        for e in entries.iter_mut() {
+            (e[3], e[7]) = ((f32::from_bits(e[3]) + 0.7).to_bits(), (f32::from_bits(e[7]) + 0.9).to_bits());
+        }
+        entries.reverse();
+        entries.swap(3, 150);
+        step("the camera moved, in another order", &entries, true, &mut s, &mut kept);
+        entries.push(entry(2.3, 14.5, 3.0, 500, squares));
+        entries[20] = entry(9.5, 13.2, 9.0, 700, triangles);
+        entries[40][12] &= 0x00FF_FFFF;
+        entries[41][12] = 900 | 0xFF << 24;
+        step("one came, one elsewhere with another bottom level, one masked out, one with another ID", &entries, true, &mut s, &mut kept);
+        step("due after four refits", &entries, false, &mut s, &mut kept);
+        for e in entries.iter_mut().take(40) {
+            e[7] = (f32::from_bits(e[7]) + 9.0).to_bits();
+        }
+        step("forty moved nine metres", &entries, false, &mut s, &mut kept);
+        entries.extend((0..90u32).map(|i| entry((i % 16) as f32 + 0.2, (i / 16) as f32 + 0.4, 20.0, 1000 + i, squares)));
+        step("more than there is room for", &entries, false, &mut s, &mut kept);
+        let many = entries.clone();
+        entries.truncate(150);
+        step("half of them went: another room", &entries, false, &mut s, &mut kept);
+        entries.extend_from_slice(&many[150..]);
+        entries.extend_from_within(..60);
+        step("and more than ever came back: past the room of the arrays that stood", &entries, false, &mut s, &mut kept);
+        kept
+    });
+    rt::switches_for_test(0);
+    memory::unwrap(memory.at as usize, 0);
+    m.release(counts.handle);
+}
+
 /// replace-rt-test.hlsl: a program that traces as one of the tracing replacements does.
 #[cfg(winmac_dxc_metal)]
 const REPLACE_RT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-replace-rt.dxil"));
@@ -3293,11 +3418,17 @@ fn a_replacements_query_traces_the_top_level_its_structure_view_names() {
             d[15] = (bottom >> 32) as u32;
             d
         })
-        .collect();
+        .collect::<Vec<_>>();
+    // The same behind 300 that name nothing, in places of their own (`WINMAC_METAL_RT_TOP_REFIT`).
+    let placed_top = base + 0xE_3000;
+    let behind: Vec<[u32; 16]> = std::iter::repeat_n([0; 16], 300).chain(instances.iter().copied()).collect();
     let mut s = Stream::default();
     let (kept, _pins) = memory::collecting(|| {
         let mut kept = rt::record_jobs(m, &mut s, vec![Job { dest: bottom, top: false, flags: 0, count: 3, geometries, instances: Vec::new() }], false);
         kept.extend(rt::record_jobs(m, &mut s, vec![Job { dest: top, top: true, flags: 0, count: 3, geometries: Vec::new(), instances }], false));
+        rt::switches_for_test(16);
+        kept.extend(rt::record_jobs(m, &mut s, vec![Job { dest: placed_top, top: true, flags: 0, count: 303, geometries: Vec::new(), instances: behind }], false));
+        rt::switches_for_test(0);
         kept
     });
     let twin = crate::descriptor::metal::MetalHeap::new(false, 1 << 12).expect("a view heap's twin");
@@ -3353,6 +3484,18 @@ fn a_replacements_query_traces_the_top_level_its_structure_view_names() {
     }
     assert!(hits > 30, "the scene: {hits} hits");
     println!("{name}: {hits} of 256 rays hit, IDs and contributions as placed; front faces as D3D12 has them");
+    // The converter gives all 32 bits of both: the title's index is in their top bytes.
+    for (g, p) in got.iter().zip(run(Some(placed_top), true)) {
+        let mut want = *g;
+        if g[0] != 0 {
+            let index = 300 + g[6];
+            want[1] |= (index >> 8) << 24;
+            want[2] |= (index & 0xFF) << 24;
+            // (The hardware's index is the place: the 300 no ray can meet have none.)
+            assert_eq!((p[1] >> 16 & 0xFF00) | p[2] >> 24, index, "as a ray program reads it back");
+        }
+        assert_eq!(p, want, "the same hits, with the index in the ID and the contribution");
+    }
     for (title, what) in [(None, "no view"), (Some(nothing), "an address nothing is built at"), (Some(bottom), "a bottom level's address")] {
         assert!(run(title, false).iter().all(|g| *g == [0; 12]), "{what}: the empty top level, no ray hits");
     }
