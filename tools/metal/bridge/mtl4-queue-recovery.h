@@ -412,8 +412,9 @@ static void mtl4_check_disp_queue_health_locked(
         return;
     }
     if (residency && !detach_on()) [new_dq addResidencySet:residency];
-    if (dp >= 2 && mtl4_xev && mtl4_xval > mtl4_xev.signaledValue) {
-        mtl4_xev.signaledValue = mtl4_xval;
+    u64 dv = atomic_load_explicit(&mtl4_disp_val, memory_order_acquire);
+    if (dp >= 2 && mtl4_disp_ev && dv > mtl4_disp_ev.signaledValue) {
+        mtl4_disp_ev.signaledValue = dv;
     }
     if (*disp_q_slot && mtl4_retired_queues) {
         [mtl4_retired_queues addObject:*disp_q_slot];

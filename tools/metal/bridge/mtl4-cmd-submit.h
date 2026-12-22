@@ -653,11 +653,17 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     }]; \
     atomic_fetch_add(&cb_inflight, 1); \
     atomic_store(&cb_last_commit_ns, now_ns()); \
-    if (cb_wrote_fg_snap && mtl4_fg_done_val > 0 && mtl4_xev) { \
-        if (mtl4_xev.signaledValue < mtl4_fg_done_val) { \
-            [q4 waitForEvent:mtl4_xev value:mtl4_fg_done_val]; \
+    if (cb_wrote_fg_snap && mtl4_fg_done_val > 0 && mtl4_fg_ev) { \
+        if (mtl4_fg_ev.signaledValue < mtl4_fg_done_val) { \
+            [q4 waitForEvent:mtl4_fg_ev value:mtl4_fg_done_val]; \
         } \
         mtl4_fg_done_val = 0; \
+    } \
+    if (cb_wrote_fg_snap && mtl4_disp_done_val > 0 && mtl4_disp_ev) { \
+        if (mtl4_disp_ev.signaledValue < mtl4_disp_done_val) { \
+            [q4 waitForEvent:mtl4_disp_ev value:mtl4_disp_done_val]; \
+        } \
+        mtl4_disp_done_val = 0; \
     } \
     cb_wrote_fg_snap = 0; \
     [q4 commit:&cb4 count:1 options:_mopts]; \
@@ -3399,11 +3405,17 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 
         atomic_fetch_add(&cb_inflight, 1);
         atomic_store(&cb_last_commit_ns, now_ns());
-        if (cb_wrote_fg_snap && mtl4_fg_done_val > 0 && mtl4_xev) {
-            if (mtl4_xev.signaledValue < mtl4_fg_done_val) {
-                [q4 waitForEvent:mtl4_xev value:mtl4_fg_done_val];
+        if (cb_wrote_fg_snap && mtl4_fg_done_val > 0 && mtl4_fg_ev) {
+            if (mtl4_fg_ev.signaledValue < mtl4_fg_done_val) {
+                [q4 waitForEvent:mtl4_fg_ev value:mtl4_fg_done_val];
             }
             mtl4_fg_done_val = 0;
+        }
+        if (cb_wrote_fg_snap && mtl4_disp_done_val > 0 && mtl4_disp_ev) {
+            if (mtl4_disp_ev.signaledValue < mtl4_disp_done_val) {
+                [q4 waitForEvent:mtl4_disp_ev value:mtl4_disp_done_val];
+            }
+            mtl4_disp_done_val = 0;
         }
         [q4 commit:&cb4 count:1 options:opts];
         [q4 signalEvent:event value:serial];
