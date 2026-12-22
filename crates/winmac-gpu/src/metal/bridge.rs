@@ -650,17 +650,18 @@ pub(crate) fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64
 
 /// Sets the calling macOS thread's Darwin QoS class (e.g. `0x11` for
 /// `QOS_CLASS_UTILITY`) through the Metal Unix bridge without changing Mach
-/// time-constraint policy. Returns `true` when `pthread_set_qos_class_self_np`
-/// succeeded.
+/// time-constraint policy. Falls back to direction-aware Mach
+/// `THREAD_PRECEDENCE_POLICY` when `pthread_set_qos_class_self_np` returns
+/// `EPERM` on Wine threads. Returns `(ok, qos_rc, rt_kr)`.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn set_current_thread_qos(qos_class: u32) -> bool {
+pub(crate) fn set_current_thread_qos(qos_class: u32) -> (bool, i64, i64) {
     let bridge = if let Some(&b) = SHARED.get() {
         b
     } else if let Ok(b) = Bridge::load() {
         let _ = SHARED.set(b);
         b
     } else {
-        return false;
+        return (false, -1, -1);
     };
     let mut args = ThreadQosArgs {
         qos_class: qos_class as u64,
@@ -674,7 +675,7 @@ pub(crate) fn set_current_thread_qos(qos_class: u32) -> bool {
     };
     // SAFETY: `ThreadQosArgs` matches `struct thread_qos_args` in `metal-bridge.sh`.
     let status = unsafe { bridge.call(Call::ThreadQos, &mut args) };
-    status == 0 && args.ok != 0 && args.qos_rc == 0
+    (status == 0 && args.ok != 0, args.qos_rc as i64, args.rt_kr as i64)
 }
 
 /// `NtQueryVirtualMemory`'s class for a module's unix library (Wine's
