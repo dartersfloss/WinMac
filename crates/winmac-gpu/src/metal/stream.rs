@@ -1336,7 +1336,6 @@ mod tests {
     }
 
     #[test]
-<<<<<<< HEAD
     fn resolved_caches_repeated_root_and_buffer_fixups() {
         use std::cell::Cell;
 
