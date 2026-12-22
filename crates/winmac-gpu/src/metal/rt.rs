@@ -65,6 +65,16 @@ static LIVE: AtomicU64 = AtomicU64::new(0);
 /// records; a call's transforms).
 static BUFFER_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Monotonic epoch bumped whenever a bottom-level structure is built or refitted,
+/// so static top-level hashing invalidates whenever any referenced bottom level changes.
+static NEXT_BLAS_EPOCH: AtomicU64 = AtomicU64::new(1);
+static TLAS_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn next_blas_epoch() -> u64 {
+    NEXT_BLAS_EPOCH.fetch_add(1, Ordering::Relaxed)
+}
+
 /// A Metal acceleration structure: released, once no list may still name it, when the last
 /// holder lets go.
 pub(crate) struct Object {
@@ -75,6 +85,8 @@ pub(crate) struct Object {
     pub(crate) size: u64,
     /// The list segment that builds it (or copies into it) has been handed to the GPU's queue.
     submitted: std::sync::atomic::AtomicBool,
+    /// Mutation epoch for static top-level build skipping.
+    mutated_epoch: AtomicU64,
 }
 
 impl Object {
@@ -83,7 +95,23 @@ impl Object {
         BYTES.fetch_add(size, Ordering::Relaxed);
         LIVE.fetch_add(1, Ordering::Relaxed);
         count(C_MADE, 1);
-        Some(Arc::new(Object { handle: made.handle, id: made.resource_id, size, submitted: std::sync::atomic::AtomicBool::new(false) }))
+        Some(Arc::new(Object {
+            handle: made.handle,
+            id: made.resource_id,
+            size,
+            submitted: std::sync::atomic::AtomicBool::new(false),
+            mutated_epoch: AtomicU64::new(next_blas_epoch()),
+        }))
+    }
+
+    #[inline]
+    fn epoch(&self) -> u64 {
+        self.mutated_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn bump_epoch(&self) {
+        self.mutated_epoch.store(next_blas_epoch(), Ordering::Release);
     }
 }
 
@@ -405,6 +433,8 @@ pub(crate) struct Built {
     updates: u32,
     /// A bottom level built to allow compaction: where its compacted size is written.
     compacted: Option<Arc<SizeSlot>>,
+    /// Content hash of the last top-level build when `WINMAC_METAL_RT_SKIP_STATIC_TLAS=1`.
+    tlas_hash: Option<[u8; 32]>,
 }
 
 /// Where the instance array begins in a top level's own buffer of `capacity` instances
@@ -742,6 +772,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, compact: bool) {
                         sizes: from.sizes,
                         updates: from.updates,
                         compacted: from.compacted.clone(),
+                        tlas_hash: None,
                     })
                 };
                 if !from.shared {
@@ -943,6 +974,7 @@ pub(crate) fn copy_into(m: &Metal, stream: &mut Stream, dest: u64, source: u64, 
         sizes: from.sizes,
         updates: from.updates,
         compacted: None,
+        tlas_hash: None,
     });
     let displaced = {
         let mut m = map();
@@ -1713,6 +1745,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 sizes: [0; 3],
                 updates: 0,
                 compacted: None,
+                tlas_hash: None,
             });
             pending.push((job.dest, Some(built)));
             continue;
@@ -1725,6 +1758,27 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
         let standing = structure(job.dest)
             .filter(|s| s.top == job.top && !s.empty && !s.shared && s.usage == desc.usage && s.object.size >= desc.size)
             .filter(|s| !ordered || s.side.as_ref().is_some_and(|(_, capacity)| *capacity >= job.instances.len()));
+        let tlas_hash = if job.top && crate::mac_switches::metal_rt_skip_static_tlas() && !crate::mac_switches::metal_rt_view() {
+            let map = map_read();
+            let hash = hash_tlas_inputs(desc.usage, &job.instances, |at| {
+                map.get(&at)
+                    .filter(|b| !b.top && !b.empty)
+                    .map(|b| (b.object.handle, b.object.epoch(), b.positions.as_ref().map_or(NONE, |r| r.at as u32)))
+            });
+            drop(map);
+            if let Some(ref s) = standing
+                && s.tlas_hash == Some(hash)
+                && s.members == job.instances.len() as u64
+                && ((ordered && s.side.is_some()) || (!ordered && s.data.is_some()))
+            {
+                TLAS_SKIPS.fetch_add(1, Ordering::Relaxed);
+                kept.push(Kept::Built(s.clone()));
+                continue;
+            }
+            Some(hash)
+        } else {
+            None
+        };
         let mut side = standing.as_ref().and_then(|s| s.side.clone()).filter(|_| ordered);
         // Stage 3: an update where the structure stands, built to be refitted, of the same geometries.
         let shape: Vec<_> = words.iter().map(layout).collect();
@@ -1790,7 +1844,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 object, top: true, empty: false, shared: false, usage: desc.usage,
                 data: Some(data), holds, members: n, positions: None, ranges, side,
                 shape: Vec::new(), sizes: [desc.size, desc.scratch, desc.refit_scratch],
-                updates: 0, compacted: None,
+                updates: 0, compacted: None, tlas_hash,
             });
             if let Some(view) = view {
                 stream.rt_view(built.object.handle, None, VIEW_SIZE, view);
@@ -1809,6 +1863,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             } else {
                 stream.build_bottom(object.handle, desc.usage, desc.scratch, unmapped, &words);
             }
+            object.bump_epoch();
             for (operand, at, len) in fixes {
                 stream.fix_place(operand, operand + 1, at, len);
             }
@@ -1822,7 +1877,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             let compacted = compacted.or_else(|| standing_slot.clone().filter(|_| refit));
             count(C_BOTTOMS, 1);
             count(C_TRIANGLES, triangles);
-            Arc::new(Built { object, top: false, empty: false, shared: false, usage: desc.usage, data: None, holds: Vec::new(), members: triangles, positions: copy, ranges: Vec::new(), side: None, shape, sizes: [desc.size, desc.scratch, desc.refit_scratch], updates, compacted })
+            Arc::new(Built { object, top: false, empty: false, shared: false, usage: desc.usage, data: None, holds: Vec::new(), members: triangles, positions: copy, ranges: Vec::new(), side: None, shape, sizes: [desc.size, desc.scratch, desc.refit_scratch], updates, compacted, tlas_hash: None })
         };
         if rehydrate {
             count(C_REHYDRATES, 1);
@@ -1872,6 +1927,34 @@ struct Record {
     bottom: u64,
 }
 const _: () = assert!(size_of::<Record>() == 72);
+
+/// Hashes all inputs that determine a top-level acceleration structure build:
+/// usage flags, instance count, every instance descriptor word, and each
+/// referenced bottom-level's `(handle, mutation_epoch, positions_offset)`.
+fn hash_tlas_inputs(
+    usage: u64,
+    instances: &[[u32; 16]],
+    mut lookup: impl FnMut(u64) -> Option<(Handle, u64, u32)>,
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(&usage.to_le_bytes());
+    h.update(&(instances.len() as u64).to_le_bytes());
+    for d in instances {
+        for w in d {
+            h.update(&w.to_le_bytes());
+        }
+        let bottom = u64::from(d[14]) | (u64::from(d[15]) << 32);
+        let (handle, epoch, pos_at) = if bottom == 0 {
+            (0u64, 0u64, NONE)
+        } else {
+            lookup(bottom).unwrap_or((0, 0, NONE))
+        };
+        h.update(&handle.to_le_bytes());
+        h.update(&epoch.to_le_bytes());
+        h.update(&pos_at.to_le_bytes());
+    }
+    *h.finalize().as_bytes()
+}
 
 /// The buffer of the top level `job` describes, built into `top`: the header, the count, the
 /// contributions and the records, each instance's bottom level looked up in the table as it
@@ -2338,6 +2421,9 @@ pub(crate) fn tick() {
             f[0], f[1], f[2], f[3], f[4], f[5], map_read().len()
         );
     }
+    if crate::mac_switches::metal_rt_skip_static_tlas() {
+        tracing::info!("metal rt: static top-level skips (WINMAC_METAL_RT_SKIP_STATIC_TLAS): {}", TLAS_SKIPS.load(Ordering::Relaxed));
+    }
     let pre: [u64; 3] = std::array::from_fn(|i| crate::rt::PREBUILT[i].load(Ordering::Relaxed));
     if crate::mac_switches::metal_rt_only() {
         let a: [u64; 3] = std::array::from_fn(|i| ASKS[i].load(Ordering::Relaxed));
@@ -2593,5 +2679,67 @@ mod tests {
             assert_eq!(decoded_bytes(&make(57, 6, 90)), pos_bytes);
             assert_eq!(decoded_bytes(&make(42, 6, 90)), pos_bytes);
         }
+    }
+
+    fn sample_instance(bottom: u64) -> [u32; 16] {
+        let mut d = [0u32; 16];
+        d[0] = 1.0f32.to_bits();
+        d[5] = 1.0f32.to_bits();
+        d[10] = 1.0f32.to_bits();
+        d[12] = 0xFF00_0001;
+        d[13] = 0x0000_0003;
+        d[14] = bottom as u32;
+        d[15] = (bottom >> 32) as u32;
+        d
+    }
+
+    #[test]
+    fn tlas_hash_is_deterministic_for_identical_inputs() {
+        let insts = [sample_instance(0x1000), sample_instance(0x2000)];
+        let lookup = |va| match va {
+            0x1000 => Some((11, 1, 64)),
+            0x2000 => Some((22, 2, 128)),
+            _ => None,
+        };
+        assert_eq!(hash_tlas_inputs(0, &insts, lookup), hash_tlas_inputs(0, &insts, lookup));
+    }
+
+    #[test]
+    fn tlas_hash_changes_on_instance_transform_mask_or_contribution() {
+        let base = [sample_instance(0x1000)];
+        let lookup = |_| Some((11, 1, 64));
+        let h0 = hash_tlas_inputs(0, &base, lookup);
+
+        let mut moved = base;
+        moved[0][3] = 4.0f32.to_bits();
+        assert_ne!(h0, hash_tlas_inputs(0, &moved, lookup));
+
+        let mut remasked = base;
+        remasked[0][12] = 0x7F00_0001;
+        assert_ne!(h0, hash_tlas_inputs(0, &remasked, lookup));
+
+        let mut contrib = base;
+        contrib[0][13] = 0x0000_0004;
+        assert_ne!(h0, hash_tlas_inputs(0, &contrib, lookup));
+    }
+
+    #[test]
+    fn tlas_hash_changes_on_blas_epoch_or_positions_change() {
+        let insts = [sample_instance(0x1000)];
+        let h0 = hash_tlas_inputs(0, &insts, |_| Some((11, 1, 64)));
+        let h_epoch = hash_tlas_inputs(0, &insts, |_| Some((11, 2, 64)));
+        let h_pos = hash_tlas_inputs(0, &insts, |_| Some((11, 1, 128)));
+        assert_ne!(h0, h_epoch);
+        assert_ne!(h0, h_pos);
+    }
+
+    #[test]
+    fn tlas_hash_changes_on_usage_or_resolved_state_change() {
+        let insts = [sample_instance(0x1000)];
+        let h_unbuilt = hash_tlas_inputs(0, &insts, |_| None);
+        let h_built = hash_tlas_inputs(0, &insts, |_| Some((11, 1, NONE)));
+        let h_usage = hash_tlas_inputs(2, &insts, |_| Some((11, 1, NONE)));
+        assert_ne!(h_unbuilt, h_built);
+        assert_ne!(h_built, h_usage);
     }
 }
