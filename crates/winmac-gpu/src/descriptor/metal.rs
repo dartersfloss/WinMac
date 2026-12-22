@@ -696,6 +696,33 @@ unsafe impl Send for MetalHeap {}
 // SAFETY: as above.
 unsafe impl Sync for MetalHeap {}
 
+/// `len` per-slot words, all zero, from memory the system hands out zeroed:
+/// a page takes memory once something touches it. Collected, every word is
+/// written, and a view heap's millions of slots are mostly never used.
+fn zeroed_slots(len: usize) -> Box<[AtomicU64]> {
+    let words = Box::into_raw(vec![0u64; len].into_boxed_slice());
+    const { assert!(align_of::<AtomicU64>() == align_of::<u64>()) };
+    // SAFETY: ours alone, and an `AtomicU64` has the size, bit validity and
+    // (checked above) alignment of a `u64`.
+    unsafe { Box::from_raw(words as *mut [AtomicU64]) }
+}
+
+fn zeroed_bytes(len: usize) -> Box<[std::sync::atomic::AtomicU8]> {
+    let bytes = Box::into_raw(vec![0u8; len].into_boxed_slice());
+    const { assert!(align_of::<std::sync::atomic::AtomicU8>() == align_of::<u8>()) };
+    // SAFETY: ours alone, and an `AtomicU8` has the size, bit validity and
+    // (checked above) alignment of a `u8`.
+    unsafe { Box::from_raw(bytes as *mut [std::sync::atomic::AtomicU8]) }
+}
+
+fn zeroed_usizes(len: usize) -> Box<[std::sync::atomic::AtomicUsize]> {
+    let words = Box::into_raw(vec![0usize; len].into_boxed_slice());
+    const { assert!(align_of::<std::sync::atomic::AtomicUsize>() == align_of::<usize>()) };
+    // SAFETY: ours alone, and an `AtomicUsize` has the size, bit validity and
+    // (checked above) alignment of a `usize`.
+    unsafe { Box::from_raw(words as *mut [std::sync::atomic::AtomicUsize]) }
+}
+
 impl MetalHeap {
     /// A twin of `count` slots, all null. Returned in `Arc` so its address is
     /// fixed in memory before any slot registers itself in [`USES`].
@@ -724,10 +751,10 @@ impl MetalHeap {
             unsafe { VirtualFree(entries.cast(), 0, MEM_RELEASE) };
             return None;
         };
-        let keys = (0..count).map(|_| AtomicU64::new(0)).collect();
-        let slot_wraps = (0..count).map(|_| AtomicU64::new(0)).collect();
-        let slot_nulls = (0..count).map(|_| AtomicU64::new(0)).collect();
-        let slot_levels = (0..count).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
+        let keys = zeroed_slots(count as usize);
+        let slot_wraps = zeroed_slots(count as usize);
+        let slot_nulls = zeroed_slots(count as usize);
+        let slot_levels = zeroed_bytes(count as usize);
         let chunks = (count as usize).div_ceil(1 << WRAP_CHUNK_SHIFT);
         let chunk_seen = (0..chunks).map(|_| [const { AtomicU64::new(0) }; 8]).collect();
         // Every entry a null one to begin with: the title's unwritten slots
@@ -765,9 +792,9 @@ impl MetalHeap {
             typed_slots: RwLock::new(HashMap::new()),
             typed_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             late_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-            slot_mip_idents: if sampler { Box::default() } else { (0..count).map(|_| AtomicU64::new(0)).collect() },
+            slot_mip_idents: if sampler { Box::default() } else { zeroed_slots(count as usize) },
             slot_shadows: if !sampler && (cfg!(test) || shadow_uses_on()) {
-                (0..count).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect()
+                zeroed_usizes(count as usize)
             } else {
                 Box::default()
             },
@@ -5963,5 +5990,34 @@ mod tests {
         evict_unused_typed(120);
         let guard = typed_shard(wrap_id).read().unwrap();
         assert!(guard.as_ref().is_none_or(|m| !m.contains_key(&wrap_id)));
+    }
+
+    fn process_working_set() -> usize {
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        // SAFETY: our own process and a sized structure.
+        assert_ne!(unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) }, 0);
+        c.WorkingSetSize
+    }
+
+    #[test]
+    fn per_slot_tables_take_memory_only_where_written() {
+        const LEN: usize = 32 << 20;
+        let bytes = LEN * size_of::<AtomicU64>();
+        let before = process_working_set();
+        let table = zeroed_slots(LEN);
+        let made = process_working_set().saturating_sub(before);
+        assert_eq!(table.len(), LEN);
+        assert!(made < bytes / 4, "an unwritten table of {bytes} bytes took {made}");
+        for slot in [0, LEN / 2, LEN - 1] {
+            assert_eq!(table[slot].load(Ordering::Relaxed), 0);
+            table[slot].store(slot as u64 + 1, Ordering::Relaxed);
+            assert_eq!(table[slot].load(Ordering::Relaxed), slot as u64 + 1);
+        }
+        assert_eq!(table[1].load(Ordering::Relaxed), 0);
+        assert!(zeroed_slots(0).is_empty());
+        assert!(zeroed_bytes(0).is_empty());
+        assert!(zeroed_usizes(0).is_empty());
     }
 }
