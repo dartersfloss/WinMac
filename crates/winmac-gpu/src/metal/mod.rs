@@ -615,7 +615,122 @@ impl Metal {
         tracing::debug!(convert_us = a.convert_us, build_us = a.build_us, "metal: compute pipeline");
         Ok(ComputePipeline { handle: a.handle, threads: a.threads })
     }
+}
 
+/// The bridge's arguments for a render pipeline: the one place they are
+/// made, so that [`render_key`] hashes exactly what the bridge reads.
+/// Leaves `cached_kind()` unset on `kind`.
+fn render_args(
+    first: Program<'_>,
+    fragment: Option<&[u8]>,
+    targets: &RenderTargets,
+    inputs: &[VertexInput],
+) -> bridge::GraphicsArgs {
+    let mut input = [VertexInput::default(); 16];
+    for (to, from) in input.iter_mut().zip(inputs) {
+        *to = *from;
+    }
+    let (kind, first, geometry) = match first {
+        Program::Vertex(v) => (1, v, None),
+        Program::Mesh(m) => (2, m, None),
+        Program::Geometry { vertex, geometry } => (3, vertex, Some(geometry)),
+    };
+    bridge::GraphicsArgs {
+        kind,
+        first: first.as_ptr() as u64,
+        first_len: first.len() as u64,
+        geometry: geometry.map_or(0, |g| g.as_ptr() as u64),
+        geometry_len: geometry.map_or(0, |g| g.len() as u64),
+        fragment: fragment.map_or(0, |f| f.as_ptr() as u64),
+        fragment_len: fragment.map_or(0, |f| f.len() as u64),
+        colors: targets.colors,
+        depth: targets.depth,
+        stencil: targets.stencil,
+        samples: targets.samples,
+        alpha_to_coverage: u64::from(targets.alpha_to_coverage),
+        topology: targets.topology,
+        blend: targets.blend,
+        inputs: inputs.len().min(16) as u64,
+        input,
+        ok: 0,
+        handle: 0,
+        threads: [0; 3],
+        convert_us: 0,
+        build_us: 0,
+        err: [0; 256],
+    }
+}
+
+/// What a render pipeline is made of: a hash of the arguments the bridge
+/// gets for it ([`render_args`]), the programs by their bytes. Equal keys
+/// make equal `MTLRenderPipelineState`s; what Metal sets per draw (depth
+/// and stencil, cull, winding, fill, depth bias and clip) is not in them.
+pub(crate) fn render_key(
+    first: Program<'_>,
+    fragment: Option<&[u8]>,
+    targets: &RenderTargets,
+    inputs: &[VertexInput],
+) -> [u8; 32] {
+    let a = render_args(first, fragment, targets, inputs);
+    // Every field by name, outputs too: a field added to the arguments
+    // does not compile until it is hashed here or said to be an output.
+    let bridge::GraphicsArgs {
+        kind,
+        first: _,
+        first_len: _,
+        geometry: _,
+        geometry_len: _,
+        fragment: _,
+        fragment_len: _,
+        colors,
+        depth,
+        stencil,
+        samples,
+        alpha_to_coverage,
+        topology,
+        blend,
+        inputs: count,
+        input,
+        ok: _,
+        handle: _,
+        threads: _,
+        convert_us: _,
+        build_us: _,
+        err: _,
+    } = a;
+    let mut h = blake3::Hasher::new();
+    let word = |h: &mut blake3::Hasher, v: u64| {
+        h.update(&v.to_le_bytes());
+    };
+    word(&mut h, kind);
+    // The programs' bytes (the pointers above are into these), each with
+    // its length and whether there is one.
+    let geometry = match first {
+        Program::Geometry { geometry, .. } => Some(geometry),
+        _ => None,
+    };
+    let first = match first {
+        Program::Vertex(v) | Program::Mesh(v) | Program::Geometry { vertex: v, .. } => v,
+    };
+    for bytes in [Some(first), geometry, fragment] {
+        word(&mut h, bytes.map_or(u64::MAX, |b| b.len() as u64));
+        h.update(bytes.unwrap_or_default());
+    }
+    for v in colors.into_iter().chain([depth, stencil, samples, alpha_to_coverage, topology]).chain(blend) {
+        word(&mut h, v);
+    }
+    word(&mut h, count);
+    for e in &input[..count as usize] {
+        let VertexInput { name, format, offset, slot, instanced, step_rate } = *e;
+        h.update(&name);
+        for v in [format, offset, slot, instanced, step_rate] {
+            word(&mut h, v);
+        }
+    }
+    *h.finalize().as_bytes()
+}
+
+impl Metal {
     /// A render pipeline from a vertex (or, with `mesh`, a mesh) program and
     /// an optional fragment program, each a DXIL container that carries its
     /// own root signature.
@@ -626,40 +741,9 @@ impl Metal {
         targets: &RenderTargets,
         inputs: &[VertexInput],
     ) -> Result<RenderPipeline, String> {
-        let mut input = [VertexInput::default(); 16];
-        for (to, from) in input.iter_mut().zip(inputs) {
-            *to = *from;
-        }
-        let (kind, first, geometry) = match first {
-            Program::Vertex(v) => (1, v, None),
-            Program::Mesh(m) => (2, m, None),
-            Program::Geometry { vertex, geometry } => (3, vertex, Some(geometry)),
-        };
-        let mesh = kind == 2;
-        let mut a = bridge::GraphicsArgs {
-            kind: kind | cached_kind(),
-            first: first.as_ptr() as u64,
-            first_len: first.len() as u64,
-            geometry: geometry.map_or(0, |g| g.as_ptr() as u64),
-            geometry_len: geometry.map_or(0, |g| g.len() as u64),
-            fragment: fragment.map_or(0, |f| f.as_ptr() as u64),
-            fragment_len: fragment.map_or(0, |f| f.len() as u64),
-            colors: targets.colors,
-            depth: targets.depth,
-            stencil: targets.stencil,
-            samples: targets.samples,
-            alpha_to_coverage: u64::from(targets.alpha_to_coverage),
-            topology: targets.topology,
-            blend: targets.blend,
-            inputs: inputs.len().min(16) as u64,
-            input,
-            ok: 0,
-            handle: 0,
-            threads: [0; 3],
-            convert_us: 0,
-            build_us: 0,
-            err: [0; 256],
-        };
+        let mesh = matches!(first, Program::Mesh(_));
+        let mut a = render_args(first, fragment, targets, inputs);
+        a.kind |= cached_kind();
         // SAFETY: the entry's struct; the containers outlive the call.
         unsafe { self.bridge.call(Call::Graphics, &mut a) };
         note_not_cached(a.ok);
@@ -1244,6 +1328,7 @@ impl Metal {
                 unmap_waits,
                 unmap_wait_ms = format_args!("{unmap_wait_ms:.0}"),
                 pipelines = ?crate::pipeline::metal::made(),
+                shared = ?crate::pipeline::metal::shared(),
                 gpu_errors = self.errors(),
                 completed = self.completed(),
                 worst_ms = format_args!("{:.0}", p.worst_ns as f64 / 1e6),
