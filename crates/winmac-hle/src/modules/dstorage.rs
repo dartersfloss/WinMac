@@ -2086,69 +2086,12 @@ fn into_destination(
     result
 }
 
-/// Performs disk I/O and decompression into a bounded thread-local scratch
-/// buffer (retaining up to 4 MiB per worker) and invokes `copy` on the filled
-/// slice so `kernel_will_write` (`watch::GUARDS`) wraps only the RAM copy.
-fn bounce_into_destination(
-    len: usize,
-    fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
-    copy: impl FnOnce(&[u8]),
-) -> Result<(), HRESULT> {
-    const BOUNCE_KEEP: usize = 4 << 20;
-    thread_local! {
-        static BOUNCE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    let mut fns = Some((fill, copy));
-    let mut run = |buf: &mut Vec<u8>| -> Result<(), HRESULT> {
-        let (fill, copy) = fns.take().unwrap();
-        if buf.len() < len {
-            if buf.capacity() < len {
-                buf.reserve_exact(len - buf.len());
-            }
-            buf.resize(len, 0);
-        }
-        let res = fill(&mut buf[..len]);
-        if let Ok(n) = res
-            && n > 0
-        {
-            copy(&buf[..n.min(len)]);
-        }
-        if buf.capacity() > BOUNCE_KEEP {
-            *buf = Vec::new();
-        }
-        res.map(drop)
-    };
-    match BOUNCE.try_with(|cell| match cell.try_borrow_mut() {
-        Ok(mut buf) => run(&mut buf),
-        Err(_) => {
-            let mut buf = Vec::new();
-            run(&mut buf)
-        }
-    }) {
-        Ok(res) => res,
-        Err(_) => {
-            let mut buf = Vec::new();
-            run(&mut buf)
-        }
-    }
-}
-
 fn into_destination_inner(
     request: &Request,
     len: usize,
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
-        if super::files::io_bounce_on() {
-            return bounce_into_destination(len, fill, |src| {
-                let _writing = winmac_gpu::kernel_will_write(request.destination as usize, src.len());
-                // SAFETY: the title's destination holds `destination_size` bytes (>= `src.len()`),
-                // and nothing else writes it until request completion.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(src.as_ptr(), request.destination.cast::<u8>(), src.len());
-                }
-            });
-        }
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first.
         let _writing = winmac_gpu::kernel_will_write(request.destination as usize, len);
@@ -3624,52 +3567,5 @@ mod tests {
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(out, pattern(256));
         BATCH.with(|b| b.set(false));
-    }
-
-    #[test]
-    fn bounce_into_destination_copies_filled_bytes_and_skips_on_error_or_zero() {
-        let mut copied = Vec::new();
-        assert_eq!(
-            bounce_into_destination(
-                64,
-                |buf| {
-                    buf[..10].copy_from_slice(&[7u8; 10]);
-                    Ok(10)
-                },
-                |src| copied.extend_from_slice(src),
-            ),
-            Ok(())
-        );
-        assert_eq!(copied, vec![7u8; 10]);
-
-        // Zero-length fill never invokes copy.
-        let mut called = false;
-        assert_eq!(bounce_into_destination(64, |_| Ok(0), |_| called = true), Ok(()));
-        assert!(!called);
-
-        // Error from fill propagates without invoking copy.
-        const TEST_ERR: HRESULT = -2147467259; // E_FAIL
-        assert_eq!(bounce_into_destination(64, |_| Err(TEST_ERR), |_| called = true), Err(TEST_ERR));
-        assert!(!called);
-
-        // Oversized (> 4 MiB) bounce still succeeds and shrinks afterwards.
-        let mut large_len = 0usize;
-        assert_eq!(
-            bounce_into_destination(
-                (4 << 20) + 4096,
-                |buf| {
-                    buf[0] = 0x5a;
-                    buf[buf.len() - 1] = 0xa5;
-                    Ok(buf.len())
-                },
-                |src| {
-                    large_len = src.len();
-                    assert_eq!(src[0], 0x5a);
-                    assert_eq!(src[src.len() - 1], 0xa5);
-                },
-            ),
-            Ok(())
-        );
-        assert_eq!(large_len, (4 << 20) + 4096);
     }
 }

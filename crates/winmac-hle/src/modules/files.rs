@@ -156,9 +156,6 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
         out.push(backslash);
         out.extend_from_slice(part);
     }
-    if out.last() == Some(&u16::from(b':')) {
-        out.push(backslash);
-    }
     out
 }
 
@@ -697,108 +694,12 @@ fn failed_read(buffer: *mut u8, len: u32, error: u32) {
     );
 }
 
-/// Opt-in `WINMAC_IO_BOUNCE=1` (default off): bounce `fread` and non-page
-/// DirectStorage reads through bounded thread-local scratch buffers so
-/// `winmac_gpu::kernel_will_write` (`watch::GUARDS`) only wraps the final RAM
-/// copy rather than disk I/O and decompression.
-pub(crate) fn io_bounce_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("WINMAC_IO_BOUNCE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
-        if on {
-            tracing::info!(
-                "WINMAC_IO_BOUNCE=1: bouncing fread and non-page DirectStorage reads so write-watch guards wrap only RAM copies"
-            );
-        }
-        on
-    })
-}
-
-/// Chunked bounce helper for [`fread`]: reads into a 1 MiB thread-local buffer
-/// (`CHUNK`) and invokes `copy_chunk(offset, bytes)` so callers can wrap only
-/// the fast in-memory copy with `kernel_will_write`.
-fn fread_bounced(
-    size: usize,
-    count: usize,
-    mut read_chunk: impl FnMut(&mut [u8]) -> usize,
-    mut copy_chunk: impl FnMut(usize, &[u8]),
-) -> Option<usize> {
-    let total = size.checked_mul(count)?;
-    if total == 0 {
-        return Some(0);
-    }
-    const CHUNK: usize = 1 << 20;
-    thread_local! {
-        static BESIDE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    let cap = total.min(CHUNK);
-    let mut run = |beside: &mut Vec<u8>| -> usize {
-        if beside.len() < cap {
-            if beside.capacity() < cap {
-                beside.reserve_exact(cap - beside.len());
-            }
-            beside.resize(cap, 0);
-        }
-        let mut done = 0usize;
-        while done < total {
-            let want = (total - done).min(CHUNK);
-            let n = read_chunk(&mut beside[..want]).min(want);
-            if n > 0 {
-                copy_chunk(done, &beside[..n]);
-                done += n;
-            }
-            if n < want {
-                break;
-            }
-        }
-        if beside.capacity() > CHUNK {
-            beside.clear();
-            beside.shrink_to(CHUNK);
-        }
-        done / size
-    };
-    let elements = BESIDE
-        .try_with(|cell| match cell.try_borrow_mut() {
-            Ok(mut beside) => run(&mut beside),
-            Err(_) => {
-                let mut beside = Vec::new();
-                run(&mut beside)
-            }
-        })
-        .unwrap_or_else(|_| {
-            let mut beside = Vec::new();
-            run(&mut beside)
-        });
-    Some(elements)
-}
-
 /// The host CRT reads large requests straight into the caller's buffer.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
-    let read = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize);
-    if !io_bounce_on() || buffer.is_null() {
-        let _writing = winmac_gpu::kernel_will_write(buffer as usize, size.saturating_mul(count));
-        return read(buffer, size, count, stream);
-    }
-    match fread_bounced(
-        size,
-        count,
-        |dst| read(dst.as_mut_ptr(), 1, dst.len(), stream),
-        |done, src| {
-            let _writing = winmac_gpu::kernel_will_write(buffer as usize + done, src.len());
-            // SAFETY: `buffer` has room for `size * count` bytes and `done + src.len() <= total`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(src.as_ptr(), buffer.add(done), src.len());
-            }
-        },
-    ) {
-        Some(n) => n,
-        None => {
-            let _writing = winmac_gpu::kernel_will_write(buffer as usize, size.saturating_mul(count));
-            read(buffer, size, count, stream)
-        }
-    }
+    let _writing = winmac_gpu::kernel_will_write(buffer as usize, size.saturating_mul(count));
+    host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
+        buffer, size, count, stream,
+    )
 }
 
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
@@ -1279,47 +1180,5 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["present.txt"]);
-    }
-
-    #[test]
-    fn verbatim_preserves_bare_drive_root_trailing_backslash() {
-        let root: Vec<u16> = "D:\\".encode_utf16().collect();
-        let out = verbatim(&root, &[]);
-        assert_eq!(String::from_utf16_lossy(&out), r"\\?\D:\");
-        let dot: Vec<u16> = ".".encode_utf16().collect();
-        let out_dot = verbatim(&root, &dot);
-        assert_eq!(String::from_utf16_lossy(&out_dot), r"\\?\D:\");
-    }
-
-    #[test]
-    fn fread_bounced_chunks_multi_megabyte_reads_and_handles_short_reads() {
-        // Multi-chunk read (> 1 MiB) with a short final chunk.
-        let total_src: usize = (1 << 20) + 1234;
-        let src: Vec<u8> = (0..total_src).map(|i: usize| (i.wrapping_mul(31) & 0xff) as u8).collect();
-        let mut cursor = 0usize;
-        let mut out = vec![0u8; (2 << 20) + 4096];
-        let mut chunks = 0usize;
-        let got = fread_bounced(
-            4,
-            out.len() / 4,
-            |dst| {
-                let avail = src.len().saturating_sub(cursor);
-                let take = avail.min(dst.len());
-                dst[..take].copy_from_slice(&src[cursor..cursor + take]);
-                cursor += take;
-                take
-            },
-            |off, data| {
-                chunks += 1;
-                out[off..off + data.len()].copy_from_slice(data);
-            },
-        );
-        assert_eq!(got, Some(total_src / 4));
-        assert_eq!(chunks, 2);
-        assert_eq!(&out[..total_src], &src[..]);
-
-        // Zero count and overflow return cleanly without invoking callbacks.
-        assert_eq!(fread_bounced(8, 0, |_| panic!("read"), |_, _| panic!("copy")), Some(0));
-        assert_eq!(fread_bounced(usize::MAX, 2, |_| panic!("read"), |_, _| panic!("copy")), None);
     }
 }
