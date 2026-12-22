@@ -617,7 +617,6 @@ static int fg_pass_capture_mtl4(
 
     [calloc4 reset];
     [cb_cap4 beginCommandBufferWithAllocator:calloc4];
-    residency_use_on_m4_cb(cb_cap4);
 
     id<MTL4ComputeCommandEncoder> ce = [cb_cap4 computeCommandEncoder];
     if (!ce) {
@@ -1048,7 +1047,6 @@ static BOOL present_mtl4_body_impl(
                                     id<MTL4CommandBuffer> cb_sn4 = (id<MTL4CommandBuffer>)mtl4_pres_cb[snap_slot];
                                     [snalloc reset];
                                     [cb_sn4 beginCommandBufferWithAllocator:snalloc];
-                                    residency_use_on_m4_cb(cb_sn4);
                                     id<MTL4ComputeCommandEncoder> bce = [cb_sn4 computeCommandEncoder];
                                     [bce waitForFence:mtl4_fence beforeEncoderStages:MTLStageBlit];
                                     if (mtl4_rfence_armed) [bce waitForFence:mtl4_rfence beforeEncoderStages:MTLStageBlit];
@@ -1106,7 +1104,6 @@ static BOOL present_mtl4_body_impl(
                             id<MTL4CommandBuffer> cb_fg4 = (id<MTL4CommandBuffer>)mtl4_pres_cb[fg_slot];
                             [fgalloc reset];
                             [cb_fg4 beginCommandBufferWithAllocator:fgalloc];
-                            residency_use_on_m4_cb(cb_fg4);
 
                             id fg_gth = mtl4_gt_acquire(1500);
                             struct gt_rec fg_gtr[2];
@@ -1335,7 +1332,6 @@ static BOOL present_mtl4_body_impl(
             id<MTL4CommandBuffer> cb_seed4 = (id<MTL4CommandBuffer>)mtl4_pres_cb[seed_slot];
             [salloc reset];
             [cb_seed4 beginCommandBufferWithAllocator:salloc];
-            residency_use_on_m4_cb(cb_seed4);
 
             id<MTL4ComputeCommandEncoder> sce = [cb_seed4 computeCommandEncoder];
             [sce waitForFence:mtl4_fence beforeEncoderStages:MTLStageBlit];
@@ -1396,7 +1392,6 @@ static BOOL present_mtl4_body_impl(
 
         [ialloc reset];
         [cb_i4 beginCommandBufferWithAllocator:ialloc];
-        residency_use_on_m4_cb(cb_i4);
 
         id<MTLTexture> itarget = drawable_interp.texture;
         MTLViewport iviewport = picture_viewport(itarget.width, itarget.height, fit, disp_out_c.width, disp_out_c.height);
@@ -1541,7 +1536,6 @@ static BOOL present_mtl4_body_impl(
     if (present_src) [real_retain addObject:present_src];
     [ralloc reset];
     [cb_r4 beginCommandBufferWithAllocator:ralloc];
-    residency_use_on_m4_cb(cb_r4);
 
 #ifdef WINMAC_HAVE_FSR4
     if (fsr4_requested() && atomic_fetch_add(&fsr4_presents, 1) == 1799 && !atomic_load(&fsr4_encoded))

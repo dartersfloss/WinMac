@@ -10,10 +10,6 @@ static inline void residency_attach_m4_queue(id<MTL4CommandQueue> q) API_AVAILAB
 {
     if (residency && !detach_on()) [q addResidencySet:residency];
 }
-static inline void residency_use_on_m4_cb(id<MTL4CommandBuffer> cb) API_AVAILABLE(macos(26.0))
-{
-    if (residency && detach_on()) [cb useResidencySet:residency];
-}
 #endif
 
 enum {
@@ -256,7 +252,6 @@ static enum mtl4_probe_result mtl4_probe_queue_locked(
         return MTL4_PROBE_LATE;
     }
     [pcb beginCommandBufferWithAllocator:pa];
-    residency_use_on_m4_cb(pcb);
     id<MTL4ComputeCommandEncoder> pce = [pcb computeCommandEncoder];
     if (!pce) {
         [pcb endCommandBuffer];
