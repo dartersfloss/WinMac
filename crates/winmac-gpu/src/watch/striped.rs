@@ -560,21 +560,15 @@ fn protect_and_clear_by_stripe(
 /// Marks `[first, last)` and all its aliased pages changed under `g` without
 /// executing `VirtualProtect`.
 pub(super) fn mark_changed_with_aliases(g: &mut Guards, first: usize, last: usize, save: bool) {
+    let others: Vec<usize> = g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
     #[cfg(feature = "diagnostics")]
     {
-        let held = g
-            .alias_of
-            .range(first..last)
-            .flat_map(|(_, o)| o.iter())
-            .filter(|p| g.holders.contains_key(p))
-            .count();
+        let held = others.iter().filter(|p| g.holders.contains_key(p)).count();
         crate::copystat::add(crate::copystat::C::AliasMarks, held as u64);
     }
     mark_changed(g, first, last, save);
-    for (_, aliases) in g.alias_of.range(first..last) {
-        for &page in aliases {
-            mark_changed(g, page, page + 1, save);
-        }
+    for page in others {
+        mark_changed(g, page, page + 1, save);
     }
 }
 
