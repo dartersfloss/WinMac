@@ -209,6 +209,31 @@ static long mtl4_iogpu_err_code(NSError *err, int depth)
     return 0;
 }
 
+static void (*mtl4_detach_disp_residency_fn)(void) = NULL;
+static _Atomic int mtl4_residency_released = 0;
+
+static void mtl4_release_residency_on_halt(void)
+{
+    if (atomic_exchange(&mtl4_residency_released, 1)) return;
+    if (!os_unfair_lock_trylock(&residency_lock)) {
+        atomic_store(&mtl4_residency_released, 0);
+        return;
+    }
+    if (residency) {
+        if (@available(macOS 26.0, *)) {
+            if (mtl4_queue && !detach_on()) [(id<MTL4CommandQueue>)mtl4_queue removeResidencySet:residency];
+        }
+        if (mtl4_detach_disp_residency_fn) mtl4_detach_disp_residency_fn();
+        if (@available(macOS 15.0, *)) {
+            if (queue && !detach_on()) [queue removeResidencySet:residency];
+            [residency endResidency];
+            [residency removeAllAllocations];
+            [residency commit];
+        }
+    }
+    os_unfair_lock_unlock(&residency_lock);
+}
+
 static void mtl4_wake_all_waiters(void)
 {
     u64 serial = atomic_load_explicit(&mtl4_last_serial_pub, memory_order_acquire);
@@ -219,6 +244,7 @@ static void mtl4_wake_all_waiters(void)
         u64 seen = atomic_load(completion_word);
         while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
     }
+    if (atomic_load(&mtl4_gpu_halted)) mtl4_release_residency_on_halt();
 }
 
 static void mtl4_bootstrap_fence(id<MTL4CommandQueue> q, id<MTLFence> f) API_AVAILABLE(macos(26.0))
@@ -305,7 +331,9 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
         return 0;
     }
 
-    int fatal = (code == (long)MTL4CommandQueueErrorAccessRevoked || iogpu == 4 || iogpu == 11);
+    // iogpu == 14 is an Apple GPU fault that otherwise matches neither fatal nor timeout,
+    // leaving a faulted queue unreplaced until submissions stall.
+    int fatal = (code == (long)MTL4CommandQueueErrorAccessRevoked || iogpu == 4 || iogpu == 11 || iogpu == 14);
     int is_timeout = (code == (long)MTL4CommandQueueErrorTimeout || iogpu == 2 || iogpu == 3);
     int halt_now = fatal;
 
@@ -437,9 +465,9 @@ static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb)
     }
 }
 
-static void mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb)
+static u64 mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb)
 {
-    if (!mtl4_cmd_is_active || !m3_cb || !mtl4_xev) return;
+    if (!mtl4_cmd_is_active || !m3_cb || !mtl4_xev) return 0;
     if (@available(macOS 26.0, *)) {
         id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)mtl4_queue;
         u64 v = ++mtl4_xval;
@@ -447,7 +475,9 @@ static void mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb)
         [q4 waitForEvent:mtl4_xev value:v];
         mtl4_last_on_m3 = 0;
         mtl4_need_queue_bar = 1;
+        return v;
     }
+    return 0;
 }
 
 // --- Wait handler ---
@@ -874,6 +904,12 @@ static id mtl4_make_arg_table(NSUInteger bufs, NSUInteger texs, NSUInteger samps
 
 static void mtl4_fx_init(void);
 
+static void mtl4_atexit_cleanup(void)
+{
+    if (atomic_load(&mtl4_gpu_halted)) mtl4_wake_all_waiters();
+    mtl4_release_residency_on_halt();
+}
+
 static void mtl4_cmd_init(void)
 {
     if (!mtl4_cmd_enabled() || !device) return;
@@ -947,6 +983,7 @@ static void mtl4_cmd_init(void)
         mtl4_recovery_init();
         mtl4_fx_init();
         mtl4_cmd_is_active = 1;
+        atexit(mtl4_atexit_cleanup);
         fprintf(stderr, "winmac_metal: Metal 4 command path active (WINMAC_METAL4_CMD=1, ring=%d, tbdr=%d, coalesce=%d, gpu_times=%d, fx4=%d, recovery=%d, trail=%d)\n",
                 MTL4_CMD_RING, mtl4_tbdr_pipe_on(), mtl4_blit_coalesce_mode(), gt_env_level(), mtl4_fx_enabled(),
                 mtl4_queue_recovery_on(), mtl4_gpu_trail_on());
@@ -960,7 +997,7 @@ static void mtl4_cmd_init(void)
 static int mtl4_cmd_active(void) { return 0; }
 static void mtl4_cmd_init(void) {}
 static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb) { (void)m3_cb; }
-static void mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb) { (void)m3_cb; }
+static u64 mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb) { (void)m3_cb; return 0; }
 static NTSTATUS wait_mtl4(struct wait_args *a) { (void)a; return 0; }
 
 #endif

@@ -108,6 +108,15 @@ static int mtl4_fx_enabled(void)
     return on && mtl4_fx_is_ready;
 }
 
+static void mtl4_detach_disp_residency(void)
+{
+    if (@available(macOS 26.0, *)) {
+        if (mtl4_disp_queue && residency && !detach_on()) {
+            [(id<MTL4CommandQueue>)mtl4_disp_queue removeResidencySet:residency];
+        }
+    }
+}
+
 static void mtl4_fx_init(void)
 {
     if (!device) return;
@@ -149,6 +158,7 @@ static void mtl4_fx_init(void)
 
         mtl4_fx_compiler = comp;
         mtl4_disp_queue = dq4;
+        mtl4_detach_disp_residency_fn = mtl4_detach_disp_residency;
         mtl4_disp_fence = df4;
         mtl4_disp_fence_armed = 0;
         mtl4_disp_done_val = 0;

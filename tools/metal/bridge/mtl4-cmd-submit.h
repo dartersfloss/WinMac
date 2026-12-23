@@ -3094,13 +3094,25 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             mfx_temporal.colorTexture = nil; mfx_temporal.depthTexture = nil;
                             mfx_temporal.motionTexture = nil; mfx_temporal.outputTexture = nil;
                             mfx_temporal.exposureTexture = nil; mfx_temporal.reactiveMaskTexture = nil;
-                            mtl4_sync_from_m3(mfx_cb);
+                            u64 mfx_sync_v = mtl4_sync_from_m3(mfx_cb);
                             u64 mfx_commit_ns = now_ns();
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 atomic_fetch_sub(&cb_inflight, 1);
                                 mtl4_slow_note(encoded_fsr4 ? "fsr4 on the Metal 3 queue" : "metalfx on the Metal 3 queue", mfx_commit_ns,
                                                done.kernelStartTime, done.kernelEndTime, done.GPUStartTime, done.GPUEndTime);
                                 if (done.status == MTLCommandBufferStatusError) {
+                                    static _Atomic u64 mfx_err_logged = 0;
+                                    if (atomic_fetch_add(&mfx_err_logged, 1) < 16) {
+                                        NSError *e = done.error;
+                                        fprintf(stderr, "winmac_metal: mtl4 m3 %s cb failed: domain=%s code=%ld iogpu=%ld (%s)\n",
+                                                encoded_fsr4 ? "fsr4" : "metalfx",
+                                                e.domain.UTF8String ?: "?", (long)e.code, mtl4_iogpu_err_code(e, 0),
+                                                e.localizedDescription.UTF8String ?: "?");
+                                    }
+                                    if (mtl4_xev && mfx_sync_v > mtl4_xev.signaledValue) {
+                                        mtl4_xev.signaledValue = mfx_sync_v;
+                                    }
+                                    atomic_store(&mtl4_post_fault_bar, 1);
 #ifdef WINMAC_HAVE_FSR4
                                     if (encoded_fsr4) atomic_store(&fsr4_failed, 1);
 #endif
@@ -3318,11 +3330,23 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             mtl4_sync_to_m3(mfx_cb);
                             [mfx_spatial encodeToCommandBuffer:mfx_cb];
                             mfx_spatial.colorTexture = nil; mfx_spatial.outputTexture = nil;
-                            mtl4_sync_from_m3(mfx_cb);
+                            u64 mfx_sync_v = mtl4_sync_from_m3(mfx_cb);
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 atomic_fetch_sub(&cb_inflight, 1);
-                                if (done.status == MTLCommandBufferStatusError && error_word) atomic_fetch_add(error_word, 1);
-                                else if (gpu_word && done.status == MTLCommandBufferStatusCompleted
+                                if (done.status == MTLCommandBufferStatusError) {
+                                    static _Atomic u64 mfx_sp_err_logged = 0;
+                                    if (atomic_fetch_add(&mfx_sp_err_logged, 1) < 16) {
+                                        NSError *e = done.error;
+                                        fprintf(stderr, "winmac_metal: mtl4 m3 spatial cb failed: domain=%s code=%ld iogpu=%ld (%s)\n",
+                                                e.domain.UTF8String ?: "?", (long)e.code, mtl4_iogpu_err_code(e, 0),
+                                                e.localizedDescription.UTF8String ?: "?");
+                                    }
+                                    if (mtl4_xev && mfx_sync_v > mtl4_xev.signaledValue) {
+                                        mtl4_xev.signaledValue = mfx_sync_v;
+                                    }
+                                    atomic_store(&mtl4_post_fault_bar, 1);
+                                    if (error_word) atomic_fetch_add(error_word, 1);
+                                } else if (gpu_word && done.status == MTLCommandBufferStatusCompleted
                                          && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
                                     atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
                                 }

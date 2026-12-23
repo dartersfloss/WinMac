@@ -394,6 +394,23 @@ int main(void) {
             assert(mtl4_note_fault_gen("submit", 103, 3, revoked) == 0);
             assert(mtl4_take_recover(&mtl4_recover_pending, 3) == 2);
             assert(reports == 3 * enabled);
+
+            // iogpu == 14 is treated as a fatal GPU fault: arms sev=2 recovery while under
+            // the replacement limit, and halts submissions once the limit is reached.
+            NSError *iogpu14_under = [NSError errorWithDomain:@"IOGPUCommandQueueErrorDomain"
+                                                         code:14
+                                                     userInfo:@{NSLocalizedDescriptionKey: @"iogpu 14"}];
+            NSError *iogpu14 = [NSError errorWithDomain:@"MTL4CommandQueueErrorDomain"
+                                                   code:1
+                                               userInfo:@{
+                                                   NSLocalizedDescriptionKey: @"mtl4 fault",
+                                                   NSUnderlyingErrorKey: iogpu14_under,
+                                               }];
+            assert(mtl4_note_fault_gen("submit", 104, 3, iogpu14) == 0);
+            assert(mtl4_take_recover(&mtl4_recover_pending, 3) == 2);
+            atomic_store(&mtl4_queue_replaces, MTL4_MAX_QUEUE_REPLACES);
+            assert(mtl4_note_fault_gen("submit", 105, 3, iogpu14) == 1);
+            assert(atomic_load(&mtl4_gpu_halted) == 1);
             fprintf(stderr, "replacement queue diagnostics: trail=%u reports=%u\n", enabled, reports);
         }
     }
