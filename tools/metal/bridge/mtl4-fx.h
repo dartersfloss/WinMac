@@ -32,7 +32,6 @@ static id<MTLFence> mtl4_disp_fence;
 static int mtl4_disp_fence_armed = 0;
 
 static __strong id mtl4_fg_queue;
-static id<MTLFence> mtl4_fg_fence;
 static _Atomic uint32_t mtl4_fg_gen = 1;
 static _Atomic uint64_t mtl4_fg_recover_pending = 0;
 static unsigned mtl4_fg_replaces = 0;
@@ -157,7 +156,6 @@ static void mtl4_fx_init(void)
         mtl4_disp_fence_armed = 0;
         mtl4_disp_done_val = 0;
         mtl4_fg_queue = nil;
-        mtl4_fg_fence = nil;
         mtl4_fg_ev = nil;
         atomic_store_explicit(&mtl4_fg_val, 0, memory_order_release);
         mtl4_fg_done_val = 0;
@@ -188,12 +186,10 @@ static id<MTL4CommandQueue> mtl4_ensure_fg_queue_locked(void) API_AVAILABLE(maco
     if (mtl4_fg_init_tried) return nil;
     mtl4_fg_init_tried = 1;
     id<MTL4CommandQueue> fgq = [device newMTL4CommandQueue];
-    id<MTLFence> fgf = [device newFence];
     id<MTLSharedEvent> fgev = [device newSharedEvent];
-    if (fgq && fgf && fgev) {
+    if (fgq && fgev) {
         residency_attach_m4_queue(fgq);
         mtl4_fg_queue = fgq;
-        mtl4_fg_fence = fgf;
         mtl4_fg_ev = fgev;
         atomic_store_explicit(&mtl4_fg_val, 0, memory_order_release);
         mtl4_fg_done_val = 0;
@@ -242,13 +238,11 @@ static void mtl4_check_fg_queue_health_locked(void) API_AVAILABLE(macos(26.0))
         }
         if (mtl4_fg_queue && mtl4_retired_queues) [mtl4_retired_queues addObject:mtl4_fg_queue];
         mtl4_fg_queue = nil;
-        mtl4_fg_fence = nil;
         mtl4_fg_done_val = 0;
         return;
     }
     id<MTL4CommandQueue> new_fgq = [device newMTL4CommandQueue];
-    id<MTLFence> new_fgf = [device newFence];
-    if (!new_fgq || !new_fgf) {
+    if (!new_fgq) {
         fprintf(stderr, "winmac_metal: mtl4 failed to recreate async FG queue; falling back to main queue\n");
         u64 fv = atomic_load_explicit(&mtl4_fg_val, memory_order_acquire);
         if (fp >= 2 && mtl4_fg_ev && fv > mtl4_fg_ev.signaledValue) {
@@ -256,7 +250,6 @@ static void mtl4_check_fg_queue_health_locked(void) API_AVAILABLE(macos(26.0))
         }
         if (mtl4_fg_queue && mtl4_retired_queues) [mtl4_retired_queues addObject:mtl4_fg_queue];
         mtl4_fg_queue = nil;
-        mtl4_fg_fence = nil;
         mtl4_fg_done_val = 0;
         return;
     }
@@ -267,7 +260,6 @@ static void mtl4_check_fg_queue_health_locked(void) API_AVAILABLE(macos(26.0))
     }
     if (mtl4_fg_queue && mtl4_retired_queues) [mtl4_retired_queues addObject:mtl4_fg_queue];
     mtl4_fg_queue = new_fgq;
-    mtl4_fg_fence = new_fgf;
     mtl4_fg_done_val = 0;
     atomic_fetch_add_explicit(&mtl4_fg_gen, 1, memory_order_acq_rel);
     atomic_store_explicit(&mtl4_fg_recover_pending, 0, memory_order_release);
@@ -713,7 +705,7 @@ static BOOL fg_project_encode_mtl4(
     id<MTL4CommandBuffer> cb_fg4, id<MTL4ArgumentTable> at_c, id<MTLBuffer> ubuf, size_t *uused,
     id<MTLTexture> current, id<MTLTexture> previous, id<MTLTexture> ui, id<MTLTexture> dst,
     id<MTLTexture> depth, id<MTLTexture> mv, float sx, float sy, float fov, BOOL reverse,
-    BOOL reset, NSMutableArray *fg_retain) API_AVAILABLE(macos(26.0))
+    BOOL reset, NSMutableArray *fg_retain, int fg_async) API_AVAILABLE(macos(26.0))
 {
     BOOL valid = fg_project_ready && !reset;
     fg_project_ready = NO;
@@ -749,12 +741,17 @@ static BOOL fg_project_encode_mtl4(
 
     id<MTL4ComputeCommandEncoder> ce = [cb_fg4 computeCommandEncoder];
     if (!ce) return NO;
-    [ce waitForFence:mtl4_fence beforeEncoderStages:(MTLStageBlit | MTLStageDispatch)];
-    if (mtl4_rfence_armed) [ce waitForFence:mtl4_rfence beforeEncoderStages:(MTLStageBlit | MTLStageDispatch)];
-    if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) {
+    if (!fg_async) {
+        [ce waitForFence:mtl4_fence beforeEncoderStages:(MTLStageBlit | MTLStageDispatch)];
+        if (mtl4_rfence_armed) [ce waitForFence:mtl4_rfence beforeEncoderStages:(MTLStageBlit | MTLStageDispatch)];
+        if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) {
+            [ce barrierAfterQueueStages:MTLStageAll beforeStages:(MTLStageBlit | MTLStageDispatch)
+                      visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
+            mtl4_need_queue_bar = 0;
+        }
+    } else {
         [ce barrierAfterQueueStages:MTLStageAll beforeStages:(MTLStageBlit | MTLStageDispatch)
-                  visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
-        mtl4_need_queue_bar = 0;
+                  visibilityOptions:MTL4VisibilityOptionDevice];
     }
     [ce fillBuffer:fg_project_map range:NSMakeRange(0, w * h * 8) value:0];
     [ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch
@@ -786,7 +783,9 @@ static BOOL fg_project_encode_mtl4(
                 visibilityOptions:MTL4VisibilityOptionDevice];
     [ce copyFromTexture:depth toTexture:fg_project_depth];
     [ce copyFromTexture:mv toTexture:fg_project_motion];
-    [ce updateFence:mtl4_fence afterEncoderStages:(MTLStageBlit | MTLStageDispatch)];
+    if (!fg_async) {
+        [ce updateFence:mtl4_fence afterEncoderStages:(MTLStageBlit | MTLStageDispatch)];
+    }
     [ce endEncoding];
 
     if (fg_retain) {
@@ -795,9 +794,11 @@ static BOOL fg_project_encode_mtl4(
         [fg_retain addObject:fg_project_depth];
         [fg_retain addObject:fg_project_motion];
     }
-    mtl4_rfence_armed = 0;
-    mtl4_last_was_render = 0;
-    mtl4_need_queue_bar = 0;
+    if (!fg_async) {
+        mtl4_rfence_armed = 0;
+        mtl4_last_was_render = 0;
+        mtl4_need_queue_bar = 0;
+    }
     fg_project_previous = args;
     fg_project_ready = YES;
     return YES;
@@ -1013,13 +1014,13 @@ static BOOL present_mtl4_body_impl(
                             residency_commit_dirty(NULL);
 
                             if (fg_async) {
-                                if (!split) {
-                                    if (mtl4_fg_done_val > 0) {
-                                        if (mtl4_fg_ev && mtl4_fg_ev.signaledValue < mtl4_fg_done_val) {
-                                            [q4 waitForEvent:mtl4_fg_ev value:mtl4_fg_done_val];
-                                        }
-                                        mtl4_fg_done_val = 0;
+                                if (mtl4_fg_done_val > 0 && mtl4_fg_ev) {
+                                    if (mtl4_fg_ev.signaledValue < mtl4_fg_done_val) {
+                                        [q4 waitForEvent:mtl4_fg_ev value:mtl4_fg_done_val];
                                     }
+                                    mtl4_fg_done_val = 0;
+                                }
+                                if (!split) {
                                     id<MTL4CommandAllocator> snalloc = (id<MTL4CommandAllocator>)mtl4_pres_alloc[snap_slot];
                                     id<MTL4CommandBuffer> cb_sn4 = (id<MTL4CommandBuffer>)mtl4_pres_cb[snap_slot];
                                     [snalloc reset];
@@ -1128,7 +1129,7 @@ static BOOL present_mtl4_body_impl(
                             BOOL projected = project && !risky && fg_project_encode_mtl4(
                                 cb_fg4, (id<MTL4ArgumentTable>)mtl4_at_pres_c, fgubuf, &fguused,
                                 cur_c, prev_c, src, out_c, fg_depth_r32f, fg_motion_snap,
-                                mv_sx, mv_sy, fov_d, fg_snap_depth_rev != 0, reset_fg, fg_retain);
+                                mv_sx, mv_sy, fov_d, fg_snap_depth_rev != 0, reset_fg, fg_retain, fg_async);
                             if (!projected) {
                                 fg_project_ready = NO;
                                 fg4.colorTexture = cur_c;
@@ -1150,7 +1151,7 @@ static BOOL present_mtl4_body_impl(
                                 fg4.shouldResetHistory = reset_fg || fg_was_projected;
                                 fg4.depthReversed = fg_snap_depth_rev ? YES : NO;
                                 if (!fg_async) mtl4_sync_before_fx(cb_fg4);
-                                fg4.fence = fg_async ? mtl4_fg_fence : mtl4_fence;
+                                fg4.fence = fg_async ? nil : mtl4_fence;
                                 [fg4 encodeToCommandBuffer:cb_fg4];
                                 fg4.colorTexture = nil; fg4.prevColorTexture = nil;
                                 fg4.depthTexture = nil; fg4.motionTexture = nil;
