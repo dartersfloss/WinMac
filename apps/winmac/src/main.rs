@@ -182,6 +182,10 @@ enum Command {
         /// Exit non-zero if unknown WINMAC_* env vars or safety conflicts are present.
         #[arg(long)]
         strict: bool,
+        /// Allow one or more opt-in WINMAC_* env var names under --strict without
+        /// registering them in the core schema (repeatable; useful for PR A/B tests).
+        #[arg(long = "allow-var", value_name = "KEY")]
+        allow_vars: Vec<String>,
     },
     /// Check the host D3D12 device for mesh shaders and shader model 6.6.
     GpuCheck,
@@ -333,6 +337,7 @@ fn main() -> Result<()> {
             format,
             explain,
             strict,
+            allow_vars,
         } => {
             let wants_effective = effective
                 || profile.is_some()
@@ -341,6 +346,7 @@ fn main() -> Result<()> {
                 || settings_ini.is_some()
                 || explain
                 || strict
+                || !allow_vars.is_empty()
                 || !matches!(format, ConfigFormat::Text);
             if wants_effective {
                 show_effective_config(
@@ -351,6 +357,7 @@ fn main() -> Result<()> {
                     format,
                     explain,
                     strict,
+                    allow_vars,
                 )
             } else {
                 show_config()
@@ -400,6 +407,7 @@ fn find_repo_root() -> Option<PathBuf> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_effective_config(
     profile_arg: Option<&str>,
     legacy_set_arg: Option<&str>,
@@ -408,8 +416,9 @@ fn show_effective_config(
     format: ConfigFormat,
     explain: bool,
     strict: bool,
+    allow_vars: Vec<String>,
 ) -> Result<()> {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use winmac_core::run_config::{
         HostCaps, ResolveInput, ResolvedRunConfig, RunProfile, load_legacy_set, load_settings_ini,
     };
@@ -456,6 +465,7 @@ fn show_effective_config(
         settings_ini,
         env,
         explicit_console: None,
+        allow_unknown: allow_vars.into_iter().collect::<BTreeSet<_>>(),
     });
 
     let rendered = match format {

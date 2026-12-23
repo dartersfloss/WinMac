@@ -72,6 +72,20 @@ if env -i PATH="$PATH" WINMAC_METAL_BOUND=0 "$bin" config --effective --host gpu
     exit 1
 fi
 
+# 7b. --allow-var and WINMAC_ALLOW_UNKNOWN allow zero-touch opt-in PR switches under --strict while still catching typos.
+if env -i PATH="$PATH" WINMAC_MY_PR_EXP=1 "$bin" config --effective --host gpu=apple9,ram=64,macos=27 --strict >/dev/null 2>&1; then
+    echo "Expected --strict to fail on unregistered WINMAC_MY_PR_EXP without --allow-var" >&2
+    exit 1
+fi
+allow_out=$(env -i PATH="$PATH" WINMAC_MY_PR_EXP=1 "$bin" config --effective --host gpu=apple9,ram=64,macos=27 --allow-var WINMAC_MY_PR_EXP --strict)
+printf '%s\n' "$allow_out" | grep -q 'overrides=1 fallbacks=0 warnings=0'
+if env -i PATH="$PATH" WINMAC_MY_PR_EXP=1 WINMAC_METAL_BOUND=0 "$bin" config --effective --host gpu=apple9,ram=64,macos=27 --allow-var WINMAC_MY_PR_EXP --strict >/dev/null 2>&1; then
+    echo "Expected --strict with --allow-var to still fail on typo WINMAC_METAL_BOUND" >&2
+    exit 1
+fi
+env -i PATH="$PATH" WINMAC_ALLOW_UNKNOWN=WINMAC_MY_PR_EXP WINMAC_MY_PR_EXP=1 "$bin" config --effective --host gpu=apple9,ram=64,macos=27 --strict >/dev/null
+env -i PATH="$PATH" WINMAC_BIN="$bin" WINMAC_MY_PR_EXP=1 sh "$REPO/tools/macos/resolve-run.sh" --dry-run --host gpu=apple9,ram=64,macos=27 --allow-var WINMAC_MY_PR_EXP --strict | grep -q 'overrides=1 fallbacks=0 warnings=0'
+
 # 8. JSON and TOML output formats + resolve-run.sh --dry-run.
 json_out=$(env -i PATH="$PATH" "$bin" config --effective --host gpu=apple10,ram=24,macos=27 --profile bench-seriesx-1440p-nofg --format json)
 printf '%s\n' "$json_out" | python3 -m json.tool >/dev/null

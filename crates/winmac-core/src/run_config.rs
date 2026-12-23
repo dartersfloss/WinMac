@@ -803,6 +803,7 @@ const EXTRA_KNOWN_KEYS: &[&str] = &[
     "WINMAC_TITLE_PROFILE",
     "WINMAC_SET",
     "WINMAC_PROFILE",
+    "WINMAC_ALLOW_UNKNOWN",
     "WINMAC_WINE_ARM64",
     "WINMAC_ARM64_TRANSLATOR",
     "WINMAC_ARM64EC",
@@ -929,6 +930,9 @@ pub struct ResolveInput {
     pub settings_ini: BTreeMap<String, String>,
     pub env: BTreeMap<String, String>,
     pub explicit_console: Option<String>,
+    /// Additional opt-in `WINMAC_*` variable names permitted without triggering
+    /// unknown-var warnings (e.g. an experimental PR switch under A/B testing).
+    pub allow_unknown: BTreeSet<String>,
 }
 
 /// Complete resolved run configuration with provenance, diagnostics, and fingerprints.
@@ -1022,14 +1026,28 @@ impl ResolvedRunConfig {
         }
 
         // Layer 5: ExplicitEnv + explicit CLI --console
+        let mut allowed_unknown = input.allow_unknown.clone();
+        if let Some(raw) = input.env.get("WINMAC_ALLOW_UNKNOWN") {
+            for item in raw.split(',') {
+                let name = item.trim();
+                if !name.is_empty() {
+                    allowed_unknown.insert(name.to_owned());
+                }
+            }
+        }
         let explicit_keys: BTreeSet<&str> = input.env.keys().map(String::as_str).collect();
         for (k, v) in &input.env {
-            if k == "WINMAC_SET" || k == "WINMAC_PROFILE" || k.starts_with("WINMAC_HOST_") {
+            if k == "WINMAC_SET"
+                || k == "WINMAC_PROFILE"
+                || k == "WINMAC_ALLOW_UNKNOWN"
+                || k == "WINMAC_BIN"
+                || k.starts_with("WINMAC_HOST_")
+            {
                 continue;
             }
             if k.starts_with("WINMAC_") || matches!(k.as_str(), "RAYS" | "RAYS_PLUS" | "WINEMSYNC") {
                 set_value(&mut values, &category_map, k, v.clone(), ValueSource::ExplicitEnv);
-                if k.starts_with("WINMAC_") && !is_known_key(k) {
+                if k.starts_with("WINMAC_") && !is_known_key(k) && !allowed_unknown.contains(k) {
                     let suggestion = closest_known_key(k);
                     let msg = match suggestion {
                         Some(s) => format!("unknown env var '{k}' (did you mean '{s}'?)"),
@@ -2145,6 +2163,58 @@ console = "series-x"
 metal_mtl4_compiler = true
 "#;
         assert!(toml::from_str::<RunProfile>(bad).is_err());
+    }
+
+    #[test]
+    fn allow_unknown_permits_pr_switch_while_still_catching_typos() {
+        let base = ResolvedRunConfig::resolve(&ResolveInput {
+            host: host("gpu=apple9,ram=64,macos=27"),
+            ..Default::default()
+        });
+        let env = BTreeMap::from([("WINMAC_MY_PR_EXP".to_owned(), "1".to_owned())]);
+        let r = ResolvedRunConfig::resolve(&ResolveInput {
+            host: host("gpu=apple9,ram=64,macos=27"),
+            env,
+            allow_unknown: BTreeSet::from(["WINMAC_MY_PR_EXP".to_owned()]),
+            ..Default::default()
+        });
+        assert!(r.diagnostics.is_empty());
+        assert_eq!(r.get("WINMAC_MY_PR_EXP"), Some("1"));
+        assert_eq!(r.override_count(), 1);
+        assert_ne!(r.effective_hash, base.effective_hash);
+
+        let with_typo = ResolvedRunConfig::resolve(&ResolveInput {
+            host: host("gpu=apple9,ram=64,macos=27"),
+            env: BTreeMap::from([
+                ("WINMAC_MY_PR_EXP".to_owned(), "1".to_owned()),
+                ("WINMAC_METAL_BOUND".to_owned(), "0".to_owned()),
+            ]),
+            allow_unknown: BTreeSet::from(["WINMAC_MY_PR_EXP".to_owned()]),
+            ..Default::default()
+        });
+        assert_eq!(with_typo.diagnostics.len(), 1);
+        assert_eq!(
+            with_typo.diagnostics[0].key.as_deref(),
+            Some("WINMAC_METAL_BOUND")
+        );
+    }
+
+    #[test]
+    fn allow_unknown_env_var_supports_comma_separated_keys() {
+        let env = BTreeMap::from([
+            ("WINMAC_ALLOW_UNKNOWN".to_owned(), "WINMAC_EXP_A, WINMAC_EXP_B".to_owned()),
+            ("WINMAC_EXP_A".to_owned(), "1".to_owned()),
+            ("WINMAC_EXP_B".to_owned(), "2".to_owned()),
+        ]);
+        let r = ResolvedRunConfig::resolve(&ResolveInput {
+            host: host("gpu=apple9,ram=64,macos=27"),
+            env,
+            ..Default::default()
+        });
+        assert!(r.diagnostics.is_empty());
+        assert_eq!(r.get("WINMAC_EXP_A"), Some("1"));
+        assert_eq!(r.get("WINMAC_EXP_B"), Some("2"));
+        assert_eq!(r.override_count(), 2);
     }
 
     #[test]

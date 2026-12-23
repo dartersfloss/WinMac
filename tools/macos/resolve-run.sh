@@ -17,6 +17,7 @@ host_spec=""
 format="text"
 explain=0
 strict=0
+allow_vars="${WINMAC_ALLOW_UNKNOWN:-}"
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -25,6 +26,10 @@ while [ "$#" -gt 0 ]; do
         --legacy-set) legacy_set="${2:?missing value for --legacy-set}"; shift 2 ;;
         --host)       host_spec="${2:?missing value for --host}"; shift 2 ;;
         --format)     format="${2:?missing value for --format}"; shift 2 ;;
+        --allow-var)
+            _av="${2:?missing value for --allow-var}"
+            allow_vars="${allow_vars:+$allow_vars,}$_av"
+            shift 2 ;;
         --explain)    explain=1; shift ;;
         --strict)     strict=1; shift ;;
         --)           shift; break ;;
@@ -55,19 +60,16 @@ run_resolver() {
     [ -n "$host_spec" ] && set -- "$@" --host "$host_spec"
     [ "$explain" = 1 ] && set -- "$@" --explain
     [ "$strict" = 1 ] && set -- "$@" --strict
-    (cd "$REPO" && "$bin" "$@")
+    if [ -n "$allow_vars" ]; then
+        (cd "$REPO" && WINMAC_ALLOW_UNKNOWN="$allow_vars" "$bin" "$@")
+    else
+        (cd "$REPO" && "$bin" "$@")
+    fi
 }
 
 if [ "$dry_run" = 1 ] || [ "$#" -eq 0 ]; then
-    exec sh -c '
-        bin="$1"; repo="$2"; shift 2
-        cd "$repo" && exec "$bin" "$@"
-    ' _ "$bin" "$REPO" config --effective --format "$format" \
-        ${profile:+--profile "$profile"} \
-        ${legacy_set:+--legacy-set "$legacy_set"} \
-        ${host_spec:+--host "$host_spec"} \
-        $([ "$explain" = 1 ] && echo --explain) \
-        $([ "$strict" = 1 ] && echo --strict)
+    run_resolver "$format"
+    exit 0
 fi
 
 exe="$1"; shift

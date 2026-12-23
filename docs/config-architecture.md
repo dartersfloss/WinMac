@@ -79,4 +79,17 @@ winmac config --effective --legacy-set m4max-seriesx --host gpu=apple9,ram=36,ma
 # Export shell environment or reproducible TOML / JSON
 winmac config --effective --profile bench-seriesx-1440p-nofg --format toml
 tools/macos/resolve-run.sh --dry-run --profile seriesx-1440p-rt --strict
+
+# Test a new opt-in PR switch under --strict without editing run_config.rs
+WINMAC_MY_EXPERIMENT=1 winmac config --effective --profile bench-seriesx-1440p-nofg --allow-var WINMAC_MY_EXPERIMENT --strict
 ```
+
+## Zero-Touch Rule for Opt-In PR Switches
+
+Contributors adding a new opt-in `WINMAC_*` switch in a feature PR do **not**
+need to register it in `run_config.rs` (avoiding merge-conflict hotspots across
+open PRs). Pass `--allow-var <KEY>` (repeatable) or `WINMAC_ALLOW_UNKNOWN=<K1>,<K2>`
+during `--strict` A/B runs (`#488` `ab-pr.sh`) so the PR switch under test is
+accepted and hashed into `effective=` while typos on any other flag are still
+caught. Registration in `run_config.rs` is only needed when a switch graduates
+to a default, hardware-policy rule, or user-intent profile field.
