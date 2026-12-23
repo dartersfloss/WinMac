@@ -1,0 +1,14 @@
+name = "seriesx-1440p-rt"
+description = "Xbox Series X at 1440p with Virtual 4K UI, hardware ray tracing, and Frame Generation (hardware policy auto-applied per Mac)"
+
+[intent]
+console = "series-x"
+output = "2560x1440"
+virtual_4k_ui = true
+upscaler = "metalfx"
+upscaler_mode = "balanced"
+frame_generation = true
+lighting = "hw"
+crowd_density = 0.5
+traffic_density = 0.5
+draw_scale = 0.7

@@ -1,0 +1,15 @@
+name = "bench-seriesx-1440p-nofg"
+description = "Deterministic A/B benchmark run spec: Series X, 1440p + Virtual 4K UI, Balanced MetalFX, hardware RT, FG off"
+
+[intent]
+console = "series-x"
+output = "2560x1440"
+virtual_4k_ui = true
+upscaler = "metalfx"
+upscaler_mode = "balanced"
+frame_generation = false
+hdr = false
+lighting = "hw"
+crowd_density = 0.5
+traffic_density = 0.5
+draw_scale = 0.7

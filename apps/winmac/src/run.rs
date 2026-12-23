@@ -161,6 +161,33 @@ pub fn run(
             if winmac_gpu::crossarch() { "CrossArch" } else { "FEX" }
         );
     }
+    {
+        let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+        let mut host = winmac_core::run_config::HostCaps::detect(None, &env);
+        if winmac_gpu::native_arm64_wine() {
+            host.wine_runtime = if winmac_gpu::crossarch() {
+                winmac_core::run_config::WineRuntime::Arm64CrossArch
+            } else {
+                winmac_core::run_config::WineRuntime::Arm64Fex
+            };
+        }
+        let explicit_console = Some(match console {
+            Console::SeriesX => "series-x".to_owned(),
+            Console::SeriesS => "series-s".to_owned(),
+        });
+        let resolved = winmac_core::run_config::ResolvedRunConfig::resolve(
+            &winmac_core::run_config::ResolveInput {
+                host,
+                env,
+                explicit_console,
+                ..Default::default()
+            },
+        );
+        println!("run manifest   {}", resolved.manifest_line());
+        for d in resolved.diagnostics.iter().take(5) {
+            println!("config note    [{}] {}", d.severity.as_str(), d.message);
+        }
+    }
     // Rosetta cannot resume these when they fault partway.
     let masked = winmac_loader::masked::masked_stores(&prepared.info, &original);
     println!("masked stores  {}", winmac_loader::masked::summary(&masked));

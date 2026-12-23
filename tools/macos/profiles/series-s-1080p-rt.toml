@@ -1,0 +1,13 @@
+name = "series-s-1080p-rt"
+description = "Xbox Series S at 1080p with Balanced render scale, hardware ray tracing, and Frame Generation"
+
+[intent]
+console = "series-s"
+output = "1920x1080"
+upscaler = "metalfx"
+upscaler_mode = "balanced"
+frame_generation = true
+lighting = "hw"
+crowd_density = 0.5
+traffic_density = 0.5
+draw_scale = 0.7

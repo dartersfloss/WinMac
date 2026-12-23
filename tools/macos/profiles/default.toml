@@ -1,0 +1,11 @@
+name = "default"
+description = "Standard Series S native Metal defaults with Balanced render scale and stand-in lighting"
+
+[intent]
+console = "series-s"
+upscaler_mode = "balanced"
+frame_generation = true
+lighting = "stand-in"
+crowd_density = 0.5
+traffic_density = 0.5
+draw_scale = 0.7

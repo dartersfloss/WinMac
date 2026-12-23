@@ -1,0 +1,14 @@
+name = "seriesx-4k-rt"
+description = "Xbox Series X at native 4K output with Balanced render scale, hardware ray tracing, and Frame Generation"
+
+[intent]
+console = "series-x"
+output = "3840x2160"
+virtual_4k_ui = false
+upscaler = "metalfx"
+upscaler_mode = "balanced"
+frame_generation = true
+lighting = "hw"
+crowd_density = 0.5
+traffic_density = 0.5
+draw_scale = 0.7

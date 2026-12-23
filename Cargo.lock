@@ -964,6 +964,7 @@ name = "winmac-core"
 version = "0.1.15"
 dependencies = [
  "anyhow",
+ "blake3",
  "serde",
  "tempfile",
  "thiserror",

@@ -156,9 +156,43 @@ enum Command {
     /// it costs and experiments on it (docs/replay.md).
     Replay(replay::Replay),
     /// Show the resolved configuration and check it.
-    Config,
+    Config {
+        /// Resolve and display the effective run configuration, hardware policy,
+        /// provenance, fallbacks, and run fingerprint.
+        #[arg(long)]
+        effective: bool,
+        /// Named profile from tools/macos/profiles/<name>.toml or path to a profile TOML.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Load a legacy tools/macos/sets/<name>.txt switch set for inspection/comparison.
+        #[arg(long, conflicts_with = "profile")]
+        legacy_set: Option<String>,
+        /// Simulate host capabilities (e.g. gpu=apple9,ram=16,macos=26,runtime=rosetta,fsr4=0).
+        #[arg(long)]
+        host: Option<String>,
+        /// Optional path to an F10 settings.ini file to include in precedence resolution.
+        #[arg(long)]
+        settings_ini: Option<PathBuf>,
+        /// Output format when --effective is set.
+        #[arg(long, value_enum, default_value_t = ConfigFormat::Text)]
+        format: ConfigFormat,
+        /// Show full override chains and engine baseline switches.
+        #[arg(long)]
+        explain: bool,
+        /// Exit non-zero if unknown WINMAC_* env vars or safety conflicts are present.
+        #[arg(long)]
+        strict: bool,
+    },
     /// Check the host D3D12 device for mesh shaders and shader model 6.6.
     GpuCheck,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ConfigFormat {
+    Text,
+    Env,
+    Toml,
+    Json,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -290,7 +324,38 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Replay(options) => replay::run(options),
-        Command::Config => show_config(),
+        Command::Config {
+            effective,
+            profile,
+            legacy_set,
+            host,
+            settings_ini,
+            format,
+            explain,
+            strict,
+        } => {
+            let wants_effective = effective
+                || profile.is_some()
+                || legacy_set.is_some()
+                || host.is_some()
+                || settings_ini.is_some()
+                || explain
+                || strict
+                || !matches!(format, ConfigFormat::Text);
+            if wants_effective {
+                show_effective_config(
+                    profile.as_deref(),
+                    legacy_set.as_deref(),
+                    host.as_deref(),
+                    settings_ini.as_deref(),
+                    format,
+                    explain,
+                    strict,
+                )
+            } else {
+                show_config()
+            }
+        }
         Command::GpuCheck => gpu_check(),
     }
 }
@@ -318,6 +383,99 @@ fn gpu_check() -> Result<()> {
     anyhow::bail!(
         "gpu-check requires the Windows build of WinMac. On macOS run tools/macos/winmac.sh gpu-check"
     )
+}
+
+fn find_repo_root() -> Option<PathBuf> {
+    let mut dir = std::env::current_dir().ok()?;
+    loop {
+        if dir.join("tools/macos/profiles").is_dir()
+            || dir.join(".winmac-root").is_file()
+            || dir.join("tools/macos/sets").is_dir()
+        {
+            return Some(dir);
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
+fn show_effective_config(
+    profile_arg: Option<&str>,
+    legacy_set_arg: Option<&str>,
+    host_spec: Option<&str>,
+    settings_ini_path: Option<&std::path::Path>,
+    format: ConfigFormat,
+    explain: bool,
+    strict: bool,
+) -> Result<()> {
+    use std::collections::BTreeMap;
+    use winmac_core::run_config::{
+        HostCaps, ResolveInput, ResolvedRunConfig, RunProfile, load_legacy_set, load_settings_ini,
+    };
+
+    let repo_root = find_repo_root();
+    let env: BTreeMap<String, String> = std::env::vars().collect();
+    let mut host = HostCaps::detect(repo_root.as_deref(), &env);
+    if let Some(spec) = host_spec {
+        host.apply_sim_spec(spec)?;
+    }
+
+    let profile_opt = profile_arg.or_else(|| {
+        env.get("WINMAC_PROFILE")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+    });
+    let legacy_opt = if profile_opt.is_some() {
+        None
+    } else {
+        legacy_set_arg.or_else(|| {
+            env.get("WINMAC_SET")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+        })
+    };
+
+    let profile = match profile_opt {
+        Some(name) => Some(RunProfile::load(name, repo_root.as_deref())?),
+        None => None,
+    };
+    let legacy_set = match legacy_opt {
+        Some(name) => Some((name.to_owned(), load_legacy_set(name, repo_root.as_deref())?)),
+        None => None,
+    };
+    let settings_ini = match settings_ini_path {
+        Some(p) => load_settings_ini(p)?,
+        None => BTreeMap::new(),
+    };
+
+    let resolved = ResolvedRunConfig::resolve(&ResolveInput {
+        host,
+        profile,
+        legacy_set,
+        settings_ini,
+        env,
+        explicit_console: None,
+    });
+
+    let rendered = match format {
+        ConfigFormat::Text => resolved.render_text(explain),
+        ConfigFormat::Env => resolved.render_env(),
+        ConfigFormat::Toml => resolved.render_toml(),
+        ConfigFormat::Json => resolved.render_json(),
+    };
+    print!("{rendered}");
+
+    if strict && resolved.has_strict_issues() {
+        for d in &resolved.diagnostics {
+            eprintln!("config {}: {}", d.severity.as_str(), d.message);
+        }
+        anyhow::bail!(
+            "strict config check failed with {} diagnostic(s)",
+            resolved.diagnostics.len()
+        );
+    }
+    Ok(())
 }
 
 fn show_config() -> Result<()> {
